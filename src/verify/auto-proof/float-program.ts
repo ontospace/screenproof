@@ -1,3 +1,4 @@
+import { projectCall } from "./float-obligations"
 import { flatMapAsync, mapAsync, someAsync } from "../../lang/ts/async"
 import { entryPlan } from "./float-entries"
 import { moduleWrites } from "./float-reentry"
@@ -64,7 +65,8 @@ const lowerGraph = async (
   compact = false,
   replay?: ReplayEntry
 ): Promise<{ model: FloatModel; studies: LoopStudy[]; groups: RecGroup[]; sources: readonly TsSourceFile[] }> => {
-  const local = opts.enabledRuleIds?.size === 1 && opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail")
+  // Termination checks need the full set of dependent foreign obligations.
+  const local = opts.enabledRuleIds && !opts.enabledRuleIds.has("ts/non-termination")
   const m = new FloatModel(prog, opts, runtimeRoot !== undefined, local && files.size < allFiles.length ? files : undefined)
   m.compactPaths = compact
   // The first pass will be discarded on exhaustion. Do not retain heaps,
@@ -187,13 +189,13 @@ const lowerGraph = async (
         return await one(s, m.unknown("unawaited async result"))
       }
       const before = m.obligations.length
+      const selected = !m.selectedFiles || m.selectedFiles.has(call.getSourceFile())
+      const enclosing = m.projectingCall
+      m.projectingCall = selected || enclosing
       plan.enter(call, callee)
       const paths = compress(m, joinPaths(await execute(callee, args, s, frame, true, receiver, packed, scope, call)))
-      const more = m.obligations.slice(before).filter((o) => o.code === "ts/div-by-zero" || o.code === "ts/bounds-out-of-range")
-      for (const o of more) {
-        if (o.callerOnly || o.node.getSourceFile() === call.getSourceFile()) continue
-        m.obligations.push({ ...o, node: call, callerOnly: true, message: `Call \`${call.getText()}\` reaches \`${o.node.getText()}\`: ${o.message}` })
-      }
+      m.projectingCall = enclosing
+      if (selected) projectCall(m, call, before, enclosing)
       if (asynchronously) return await mapAsync(paths, async (p) => ({ state: p.state, value: await settledPromise(m, p.state, p.value ?? UNDEF, call, p.completion === "throw") }))
       return paths.map((p) => ({
         state: p.state,

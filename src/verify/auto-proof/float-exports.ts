@@ -4,7 +4,7 @@
 import { forEachChildAsync } from "../../lang/ts/async"
 import { symbolCell, cloneFlow, num, bool, nullish, value, type FloatModel, type FlowState, type Flow, type Fn, type Value } from "./float-model"
 import { constOf } from "./float-terms"
-import { readCells } from "./float-loop-state"
+import { readCells } from "./float-loop-bindings"
 import { classAt } from "./float-classes"
 import { reachableFields } from "./float-class-exports"
 import type { ClassScope } from "./float-class-scope"

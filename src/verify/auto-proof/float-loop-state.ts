@@ -1,5 +1,6 @@
 // Extract the loop-carried store and its control dependencies using binder identities.
 import { forEachChildAsync } from "../../lang/ts/async"
+import { assignedCells, nearestVariable, readCells } from "./float-loop-bindings"
 import { hasIndex, readIndexed } from "./float-array"
 import { sameRecordStore } from "./float-heap"
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
@@ -18,69 +19,6 @@ export interface TrackedValue {
   readonly field: "scalar" | "length"
   readonly typedStorage?: boolean
   readonly get: (s: FlowState) => Term | undefined
-}
-
-const nearestVariable = (m: FloatModel, n: TsExpression): import("../../lang/ts").Identifier | undefined => {
-  const { ts } = m
-  const u = unwrapExpr(ts, n)
-  if (ts.isIdentifier(u)) return u
-  if (ts.isPropertyAccessExpression(u) || ts.isElementAccessExpression(u)) return nearestVariable(m, u.expression)
-  return undefined
-}
-
-export const readCells = async (m: FloatModel, n: TsNode): Promise<Set<string>> => {
-  const { ts } = m
-  const reads = new Set<string>()
-  const visit = async (x: TsNode): Promise<void> => {
-    if (ts.isFunctionLike(x)) return
-    if (x.kind === ts.SyntaxKind.ThisKeyword) reads.add(THIS_CELL)
-    if (ts.isIdentifier(x)) {
-      const k = await symbolCell(m, x)
-      if (k !== undefined) reads.add(k)
-    }
-    await forEachChildAsync(x, visit)
-  }
-  await visit(n)
-  return reads
-}
-
-export const assignedCells = async (m: FloatModel, n: TsNode): Promise<Set<string>> => {
-  const { ts } = m
-  const writes = new Set<string>()
-  const add = async (expr: TsExpression): Promise<void> => {
-    const operand = unwrapExpr(ts, expr)
-    if (ts.isArrayLiteralExpression(operand)) {
-      for (const item of operand.elements) if (!ts.isOmittedExpression(item)) await add(ts.isSpreadElement(item) ? item.expression : item)
-    } else if (ts.isObjectLiteralExpression(operand)) {
-      for (const item of operand.properties) {
-        if (ts.isPropertyAssignment(item)) await add(item.initializer)
-        if (ts.isSpreadAssignment(item)) await add(item.expression)
-        if (ts.isShorthandPropertyAssignment(item)) {
-          const decl = (await m.prog.checker.getShorthandAssignmentValueSymbol(item))?.valueDeclaration
-          if (decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isParameter(decl)) && ts.isIdentifier(decl.name!)) await add(decl.name!)
-        }
-      }
-    } else if (ts.isBinaryExpression(operand) && operand.operatorToken.kind === ts.SyntaxKind.EqualsToken) await add(operand.left)
-    else {
-      const root = nearestVariable(m, operand)
-      const key = root && (await symbolCell(m, root))
-      if (key !== undefined) writes.add(key)
-    }
-  }
-  const visit = async (x: TsNode): Promise<void> => {
-    if (ts.isFunctionLike(x)) return
-    const left =
-      ts.isBinaryExpression(x) && x.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && x.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-        ? x.left
-        : (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) && (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)
-          ? x.operand
-          : undefined
-    if (left !== undefined) await add(left)
-    if ((ts.isForOfStatement(x) || ts.isForInStatement(x)) && !ts.isVariableDeclarationList(x.initializer)) await add(x.initializer)
-    await forEachChildAsync(x, visit)
-  }
-  await visit(n)
-  return writes
 }
 
 interface LoopWrites {
@@ -177,7 +115,21 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
     } else if (ts.isElementAccessExpression(n)) await markObject(n.expression, true)
     else reasons.add("destructuring assignment in loop")
   }
+  // This is a may-write analysis over the initial heap. Traverse a shared
+  // callee once for each receiver and lexical environment, even in diamonds.
+  // Keep the active stack separate so recursive class calls still open a gap.
   const inlined = new Set<TsNode>()
+  const expanded = new Map<TsNode, Map<ClassScope | undefined, Set<Value | undefined>>>()
+  const firstVisit = (fn: TsNode, receiver: Value | undefined, env: ClassScope | undefined) => {
+    let byScope = expanded.get(fn)
+    if (!byScope) expanded.set(fn, (byScope = new Map()))
+    let receivers = byScope.get(env)
+    if (!receivers) byScope.set(env, (receivers = new Set()))
+    if (receivers.has(receiver)) return false
+    receivers.add(receiver)
+    return true
+  }
+  let external = false
   const visit = async (n: TsNode): Promise<void> => {
     if (ts.isFunctionLike(n)) return
     if (ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isSwitchStatement(n)) await ctrl(ts.isConditionalExpression(n) ? n.condition : n.expression)
@@ -190,7 +142,11 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
       await ctrl(n.left)
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
       const id = await symbolCell(m, n.name)
-      if (id !== undefined) depends.set(id, await readCells(m, n.initializer))
+      if (id !== undefined) {
+        const deps = depends.get(id) ?? new Set<string>()
+        for (const read of await readCells(m, n.initializer)) deps.add(read)
+        depends.set(id, deps)
+      }
     }
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) await mutate(n.left, n.right)
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken))
@@ -208,7 +164,8 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
           const fn = bound?.kind === "fn" ? bound : method?.kind === "method" ? method.method : undefined
           const overridden = object.classOpenDispatch && fn && (ts.getCombinedModifierFlags(fn.fn) & ts.ModifierFlags.Private) === 0 && !ts.isPrivateIdentifier(e.name)
           if (fn?.fn.body && !overridden && !object.classInvalidated) {
-            if (!inlined.has(fn.fn)) {
+            if (inlined.has(fn.fn)) reasons.add("loop contains recursively mutating class calls")
+            else if (firstVisit(fn.fn, fn.binding?.receiver ?? owner, fn.scope)) {
               inlined.add(fn.fn)
               const oldSelf = self,
                 oldLexical = lexical
@@ -218,7 +175,7 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
               self = oldSelf
               lexical = oldLexical
               inlined.delete(fn.fn)
-            } else reasons.add("loop contains recursively mutating class calls")
+            }
           } else reasons.add("loop has an unresolved class call target")
           await forEachChildAsync(n, visit)
           return
@@ -229,11 +186,7 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
             name
           )
         ) {
-          for (const [id, o] of initial.heap)
-            if (!o.archived && o.external) {
-              objects.add(id)
-              mayMakeHoles.add(id)
-            }
+          external = true
         }
       } else if (ts.isIdentifier(e)) {
         const id = await symbolCell(m, e)
@@ -242,7 +195,7 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
         // A helper can mutate a captured collection without assigning to
         // its binding. Include transitive writes even on paths first taken
         // after the exact prefix. Resolve the closure's own lexical scope.
-        if (fn?.body !== undefined && !inlined.has(fn)) {
+        if (fn?.body !== undefined && !inlined.has(fn) && firstVisit(fn.body, self, bound?.kind === "fn" ? bound.scope : lexical)) {
           inlined.add(fn)
           const oldLexical = lexical
           if (bound?.kind === "fn") lexical = bound.scope
@@ -251,19 +204,11 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
           lexical = oldLexical
           inlined.delete(fn)
         }
-        for (const [ref, o] of initial.heap)
-          if (!o.archived && o.external) {
-            objects.add(ref)
-            mayMakeHoles.add(ref)
-          }
+        external = true
       }
     }
     if (ts.isAwaitExpression(n) || ts.isYieldExpression(n)) {
-      for (const [ref, o] of initial.heap)
-        if (!o.archived && o.external) {
-          objects.add(ref)
-          mayMakeHoles.add(ref)
-        }
+      external = true
       reasons.add("suspension in the loop may change captured state")
     }
     await forEachChildAsync(n, visit)
@@ -276,6 +221,13 @@ export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowSta
   if (ts.isForOfStatement(node) || ts.isForInStatement(node)) await ctrl(node.expression)
   await visit(node.statement)
   if (ts.isForStatement(node) && node.incrementor !== undefined) await visit(node.incrementor)
+  // The external set includes fields discovered through lazy projections
+  // during the walk. They can escape from a later iteration too.
+  if (external)
+    for (const ref of initial.heap.externalIds()) {
+      objects.add(ref)
+      mayMakeHoles.add(ref)
+    }
   for (const k of control) for (const d of depends.get(k) ?? []) control.add(d)
   return { cells, objects, recordFields, control, mayMakeHoles, reasons, readsContents }
 }

@@ -3,7 +3,7 @@
 import { forEachChildAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode, type TsSourceFile } from "../ast-utils"
 import { callbackFlow, type Dispatches } from "./float-callback-origin"
-import { assignedCells } from "./float-loop-state"
+import { assignedCells } from "./float-loop-bindings"
 import { isSymbolGlobal } from "./float-symbols"
 import type { FloatModel, Fn } from "./float-model"
 import type { DataflowProgram } from "../ts-dataflow"

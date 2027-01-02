@@ -53,26 +53,38 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
   const entries = [...paths]
   const reports: AutoProofResult[] = []
   let next = 0
+  // Large import closures share checker nodes but not heaps. Overlapping
+  // four of these retains four independent sets of loop and call stores.
+  // Serialize only their execution. Do not cut the graph or the proof.
+  let largeEntry = Promise.resolve()
   const analyze = async () => {
     for (let i = next++; i < entries.length && !opts.signal?.aborted; i = next++) {
       const [sf, path] = entries[i]!
-      const start = performance.now()
-      const lowered = await lowerProgram(program, await link(sf), new Set([sf]), shared)
-      const mid = performance.now()
-      const result = await reportFloatProgram(lowered, new Map([[sf, path]]))
-      reports[i] = result
-      if (process.env.SCREENPROOF_TIMINGS === "1") {
-        process.stderr.write(
-          JSON.stringify({
-            pass: "auto-proof",
-            path,
-            lowerMs: Math.round(mid - start),
-            solveMs: Math.round(performance.now() - mid),
-            obligations: lowered.model.obligations.length,
-            findings: result.findings.length,
-          }) + "\n"
-        )
+      const sources = await link(sf)
+      const run = async () => {
+        if (opts.signal?.aborted) return
+        const start = performance.now()
+        const lowered = await lowerProgram(program, sources, new Set([sf]), shared)
+        const mid = performance.now()
+        const result = await reportFloatProgram(lowered, new Map([[sf, path]]))
+        reports[i] = result
+        if (process.env.SCREENPROOF_TIMINGS === "1") {
+          process.stderr.write(
+            JSON.stringify({
+              pass: "auto-proof",
+              path,
+              lowerMs: Math.round(mid - start),
+              solveMs: Math.round(performance.now() - mid),
+              obligations: lowered.model.obligations.length,
+              findings: result.findings.length,
+            }) + "\n"
+          )
+        }
       }
+      if (sources.reduce((size, file) => size + file.end, 0) >= 65536) {
+        largeEntry = largeEntry.then(run)
+        await largeEntry
+      } else await run()
     }
   }
   await Promise.all(Array.from({ length: Math.min(entries.length, 4, resolvePoolConcurrency()) }, analyze))

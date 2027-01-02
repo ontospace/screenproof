@@ -1,3 +1,4 @@
+import { retainsSnapshot } from "./float-obligations"
 // State shared by the structured JavaScript control-flow lowering and the FP decision procedures.
 import { opaqueEffects } from "./float-effects"
 import { modelField } from "./float-property-store"
@@ -309,6 +310,7 @@ export const STEP_LIMIT = 18_000
 export class FloatModel {
   readonly prog: DataflowProgram
   readonly opts: AutoProofOptions
+  projectingCall = false
   readonly obligations: Obligation[] = []
   readonly safetyLoops: import("./float-loop").Induction[] = []
   readonly recursion: RecursiveEdge[] = []
@@ -346,7 +348,7 @@ export class FloatModel {
     prog: DataflowProgram,
     opts: AutoProofOptions,
     runtimeCheck = false,
-    readonly reachabilityFiles?: ReadonlySet<import("../ast-utils").TsSourceFile>
+    readonly selectedFiles?: ReadonlySet<import("../ast-utils").TsSourceFile>
   ) {
     this.runtimeCheck = runtimeCheck
     this.prog = prog
@@ -466,11 +468,7 @@ export class FloatModel {
   offer(s: FlowState, spec: ObSpec, frame?: Frame): void {
     if (frame?.secondary && spec.unreachable === true && !this.directHelpers.has(frame.fn)) return
     if (this.opts.enabledRuleIds !== undefined && !this.opts.enabledRuleIds.has(spec.code)) return
-    // Preserve the transfer, including calls back into the selected files.
-    // In a reachability-only run neither loopDemand nor reportFloatProgram
-    // consumes a foreign guard snapshot. Numeric caller obligations and
-    // termination dependents use their original, wider collection below.
-    if (this.reachabilityFiles && !this.reachabilityFiles.has(spec.node.getSourceFile())) return
+    if (!retainsSnapshot(this, spec)) return
     this.obligations.push({
       ...spec,
       state: snapshotObligation(s),
