@@ -137,3 +137,16 @@ test("ambiguous provider behavior and invalid indexes are rejected before explor
   ])
     expect(() => effectEnvironment(createState(), paired(invalid))).toThrow(TypeError)
 })
+test("enum access observes forward and reverse writes in declaration order", async () => {
+  const code = article('load(id).then(r=>{if(Mode.Text==="name"&&Mode[2]==="Alias"&&Mode.Next===3)setText(r.text)})')
+  const declaration = 'enum Mode { Text="name", First=2, Alias=2, Next }'
+  const hit = await verifyReactResponseScenario(declaration + "\n" + code, paired())
+  expect(hit, JSON.stringify(hit)).toMatchObject({ status: "violation", findings: [{ line: 12 }] })
+  const safe = await verifyReactResponseScenario(declaration + "\n" + code.replace('==="Alias"', '==="First"'), paired())
+  expect(safe, JSON.stringify(safe)).toMatchObject({ status: "checked", findings: [], traces: [expect.stringContaining("finishes last")] })
+})
+test("an effect inside a computed enum initializer participates in the same heap", async () => {
+  const source = "let calls=0;function advance(){calls+=1;return 7} enum Code { A=advance() }\n" + article('load(id).then(r=>{if(calls===1&&Code[7]==="A")setText(r.text)})')
+  const hit = await verifyReactResponseScenario(source, paired())
+  expect(hit, JSON.stringify(hit)).toMatchObject({ status: "violation", findings: [{ line: 12 }] })
+})

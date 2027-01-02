@@ -2,11 +2,12 @@
 
 The release is in progress. A package version in the source tree does not confirm publication. Check the registry and the release workflows before publishing or migrating consumers.
 
-## Checkpoint on 2027-01-02 at 02:03 UTC
+## Checkpoint on 2027-01-02 at 02:14 UTC
 
 - Screenproof main includes the native parser merge (#14), import isolation (`e20b582`) and grouped unresolved branch reports (`bbfeece`). The import test now keeps a missing dependency unresolved when a different file has a valid import.
-- The React model distinguishes a detached setter from an older request that overwrites a mounted hook (`9c61533`). Work continues on replaying requests with concrete inputs, including guarded controls.
-- Bayleaf main includes per-module arithmetic settings (`c8dd166`). Default settings, cast diagnostics, proof controls, parser integration and cancellation still need a final check together.
+- The React model distinguishes a detached setter from an older request that overwrites a mounted hook (`9c61533`). Keyed service responses now replay both completions after a parent update or an enabled event (`2a18717`). The service behavior is an explicit assumption. Concrete replays reached stale writes in three application components. The automatic search still needs verification.
+- Loop snapshots and checked refutations landed in `5aa7c97`, native cancellation in `efae414`, and import checks against the bound compiler graph in `3275a60`.
+- Bayleaf main includes per-module arithmetic settings (`c8dd166`). The current candidate rejected 54 incorrect arithmetic claims under each of three settings. A separate set of 54 expected successes yielded 37 proofs, 12 errors and 5 timeouts. Investigate these before publication.
 - Other active work covers heap and loop proofs, replay of branch conditions, and handling of native solver timeouts.
 
 ## Order of work

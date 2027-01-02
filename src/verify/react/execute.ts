@@ -2,7 +2,7 @@ import { flatMapAsync } from "../../lang/ts/async"
 import { observe, chain, done, fork, gap, literal, opaque, sequence, UNDEFINED, type FnValue, type Frame, type Outcome, type RunState, type Runtime, type Value } from "./model"
 import type * as TypeScript from "../../lang/ts"
 import { unwrapExpr, type TsNode, type TsStatement } from "../ast-utils"
-import { arrayValue, knownArray, lexicalFrame, memberKey, nextLexical, readMember, writeName } from "./bindings"
+import { arrayValue, heapAlloc, knownArray, lexicalFrame, memberKey, nextLexical, readMember, writeMember, writeName } from "./bindings"
 import { evaluate } from "./expressions"
 import { moduleDefaultKey } from "./imports"
 import { delayedInput, promisePossibilities, settle } from "./promises"
@@ -236,6 +236,49 @@ const executeTry = async (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.
   return await flatMapAsync(await flatMapAsync(await executeStatements(rt, s, frame, n.tryBlock.statements), recover), cleanupFlow)
 }
 
+// A regular TypeScript enum creates one mutable object at declaration
+// time. Numeric members also assign E[value] = name, in declaration order.
+// Run computed initializers through the same evaluator as other statements.
+const executeEnum = async (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.EnumDeclaration): Promise<readonly Outcome<Control>[]> => {
+  const { ts } = rt.program
+  if (n.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return done(s, NEXT)
+  const symbol = await rt.program.symbolOf(n.name)
+  if (symbol?.declarations?.length !== 1 || n.modifiers?.some((m) => m.kind === ts.SyntaxKind.ConstKeyword)) {
+    gap(s, n, "merged or erased enum has no unique runtime representation")
+    return done(s, NEXT)
+  }
+  const obj = heapAlloc(s, "object")
+  await writeName(rt, s, frame, n.name, obj)
+  let states = done(s, NEXT)
+  for (const member of n.members) {
+    const name = memberKey(rt, member.name)
+    if (name === undefined || name === "__proto__") {
+      for (const path of states) gap(path.state, member, "enum key requires a dynamic property definition")
+      return states
+    }
+    const constant = await rt.program.checker.getConstantValue(member)
+    states = limitPaths(
+      await chain(states, async (a) => {
+        const values =
+          constant !== undefined
+            ? done<Value>(a, literal(constant))
+            : member.initializer
+              ? await evaluate(rt, a, frame, member.initializer)
+              : done<Value>(a, opaque(a, member, "enum value"))
+        return await chain(values, async (b, v) => {
+          const value = concrete(v)
+          writeMember(b, obj, name, value, member)
+          if (value.kind === "literal" && typeof value.value === "number") writeMember(b, obj, String(value.value), literal(name), member)
+          else if (value.kind !== "literal" || typeof value.value !== "string" || constant === undefined) gap(b, member, "enum reverse mapping is unresolved")
+          return done(b, NEXT)
+        })
+      }),
+      member
+    )
+  }
+  return states
+}
+
 const executeStatement = async (rt: Runtime, s: RunState, frame: Frame, n: TsStatement, label?: string): Promise<readonly Outcome<Control>[]> => {
   const { ts } = rt.program
   if (s.fuel-- <= 0) {
@@ -248,6 +291,7 @@ const executeStatement = async (rt: Runtime, s: RunState, frame: Frame, n: TsSta
     )
     return await executeStatements(rt, s, await lexicalFrame(rt, s, frame, names), n.statements)
   }
+  if (ts.isEnumDeclaration(n)) return await executeEnum(rt, s, frame, n)
   if (ts.isVariableStatement(n)) {
     if (n.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return done(s, NEXT)
     return await declarations(rt, s, frame, n.declarationList)
