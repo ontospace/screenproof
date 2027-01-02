@@ -43,6 +43,7 @@ export interface ExprLowerCtx {
   readonly constNames: ReadonlySet<string>
   readonly usePrelude: (helper: string) => void
   readonly addTrustNote: (note: TrustBoundaryNote) => void
+  readonly contractOwner?: Pick<TrustBoundaryNote, "name" | "dafnyName" | "line">
   readonly lineOfPos: (pos: number) => number
   readonly varTypes?: ReadonlyMap<string, "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown">
   readonly allowBareResult?: boolean

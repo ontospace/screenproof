@@ -219,6 +219,7 @@ export const lowerTsModule = async (
     const implicitReads = new Set<IrType>()
     const exprCtx: ExprLowerCtx = {
       ...(observation?.bound ? { observation } : {}),
+      contractOwner: { name, dafnyName, line },
       readArraySlot: (type) => implicitReads.add(type),
       ts,
       filePath: sf.fileName,

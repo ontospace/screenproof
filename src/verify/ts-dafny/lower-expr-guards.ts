@@ -207,7 +207,15 @@ export const rewriteContractExpr = async (e: IrExpr, ctx: ExprLowerCtx): Promise
       if (e.pendingMethod) {
         const [receiver, ...args] = await mapAsync(e.args, async (a) => await rewriteContractExpr(a, ctx))
         const resolved = receiver && (await lowerMethodCall(receiver, e.name, args, ctx.usePrelude, ctx.varTypes, ctx))
-        return resolved ?? { kind: "raw", code: "/* unlowerable contract receiver */ __Unlowerable__" }
+        if (resolved) return resolved
+        if (ctx.contractOwner)
+          ctx.addTrustNote({
+            ...ctx.contractOwner,
+            filePath: ctx.filePath,
+            kind: "unlowerable-call",
+            reason: `Cannot resolve contract method ".${e.name}(...)" for this receiver and its arguments.`,
+          })
+        return { kind: "raw", code: "/* unlowerable contract receiver */ __Unlowerable__" }
       }
       if (e.name === "JsNullishCoalesce" && e.args.length === 2)
         return await lowerNullishCoalesce(await rewriteContractExpr(e.args[0]!, ctx), async () => await rewriteContractExpr(e.args[1]!, ctx), ctx)
