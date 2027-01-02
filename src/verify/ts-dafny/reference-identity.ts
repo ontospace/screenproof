@@ -3,24 +3,16 @@ import { mapAsync } from "../../lang/ts/async"
 import { childrenOf } from "./ir-children"
 import type { ExprLowerCtx } from "./lower-expr"
 import { modelTypeRefinements } from "./lower-type-refinements"
-import { referenceDefinedness } from "./reference-definedness"
+import { preservedSnapshots, referenceDefinedness } from "./reference-definedness"
 import { bindScope, referenceExpressions, type Scope } from "./reference-expressions"
 import { propagateHeapWrite } from "./reference-heap"
 import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
+import { collectAssignments, referenceLastUse } from "./reference-last-use"
 import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-invariants"
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { referenceTagProvenance } from "./reference-provenance"
 import { absentMetadata, allocationId, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
 import type { IrExpr, IrFunction, IrParam, IrStmt, IrType } from "./types"
-
-const collectAssignments = (stmts: readonly IrStmt[]): Extract<IrStmt, { kind: "assign" }>[] =>
-  stmts.flatMap((s) => {
-    if (s.kind === "assign") return [s]
-    if (s.kind === "if") return [...collectAssignments(s.thenBranch), ...collectAssignments(s.elseBranch ?? [])]
-    if (s.kind === "block") return collectAssignments(s.stmts)
-    if (s.kind === "while") return [...collectAssignments(s.body), ...collectAssignments(s.step ?? [])]
-    return []
-  })
 
 const usesOutsideOld = (e: IrExpr, name: string): boolean => (e.kind === "var" ? e.name === name : e.kind !== "old" && childrenOf(e).some((child) => usesOutsideOld(child, name)))
 
@@ -29,6 +21,7 @@ const assign = (target: string, value: IrExpr): IrStmt => ({ kind: "assign", tar
 
 export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx): Promise<{ readonly fn: IrFunction; readonly reason?: string }> => {
   const assignmentSites = collectAssignments(fn.body)
+  const deadView = referenceLastUse(fn)
   const tracksMutation = assignmentSites.some((s) => s.mutatesReference !== undefined)
   const rebindings = new Set(assignmentSites.filter((s) => s.mutatesReference === undefined && s.index === undefined).map((s) => s.target))
   // Enumerating a receiver needs its shadow, but does not itself compare
@@ -77,7 +70,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
       nextStaticId += 1
       // Entry objects use nonnegative IDs. Preserve distinct absence IDs and
       // reserve negative odd IDs for repeated runtime allocations.
-      id = integer(-2 * (nextStaticId + 1))
+      id = { kind: "int", value: -2 * (nextStaticId + 1), allocationTag: true }
     }
     activeEvaluation.ids.set(expr, id)
     return id
@@ -120,6 +113,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const bodyPrelude: IrStmt[] = []
   const postStateOutputs: IrParam[] = []
   const postAssignments: IrStmt[] = []
+  const frames = new Map<string, IrExpr>()
   const immutableEntryShadows = new Set(extraParams.map((param) => param.name))
   let bodyEntry: Scope = { ...entry, entryOnly: false }
   let postEntry: Scope = { ...entry, entryOnly: false }
@@ -144,8 +138,9 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
     if (rebound) bodyEntry = bindScope(bodyEntry, fresh(), type, observer)
     const dataOut = fresh()
     const metaOut = fresh()
-    postStateOutputs.push({ name: dataOut, type }, { name: metaOut, type: ref.shape.metadata })
+    postStateOutputs.push({ name: dataOut, type, sourceParameter: source }, { name: metaOut, type: ref.shape.metadata })
     postAssignments.push(assign(dataOut, observer.value), assign(metaOut, observer.metadata))
+    if (observer.value.kind === "var") frames.set(observer.value.name, { kind: "binop", op: "==", left: variable(dataOut), right: ref.value, snapshotEquality: true })
     postEntry = bindScope(postEntry, source, type, { ...ref, value: variable(dataOut), metadata: variable(metaOut) })
   }
 
@@ -275,6 +270,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
           errorMessage: "The mutated reference may alias another live view with an incompatible payload type.",
         })
       }
+      if (deadView(s, name)) continue
       if (delta.value && ref.value.kind === "var") {
         const saved = fresh()
         out.push(local(saved, scope.types.get(name)!, whenReady(delta.value, ref.value)))
@@ -485,7 +481,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
       params: [...fn.params, ...extraParams],
       // Unobserved aliases are arbitrary, retaining every concrete input.
       requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
-      ensures,
+      ensures: [...preservedSnapshots(frames, loweredBody), ...ensures],
       decreases,
       body: [...(loopAllocations ? [local(allocationCounter, intType, integer(-2), true)] : []), ...bodyPrelude, ...loweredBody, ...(voidResult ? postAssignments : [])],
       hasReferenceModel: true,

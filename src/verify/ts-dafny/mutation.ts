@@ -159,12 +159,14 @@ const isEquivalentMutant = async (ts: TsModule, origCode: string, mutCode: strin
   }
   const origHelpers = origMod.helperFunctions ?? []
   const mutHelpers = (mutMod.helperFunctions ?? []).filter((h) => !origHelpers.some((o) => o.dafnyName === h.dafnyName))
-  const combined = emitTsModuleDafny({
-    ...origMod,
-    helperFunctions: [...origHelpers, ...mutHelpers],
-    functions: [{ ...origFn, dafnyName: "spOrig", ensures: [] }, { ...mutFn, dafnyName: "spMut", ensures: [] }, eqFn],
-    preludeHelpers: [...new Set([...origMod.preludeHelpers, ...mutMod.preludeHelpers])],
-  }).dfySource
+  const combined = (
+    await emitTsModuleDafny({
+      ...origMod,
+      helperFunctions: [...origHelpers, ...mutHelpers],
+      functions: [{ ...origFn, dafnyName: "spOrig", ensures: [] }, { ...mutFn, dafnyName: "spMut", ensures: [] }, eqFn],
+      preludeHelpers: [...new Set([...origMod.preludeHelpers, ...mutMod.preludeHelpers])],
+    })
+  ).dfySource
   const res = await proveDafnyWithBayleaf(combined, {
     fileName: `${origMod.name}_eq.dfy`,
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),

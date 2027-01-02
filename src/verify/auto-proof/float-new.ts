@@ -1,5 +1,6 @@
-// Evaluate the constructor and its arguments before entering the allocated instance.
 import { flatMapAsync } from "../../lang/ts/async"
+import { constructPattern } from "./float-templates"
+// Evaluate the constructor and its arguments before entering the allocated instance.
 import type { NewExpression } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import { cardinality, fromIteration } from "./float-cardinality"
@@ -50,6 +51,18 @@ export const lowerNew = async (host: ExprHost, node: NewExpression, s: FlowState
         if (constOf(nullish(target)) === true || target.kind === "bool" || target.kind === "number" || target.kind === "string" || target.kind === "symbol")
           return [{ state: out.state, value: OBJECT, thrown: true }]
         if (ts.isIdentifier(callee) && (await liveBuiltin(m, callee, callee.text))) {
+          // With no arguments the standard decoder allocates a fresh UTF-8
+          // decoder. Its internal slots are not enumerable record fields.
+          // Leave its prototype operations opaque pending a stream model.
+          if (m.replayingInput && callee.text === "TextDecoder" && !out.values.length && !(await m.prog.symbolOf(callee)))
+            return await one(out.state, m.allocate(out.state, "record", node.getText(), { openFields: true }))
+          if (callee.text === "RegExp") {
+            const binding = await m.prog.symbolId(callee)
+            if (!binding || (!at.cells.has(binding) && !at.startupProjection?.has(binding))) {
+              const pattern = await constructPattern(out.state, out.values)
+              if (pattern) return pattern
+            }
+          }
           // The one-number constructor clips a time value without consulting
           // the system clock, parser or local time zone. Other overloads
           // remain on the opaque constructor path.

@@ -110,11 +110,9 @@ export const fpUnary = (name: string, x: Term): Term => {
   return cannotEncode()
 }
 export const fpExtremum = (max: boolean, x: Term, y: Term): Term => float(call(max ? "SpFpMaximum" : "SpFpMinimum", fpValue(x), fpValue(y)))
-export const fpSameValue = (x: Term, y: Term): Term => {
-  const a = fpValue(x),
-    b = fpValue(y)
-  return boolean(bin("||", bin("&&", call("SpFpIsNaN", a), call("SpFpIsNaN", b)), bin("&&", call("fp64.Equal", a, b), bin("==", call("SpFpNegative", a), call("SpFpNegative", b)))))
-}
+// Dafny's value equality on fp64 is SameValue. It identifies NaNs and
+// distinguishes the two zeros. Ordinary JS equality still uses fp64.Equal.
+export const fpSameValue = (x: Term, y: Term): Term => boolean(bin("==", fpValue(x), fpValue(y)))
 
 const helper = (code: string, ...deps: string[]) => ({ code, deps })
 const propagated = (op: string) => helper(`function SpFp${op}(x:fp64,y:fp64): fp64 { if x.IsNaN || y.IsNaN then fp64.NaN else fp64.${op}(x,y) }`)
@@ -133,12 +131,15 @@ export const NATIVE_FLOAT_PRELUDE = {
   SpFpIndex: helper("function SpFpIndex(x:fp64): int requires x.IsFinite && fp64.Equal(x,fp64.Truncate(x)) { fp64.ToInt(x) }"),
   SpFpIsNaN: helper("function SpFpIsNaN(x:fp64): bool { x.IsNaN }"),
   SpFpIsFinite: helper("function SpFpIsFinite(x:fp64): bool { x.IsFinite }"),
-  SpFpNegative: helper("function SpFpNegative(x:fp64): bool { x.IsNegative }"),
   SpFpInteger: helper("function SpFpInteger(x:fp64): bool { x.IsFinite && fp64.Equal(x,fp64.Truncate(x)) }"),
   SpFpSafe: helper("function SpFpSafe(x:fp64): bool { SpFpInteger(x) && fp64.LessOrEqual(fp64.Abs(x),9007199254740991.0) }", "SpFpInteger"),
-  SpFpMinimum: helper(`function SpFpMinimum(x:fp64, y:fp64):fp64 {
+  SpFpMinimum: helper(`function SpFpMinimum(x:fp64, y:fp64):fp64
+    ensures !x.IsNaN && !y.IsNaN ==> fp64.LessOrEqual(SpFpMinimum(x,y),x) && fp64.LessOrEqual(SpFpMinimum(x,y),y)
+  {
     if x.IsNaN || fp64.Less(x,y) || (fp64.Equal(x,y) && x.IsNegative) then x else y }`),
-  SpFpMaximum: helper(`function SpFpMaximum(x:fp64, y:fp64):fp64 {
+  SpFpMaximum: helper(`function SpFpMaximum(x:fp64, y:fp64):fp64
+    ensures !x.IsNaN && !y.IsNaN ==> fp64.GreaterOrEqual(SpFpMaximum(x,y),x) && fp64.GreaterOrEqual(SpFpMaximum(x,y),y)
+  {
     if x.IsNaN || fp64.Greater(x,y) || (fp64.Equal(x,y) && !x.IsNegative) then x else y }`),
   SpFpSign: helper(`function SpFpSign(x:fp64): fp64 { if x.IsNaN || x.IsZero then x else if x.IsNegative then -1.0 else 1.0 }`),
   SpFpRound: helper(`function SpFpRound(x:fp64):fp64 {

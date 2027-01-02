@@ -50,7 +50,7 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
     `
     const sf = await parseSource("transitive.ts", code)
     const mod = await lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod, { treeShake: true })
+    const emitted = await emitTsModuleDafny(mod, { treeShake: true })
     expect(emitted.dfySource).toContain("datatype Leaf")
     expect(emitted.dfySource).toContain("datatype Wrapper")
     expect(emitted.dfySource).toContain("function helper")
@@ -138,8 +138,8 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
     `
     const sf = await parseSource("nocontract.ts", code)
     const mod = await lowerTsModule(ts, sf)
-    const emittedDefault = emitTsModuleDafny(mod)
-    const emittedShaken = emitTsModuleDafny(mod, { treeShake: true })
+    const emittedDefault = await emitTsModuleDafny(mod)
+    const emittedShaken = await emitTsModuleDafny(mod, { treeShake: true })
     expect(emittedDefault.dfySource).toContain("datatype Info")
     expect(emittedDefault.dfySource).toContain("inc")
     expect(emittedShaken.dfySource).toContain("datatype Info")

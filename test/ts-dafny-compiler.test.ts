@@ -107,7 +107,7 @@ describe("ts-dafny lowering and emission", () => {
     `
     const sf = await parseSource("types.ts", code)
     const mod = await lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod)
+    const emitted = await emitTsModuleDafny(mod)
     expect(emitted.dfySource).toContain("datatype Point = Point(x: int, y: Option<int>, spOwn_y: bool)")
     expect(emitted.dfySource).toContain("datatype Msg = Msg_Inc(n: int) | Msg_Reset")
     expect(emitted.dfySource).toContain("MathMin(a, b)")
@@ -142,7 +142,7 @@ describe("ts-dafny lowering and emission", () => {
     `
     const sf = await parseSource("stmts.ts", code)
     const mod = await lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod)
+    const emitted = await emitTsModuleDafny(mod)
     expect(emitted.dfySource).toContain(".Some?")
     expect(emitted.dfySource).toContain("while (")
     expect(emitted.dfySource).toContain("invariant (acc >= 0)")

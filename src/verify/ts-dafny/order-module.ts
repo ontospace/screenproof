@@ -5,15 +5,16 @@ import { safeIntegerInput, scalarConversion } from "./order-bigint"
 import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
 import { withSlotObligations } from "./slot-invariants"
 import { specializeExact, withResultEquation } from "./order-exact"
-import { inferCounterBounds } from "./order-loop-induction"
+import { inferCounterBounds, withRankMeasure } from "./order-loop-induction"
 import { createNumberDomainGuard } from "./number-domain-guard"
 import { collectionOperation } from "./order-map-keys"
 import { aggregateCall, aggregateValue, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
-import { nativeFloatDecl, nativeFloatType, nativeValueType, fpBinary, fpConstant, fpUnary, fpExtremum, fpSameValue, fpValue } from "./native-float"
+import { nativeFloatDecl, nativeFloatType, nativeValueType } from "./native-float"
+import { numericForm, numericMode, numericRank, signedIndex, signedPostconditions } from "./order-signed"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
-import { cannotEncode, term, type Form, type Term, orderOperators, orderedUtf16Arguments } from "./number-order"
+import { cannotEncode, term, type Form, type Term, orderedUtf16Arguments } from "./number-order"
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
-import { floatUtf16Arguments, floatUtf16Comparison } from "./utf16-fp"
+import { floatUtf16Arguments, numericUtf16Comparison } from "./utf16-fp"
 import { UTF16_RETURN_TYPES } from "./utf16-model"
 
 interface Binding {
@@ -35,12 +36,8 @@ const bool = (expr: IrExpr): Term => term(expr, "other", PRIM_BOOL)
 /** Translate a dependency closure as a unit. Unsupported arithmetic must go
  * to the Float64 solver. Arithmetic on array indices remains mathematical
  * integer arithmetic, separated from the ordered elements they select. */
-export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic = false) => {
-  const rank = fp ? fpValue : orderOperators.rank
-  const literal = fp ? fpConstant : orderOperators.literal
-  const compare = fp ? fpBinary : checkedArithmetic ? orderOperators.checked : orderOperators.compare
-  const unary = fp ? fpUnary : orderOperators.unary
-  const extremum = fp ? fpExtremum : orderOperators.extremum
+export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic = false, signedZero = false) => {
+  const { rank, literal, compare, unary, extremum, same } = numericMode(fp, checkedArithmetic, signedZero)
   const typed = (t: IrType, form: Form): IrType => (fp ? nativeValueType(t, form) : t)
   const as = (expected: Form, v: Term): IrExpr => {
     if (expected === "rank") return rank(v)
@@ -55,19 +52,10 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
   const available = new Map([...mod.functions, ...(mod.helperFunctions ?? [])].map((fn) => [fn.dafnyName, fn]))
   const built = new Map<string, Compiled>()
   const busy = new Set<string>()
-  const physical = (t?: IrType): Form => {
-    const b = base(t)
-    if (b?.kind === "literal" && typeof b.value === "number") return "rank"
-    if (b?.kind === "prim") {
-      if (b.runtime === "bigint") return "bigint"
-      if (b.name === "nat" || b.mathematical) return "integer"
-      if (b.name === "int") return "rank"
-      if (b.name === "real") return fp ? "rank" : cannotEncode()
-    }
-    return "other"
-  }
+  const physical = (t?: IrType): Form => numericForm(base(t), fp)
   const index = (x: Term): IrExpr => {
     if (fp && x.form === "rank") return { kind: "call", name: "SpFpIndex", args: [x.expr] }
+    if (signedZero && x.form === "rank") return signedIndex(x)
     return as("integer", x)
   }
   const select = (t: IrType, v: Term): IrExpr => {
@@ -111,7 +99,9 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     if (fn.isRecursive && !result && physical(fn.returnType) === "bigint") result = { type: fn.returnType, form: "bigint" }
     // A recursive fold needs the accumulator ABI before compiling its own call.
     if (fn.isRecursive && !result && fp && physical(fn.returnType) === "rank") result = { type: fn.returnType, form: "rank" }
-    const paramForms = fn.params.map((p) => (safeIntegerInput(fn, p.name) ? "integer" : physical(p.type)))
+    // Number.isSafeInteger accepts both zeros. It cannot erase a sign that
+    // SameValue or floating-point division may inspect later.
+    const paramForms = fn.params.map((p) => (!signedZero && !fp && safeIntegerInput(fn, p.name) ? "integer" : physical(p.type)))
     const vars = new Map<string, Binding>(fn.params.map((p, i) => [p.name, { form: paramForms[i]!, type: p.type }]))
     for (const p of fn.postStateOutputs ?? []) vars.set(p.name, { type: p.type, form: physical(p.type) })
     if (fn.resultIdentity && fn.resultIdentityType) vars.set(fn.resultIdentity, { type: fn.resultIdentityType, form: physical(fn.resultIdentityType) })
@@ -123,12 +113,12 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       else vars.delete(name)
       return term
     }
-    const context: NumericContext = { fp, decls, base, physical, index, select, recordReads: new Set(), value: async (e, hint) => await value(e, hint) }
+    const context: NumericContext = { fp, signedZero, decls, base, physical, index, select, recordReads: new Set(), value: async (e, hint) => await value(e, hint) }
     const value = async (e: IrExpr, expected?: IrType): Promise<Term> => {
       switch (e.kind) {
         case "int":
           if (e.raw !== undefined) return term(e, "bigint", { kind: "prim", name: "int", runtime: "bigint" })
-          return Number.isSafeInteger(e.value) ? num(e) : literal(e.value)
+          return Number.isSafeInteger(e.value) && !((fp || signedZero) && Object.is(e.value, -0)) ? num(e) : literal(e.value)
         case "real":
           used = true
           return literal(e.value)
@@ -206,6 +196,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
         case "unop": {
           const operand = await value(e.expr)
           const arg = e.op === "-" ? numericOperand(operand, context, literal) : operand
+          if ((fp || signedZero) && e.op === "-" && arg.form === "integer" && (arg.expr.kind !== "int" || arg.expr.value === 0)) return unary("-", arg)
           if (arg.form === "rank") {
             used = true
             return unary(e.op, arg)
@@ -244,6 +235,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return term(e.op === "/" ? { ...expr, division: "bigint" } : expr, "bigint", PRIM_BIGINT)
           }
           if (l.form === "integer" && r.form === "integer") {
+            if (signedZero && (e.op === "%" || e.op === "*") && !e.referenceId) return cannotEncode()
+            if (fp && e.op === "*" && !e.referenceId) return compare(e.op, l, r)
             if (e.op === "/" || e.op === "%") {
               if (fp) return compare(e.op, l, r)
               const divisor = r.expr.kind === "unop" && r.expr.op === "-" ? r.expr.expr : r.expr
@@ -275,7 +268,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return term({ ...e, cond, thenExpr: t.expr, elseExpr: f.expr }, t.form, t.type ?? f.type)
         }
         case "call": {
-          const floatComparison = fp ? await floatUtf16Comparison(e.name, e.args, value) : undefined
+          const floatComparison = await numericUtf16Comparison(e.name, e.args, value, fp, compare)
           if (floatComparison !== undefined) return floatComparison
           const extrema = e.name === "MathMin" || e.name === "MathMax"
           const args = await mapAsync(e.args, async (arg) => (extrema ? numericOperand(await value(arg), context, literal) : await value(arg)))
@@ -294,14 +287,14 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return term({ ...e, args: passed }, sig.result.form, sig.result.type)
           }
           if (args.length === 1 && (e.name === "SpBigIntOfNumber" || e.name === "SpNumberOfBigInt")) {
-            return scalarConversion(e, args[0]!, base(args[0]!.type), fp)
+            return scalarConversion(e, signedZero ? numericRank(args[0]!) : args[0]!, base(args[0]!.type), fp)
           }
           if (e.name === "IntPow" && args.length === 2 && args[0]?.form === "integer" && args[1]?.form === "integer" && args[1].expr.kind === "int" && args[1].expr.value === 2)
             return num({ kind: "call", name: "SpSafeSquare", args: [args[0].expr] })
           const projection = aggregateCall(e, args, context)
           if (projection) return projection
-          if (!fp && e.name === "JsSameValue") return cannotEncode()
-          if (fp && e.name === "JsSameValue" && args.length === 2) return optionalNumericEquality(args[0]!, args[1]!, context, true, fpSameValue) ?? fpSameValue(args[0]!, args[1]!)
+          if (e.name === "JsSameValue" && !same) return cannotEncode()
+          if (same && e.name === "JsSameValue" && args.length === 2) return optionalNumericEquality(args[0]!, args[1]!, context, true, same) ?? same(args[0]!, args[1]!)
           if (e.name === "SpUtf16IndexInput" && args.length === 1) {
             const input = args[0]!
             if (input.form === "rank") return input
@@ -319,7 +312,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             // and integral overflow, even when its sort fixes the predicate.
             return bool({ kind: "let", name: "spObservedInteger", value: args[0].expr, body: { kind: "bool", value: e.name !== "IsNaN" } })
           }
-          const utf16Args = fp ? floatUtf16Arguments(e.name, args) : orderedUtf16Arguments(e.name, args)
+          const utf16Args = fp ? floatUtf16Arguments(e.name, args) : orderedUtf16Arguments(e.name, signedZero ? args.map(numericRank) : args)
           if (utf16Args !== undefined) used = true
           if (utf16Args === undefined && args.some((arg) => arg.form === "rank")) {
             used = true
@@ -373,7 +366,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       const v = await value(e)
       // The order embedding is strictly increasing on finite numbers.
       // Do not use the unsigned bits of a float, or round away a step.
-      if (!fp && v.form === "rank") return { kind: "call", name: "SpOrderMeasure", args: [v.expr] }
+      if (!fp && v.form === "rank") return { kind: "call", name: "SpOrderMeasure", args: [signedZero ? numericRank(v).expr : v.expr] }
       return raw(v)
     }
     const returns = new Map<IrStmt, Term>()
@@ -408,8 +401,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return { ...s, stmts: await statements(s.stmts) }
           case "if":
             return { ...s, cond: await expression(s.cond), thenBranch: await statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: await statements(s.elseBranch) } : {}) }
-          case "while":
-            return {
+          case "while": {
+            const loop = {
               ...s,
               cond: await expression(s.cond),
               body: await statements(s.body),
@@ -417,6 +410,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
               decreases: await mapAsync(s.decreases, measure),
               ...(s.step ? { step: await statements(s.step) } : {}),
             }
+            return signedZero ? withRankMeasure(loop) : loop
+          }
           case "return": {
             if (!s.value) return s
             const v = await value(s.value, fn.returnType)
@@ -460,6 +455,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return s
       }
     }
+    const postconditions = signedZero ? signedPostconditions : (clauses: IrExpr[]) => clauses
     const mapped = {
       ...fn,
       params: fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })),
@@ -467,7 +463,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
       requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context, context.recordReads)), ...requires],
       body: inferCounterBounds(body.map(finalize), new Set([...vars.keys(), ...constants.keys(), ...available.keys()])),
-      ensures: withSlotObligations(await mapAsync(fn.ensures, expression)),
+      ensures: postconditions(withSlotObligations(await mapAsync(fn.ensures, expression))),
       decreases: await mapAsync(fn.decreases, measure),
       ...(bodyValue ? { bodyExpr: finalizeValue(bodyValue) } : {}),
     }

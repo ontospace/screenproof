@@ -5,10 +5,16 @@ import { checkDafnyVacuity } from "../vacuity"
 import { translateCounterexamples, hasSourceWitness } from "./contract-findings"
 import { emitTsModuleDafny, UNLOWERED_DFY_RE } from "./emit"
 import { hasPreconditionWitness } from "./precondition-witness"
+import { proveEmitted } from "./frame-proof"
 import { referenceWitness } from "./reference-witness"
 import { treeShakeIrModule } from "./tree-shake"
 import type { ContractFinding, IrFunction, IrModule, TsDafnyVerifyOptions, TsDafnyVerifyResult } from "./types"
 import { scrubDafnyTempPaths } from "./verify-helpers"
+
+// Display names can repeat across imported declarations. Keep the source
+// and resolved member identity until all proof alternatives are combined.
+export const rootId = (fn: Pick<IrFunction, "filePath" | "line" | "dafnyName">): string => JSON.stringify([fn.filePath, fn.line, fn.dafnyName])
+export type NativeBatch = TsDafnyVerifyResult & { readonly verifiedRootIds: readonly string[]; readonly usedFrames?: true }
 
 const chooseRoots = (mod: IrModule, roots: readonly IrFunction[]): IrModule => {
   const active = new Set(roots)
@@ -54,7 +60,7 @@ const proveReferenceWitness = async (mod: IrModule, fn: IrFunction, opts: TsDafn
   while (existing.has(name)) name += "_"
   const witness = await referenceWitness(mod, fn, name)
   if (!witness) return false
-  const { dfySource } = emitTsModuleDafny(witness, { treeShake: true })
+  const { dfySource } = await emitTsModuleDafny(witness, { treeShake: true })
   if (UNLOWERED_DFY_RE.test(dfySource)) return false
   const outcome = await proveDafnyWithBayleaf(dfySource, {
     fileName: `${mod.name}_witness.dfy`,
@@ -72,17 +78,18 @@ const proveReferenceWitness = async (mod: IrModule, fn: IrFunction, opts: TsDafn
   return outcome.status === "verified" && outcome.members.some((member) => member.name === `${mod.name}.${name}` && member.kind === "correctness" && member.outcome === "Correct")
 }
 
-const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<TsDafnyVerifyResult> => {
+const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<NativeBatch> => {
   const startedAt = Date.now()
   const filePath = mod.filePath
   const activeMod = chooseRoots(mod, nativeFns)
-  const activeEmitted = emitTsModuleDafny(activeMod, { treeShake: true, isolateAssertions: opts.isolateAssertions === true })
-  const incompleteBatch = (finding: ContractFinding, dfySource = activeEmitted.dfySource, status: TsDafnyVerifyResult["status"] = "unknown"): TsDafnyVerifyResult => ({
+  const activeEmitted = await emitTsModuleDafny(activeMod, { treeShake: true, isolateAssertions: opts.isolateAssertions === true })
+  const incompleteBatch = (finding: ContractFinding, dfySource = activeEmitted.dfySource, status: TsDafnyVerifyResult["status"] = "unknown"): NativeBatch => ({
     filePath,
     status,
     reason: finding.message,
     verifiedCount: 0,
     verifiedFunctions: [],
+    verifiedRootIds: [],
     failedCount: 0,
     members: [],
     counterexamples: [],
@@ -137,7 +144,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
         while (existing.has(name) || probeMap.has(name)) name += "_"
         probeMap.set(name, fn)
       }
-      const probeSource = emitTsModuleDafny(probeModule(activeMod, probeMap), { treeShake: true }).dfySource
+      const probeSource = (await emitTsModuleDafny(probeModule(activeMod, probeMap), { treeShake: true })).dfySource
       const probeRes = await proveDafnyWithBayleaf(probeSource, {
         fileName: `${activeMod.name}_vac.dfy`,
         ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
@@ -195,7 +202,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
   const seeds = opts.seeds && opts.seeds.length > 0 ? opts.seeds : [0]
   let lastRes: Awaited<ReturnType<typeof proveDafnyWithBayleaf>> | undefined
   for (const seed of seeds) {
-    lastRes = await proveDafnyWithBayleaf(activeEmitted.dfySource, {
+    lastRes = await proveEmitted(activeEmitted, {
       fileName: `${activeMod.name}.dfy`,
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       seed,
@@ -215,7 +222,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
 
   let res = lastRes!
   if (res.status === "sat" && res.members.length === 0) {
-    res = await proveDafnyWithBayleaf(activeEmitted.dfySource, {
+    res = await proveEmitted(activeEmitted, {
       fileName: `${activeMod.name}.dfy`,
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       seed: seeds[0] ?? 0,
@@ -238,17 +245,21 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     if (entries !== undefined) entries.push(member)
     else checkedMembers.set(name, [member])
   }
-  const verifiedFunctions = nativeFns
-    .filter((fn) => {
-      const own = checkedMembers.get(fn.dafnyName)
-      if (own === undefined || !own.every((m) => m.outcome === "Correct")) return false
-      if (res.status === "verified") return true
-      // A caller can succeed conditionally on an unproved callee's postcondition.
-      const reachable = chooseRoots(mod, [fn])
-      const names = new Set([...reachable.functions, ...(reachable.helperFunctions ?? [])].map((f) => f.dafnyName))
-      return res.members.every((m) => m.outcome === "Correct" || !names.has(m.name.replace(/^[^.]+\./, "")))
-    })
-    .map((fn) => fn.name)
+  const framesChecked = [...(activeEmitted.frameMembers ?? [])].every((name) => {
+    const members = checkedMembers.get(name)
+    return members?.some((m) => m.kind === "correctness") && members.every((m) => m.outcome === "Correct")
+  })
+  const verifiedRoots = nativeFns.filter((fn) => {
+    if (!framesChecked) return false
+    const own = checkedMembers.get(fn.dafnyName)
+    if (own === undefined || !own.every((m) => m.outcome === "Correct")) return false
+    if (res.status === "verified") return true
+    // A caller can succeed conditionally on an unproved callee's postcondition.
+    const reachable = chooseRoots(mod, [fn])
+    const names = new Set([...reachable.functions, ...(reachable.helperFunctions ?? [])].map((f) => f.dafnyName))
+    return res.members.every((m) => m.outcome === "Correct" || !names.has(m.name.replace(/^[^.]+\./, "")))
+  })
+  const verifiedFunctions = verifiedRoots.map((fn) => fn.name)
   const verifiedCount = verifiedFunctions.length
   const violationFindings: ContractFinding[] = counterexamples.map((ce) =>
     ce.replayed === true
@@ -294,7 +305,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
   const timeouts: ContractFinding[] = []
   if (res.status === "timeout") {
     for (const fn of nativeFns) {
-      if (verifiedFunctions.includes(fn.name) || violationFindings.some((f) => f.functionName === fn.name && f.severity === "error")) continue
+      if (verifiedRoots.includes(fn) || violationFindings.some((f) => f.filePath === fn.filePath && f.functionName === fn.name && f.severity === "error")) continue
       const own = checkedMembers.get(fn.dafnyName)
       const message = opts.signal?.aborted
         ? "Verification was cancelled."
@@ -318,6 +329,8 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     ...(res.backendUsed !== undefined ? { backendUsed: res.backendUsed } : {}),
     verifiedCount,
     verifiedFunctions,
+    ...(activeEmitted.frameMembers ? { usedFrames: true as const } : {}),
+    verifiedRootIds: verifiedRoots.map(rootId),
     failedCount,
     members: res.members,
     findings,
@@ -334,8 +347,8 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
 
 /** Narrow an invalid program to the affected roots. Do not omit helpers
  * when bisecting, or claim success for the original program on partial data. */
-export const verifyNativeBatches = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<readonly TsDafnyVerifyResult[]> => {
-  const batches: TsDafnyVerifyResult[] = []
+export const verifyNativeBatches = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<readonly NativeBatch[]> => {
+  const batches: NativeBatch[] = []
   const run = async (group: readonly IrFunction[]): Promise<void> => {
     const part = await verifyBatch(mod, group, opts)
     const blocked = part.members.length === 0 && (part.status === "unknown" || part.status === "error")

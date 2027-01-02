@@ -26,7 +26,7 @@ const VALID_ENGINES = ["auto", "blood", "chromium"] as const
 const VALID_FORMATS = ["pretty", "compact", "json", "sarif", "github"] as const
 const VALID_CHECK_STEPS = ["static", "formal", "extract", "deep", "smt", "prove", "fuzz", "plugins", "crawl"] as const
 
-const FALLBACK_CLI_VERSION = "3.0.0"
+const FALLBACK_CLI_VERSION = "2.3.0"
 const VALID_GUARD_MODES = ["throw", "log"] as const
 
 const NO_STEP_FLAGS: ReadonlyArray<readonly ["no-deep" | "no-smt" | "no-prove" | "no-fuzz" | "no-extract" | "no-plugins", CheckStep]> = [

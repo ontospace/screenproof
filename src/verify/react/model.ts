@@ -44,6 +44,7 @@ export interface Atom {
   readonly type: "boolean" | "number" | "string" | "unknown" | "object" | "function"
   readonly domain?: readonly Primitive[]
   readonly nullable?: { readonly present: Atom["type"]; readonly absent: readonly (null | undefined)[] }
+  readonly producer?: TsNode
   readonly intrinsic?: "uuid-v4" | "clock" | "random" | "external-promise" | "response-status" | "filtered-status"
   readonly origin: "input" | "reactive" | "element" | "index" | "global" | "opaque" | "snapshot"
   readonly root?: string
@@ -271,6 +272,8 @@ export interface Component {
 }
 
 export interface Runtime {
+  /** Shared across all candidate environments for a component. */
+  readonly work?: RunState["work"]
   readonly captureDependencies?: true
   readonly program: DataflowProgram
   readonly options: ReactVerifyOptions

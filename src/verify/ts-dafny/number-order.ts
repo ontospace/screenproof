@@ -31,6 +31,8 @@ export interface Term {
   readonly expr: IrExpr
   readonly form: Form
   readonly type?: IrType
+  /** IEEE addition of a finite constant cannot cross the unshifted operand in the opposite direction. */
+  readonly displacement?: { readonly base: Term; readonly increasing: boolean }
 }
 export const term = (expr: IrExpr, form: Form = "other", type?: IrType): Term => ({ expr, form, ...(type ? { type } : {}) })
 export const cannotEncode = (): never => {

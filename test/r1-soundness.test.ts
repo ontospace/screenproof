@@ -21,7 +21,7 @@ const HAS_BAYLEAF = findBayleafBinary() !== undefined
 const lowerAndEmit = async (code: string, filePath = "test.ts") => {
   const sf = await parseSource(filePath, code)
   const mod = await lowerTsModule(ts, sf)
-  return { mod, emitted: emitTsModuleDafny(mod) }
+  return { mod, emitted: await emitTsModuleDafny(mod) }
 }
 
 describe("R1 ts-dafny soundness — all 15 exploit families fail closed", () => {

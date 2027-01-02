@@ -55,7 +55,7 @@ export const createReplay = (mod: IrModule) => {
     savedState.set(fn, needed)
     return needed
   }
-  const constants = new Map(mod.consts.map((c) => [c.name, c.value]))
+  const constants = new Map((mod.sourceConsts ?? mod.consts).map((c) => [c.name, c.value]))
   const tags = new Map<string, { key: string; value: Value }>()
   for (const d of mod.sourceTypes ?? mod.types)
     if (d.kind === "datatype" && d.tagField) {
@@ -64,6 +64,7 @@ export const createReplay = (mod: IrModule) => {
   let remaining = 300_000
   const attempt = (root: IrFunction, inputs: Value[], feasibilityOnly = false, detectCycles = false, detectDefinedness = false): Refutation | undefined => {
     const { identity, snapshot, equivalentKey } = replayHeap()
+    const moduleValues = new Map<string, Value>()
     let domainEstablished = false
     let steps = 16_384
     const tick = () => {
@@ -105,8 +106,12 @@ export const createReplay = (mod: IrModule) => {
             return e.isUndefined === false ? null : undefined
           case "var": {
             if (vars.has(e.name)) return vars.get(e.name)
+            if (moduleValues.has(e.name)) return moduleValues.get(e.name)
             const c = constants.get(e.name)
-            return c ? val(c) : noReplay()
+            if (!c) return noReplay()
+            const value = val(c)
+            moduleValues.set(e.name, value)
+            return value
           }
           case "old":
             return before ? evalExpr(e.expr, new Map([...vars, ...before])) : noReplay()

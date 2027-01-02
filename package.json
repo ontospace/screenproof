@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "3.0.0",
+  "version": "2.3.0",
   "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript, JavaScript, CSS, SCSS/Sass, and Tailwind across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Next.js, HTTP servers, DB, Prisma, Web, and Node",
   "license": "MIT",
   "homepage": "https://onto.space/screenproof",

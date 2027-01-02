@@ -1,7 +1,7 @@
 import { flatMapAsync } from "../../lang/ts/async"
 import type { Expression, ForStatement, Node, Statement, SwitchStatement, VariableDeclarationList, WhileStatement } from "../../lang/ts"
 import type { Execution } from "./execute"
-import { branch, cap, isError, opaque, select, sourceSite, UNDEFINED, type Branch, type RenderState, type Value } from "./render-ir"
+import { branch, cap, expandPaths, isError, opaque, select, sourceSite, UNDEFINED, type Branch, type RenderState, type Value } from "./render-ir"
 import { arrayItems, conditionOf, jsEqual, materialize } from "./render-values"
 
 type Completion = { readonly kind: "next" } | { readonly kind: "return" | "throw"; readonly value: Value } | { readonly kind: "break" | "continue"; readonly label?: string }
@@ -13,15 +13,11 @@ const complete = (r: Branch<Value>): Branch<Completion> => (isError(r.value) ? b
 const declarations = async (ex: Execution, state: RenderState, list: VariableDeclarationList): Promise<Branch<Completion>[]> => {
   let paths = [follow(state)]
   for (const declaration of list.declarations) {
-    paths = cap(
-      ex.ctx,
-      list,
-      await flatMapAsync(paths, async (path) => {
-        if (path.value.kind !== "next") return [path]
-        const initialized = declaration.initializer ? await ex.evaluate(path.state, declaration.initializer) : [branch(path.state, UNDEFINED)]
-        return await flatMapAsync(initialized, async (entry) => (await ex.bind(entry.state, declaration.name, entry.value)).map(complete))
-      })
-    )
+    paths = await expandPaths(ex.ctx, list, paths, async (path) => {
+      if (path.value.kind !== "next") return [path]
+      const initialized = declaration.initializer ? await ex.evaluate(path.state, declaration.initializer) : [branch(path.state, UNDEFINED)]
+      return await flatMapAsync(initialized, async (entry) => (await ex.bind(entry.state, declaration.name, entry.value)).map(complete))
+    })
   }
   return paths
 }
@@ -53,7 +49,7 @@ const forLoop = async (ex: Execution, state: RenderState, stmt: ForStatement | W
       ? await declarations(ex, state, initialize)
       : (await ex.evaluate(state, initialize)).map(complete)
   let active = start
-  let exits: Branch<Completion>[] = []
+  const exits: Branch<Completion>[] = []
   for (let step = 0; step < 96 && active.length; step++) {
     const run = async (current: RenderState): Promise<Branch<Completion>[]> => await executeStatement(ex, current, stmt.statement)
     const entered = cap(
@@ -87,7 +83,9 @@ const forLoop = async (ex: Execution, state: RenderState, stmt: ForStatement | W
         return isFor && stmt.incrementor ? (await ex.evaluate(completed.state, stmt.incrementor)).map(complete) : [follow(completed.state)]
       })
     )
-    exits = cap(ex.ctx, stmt, exits)
+    // Exits precede all future iterations. Once the retained prefix
+    // overflows, no later path can change it.
+    if (exits.length > ex.ctx.maxPaths) return cap(ex.ctx, stmt, exits)
   }
   return cap(ex.ctx, stmt, [...exits, ...active.map((entry) => unknown(entry.state, stmt, "Loop needs more than 96 modeled iterations."))])
 }
@@ -248,7 +246,7 @@ const executeStatement = async (ex: Execution, state: RenderState, stmt: Stateme
 export const executeStatements = async (ex: Execution, state: RenderState, statements: readonly Statement[]): Promise<Branch<Completion>[]> => {
   let paths = [follow(state)]
   for (const statement of statements) {
-    paths = cap(ex.ctx, statement, await flatMapAsync(paths, async (path) => (path.value.kind === "next" ? await executeStatement(ex, path.state, statement) : [path])))
+    paths = await expandPaths(ex.ctx, statement, paths, async (path) => (path.value.kind === "next" ? await executeStatement(ex, path.state, statement) : [path]))
   }
   return paths
 }

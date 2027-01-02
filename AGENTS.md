@@ -76,7 +76,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 - `src/react/`, `src/expo/`, `src/effect/`, `src/bundler/` — Framework and bundler adapters.
 - `src/frameworks/` — Modular framework plugin registry ([`types.ts`](./src/frameworks/types.ts), [`registry.ts`](./src/frameworks/registry.ts), [`index.ts`](./src/frameworks/index.ts), [`sdk.ts`](./src/frameworks/sdk.ts)) and 13 per-framework plugins (`react/`, `expo/`, `vue/`, `svelte/`, `solid/`, `angular/`, `nextjs/`, `http/`, `db/`, `prisma/`, `effect/`, `web/`, `node/`) backed by 26 Dafny kernels (1 core + 25 frameworks) under `specs/`. Adding a new framework requires one folder under `src/frameworks/<name>/` and one entry in `BUILTIN_FRAMEWORK_PLUGINS`.
 - `assets/` — Brand SVGs and PNGs ([`mark.svg`](./assets/mark.svg), [`logo-light.svg`](./assets/logo-light.svg), [`logo-dark.svg`](./assets/logo-dark.svg), [`logo-light.png`](./assets/logo-light.png), [`logo-dark.png`](./assets/logo-dark.png), [`icon.png`](./assets/icon.png), [`social-card.png`](./assets/social-card.png)).
-- `docs/` — User documentation ([cli.md](./docs/cli.md), [frameworks.md](./docs/frameworks.md), [engines.md](./docs/engines.md), [authoring.md](./docs/authoring.md), [integrations.md](./docs/integrations.md), [migration-v3.md](./docs/migration-v3.md)).
+- `docs/` — User documentation ([cli.md](./docs/cli.md), [frameworks.md](./docs/frameworks.md), [engines.md](./docs/engines.md), [authoring.md](./docs/authoring.md), [integrations.md](./docs/integrations.md), [migration-2.3.md](./docs/migration-2.3.md)).
 - `skill/` — Bundled agent reference loaded by `screenproof skill` (15 topics).
 
 ## Running Screenproof on a project
@@ -150,4 +150,4 @@ bunx screenproof skill [react|expo|vue|svelte|solid|angular|nextjs|http|db|prism
 - [Engines, proof levels, and browser oracle](./docs/engines.md)
 - [Authoring plugins, kernels, and library contracts](./docs/authoring.md)
 - [Integrations (ESLint/Oxlint, bundlers, CI)](./docs/integrations.md)
-- [Migrating to v3.0.0](./docs/migration-v3.md)
+- [Migrating to 2.3.0](./docs/migration-2.3.md)

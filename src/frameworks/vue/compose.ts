@@ -31,15 +31,27 @@ const buildDestructureMethod = (name: string, ob: VueObligation): string | undef
   if (ob.symbolic?.kind !== "destructure" || ob.symbolic.steps.length === 0) return undefined
   const steps = ob.symbolic.steps
   const replay = steps.map((s) => (s.isStore ? `    b := DestructureStore(${s.usesRefHelper});` : `    b := DestructureBinding(b, ${s.usesRefHelper});`))
+  const scope = ob.symbolic.lifetime ?? "retained"
+  // Model a replacement between two observations. Invocation-local
+  // bindings are re-created. Reactive callbacks can only re-run when
+  // the read subscribed their effect to the mutation.
+  const source = scope === "tracked" ? "ReactiveProxy" : "b"
+  const subscription = scope === "invocation" ? "initial" : `TrackRead(initial, 1, 0, ${source})`
+  const activation =
+    scope === "tracked" ? "if 1 in updated.notified then InitProxyStore(updated.target) else updated" : scope === "invocation" ? "InitProxyStore(updated.target)" : "updated"
   return [
-    `  method ${name}(v0: int, v1: int) returns (tracked: bool, observed: int)`,
+    `  method ${name}(v0: int, v1: int) returns (observed: int)`,
     "    requires v0 != v1",
-    "    ensures tracked && observed == v1",
+    "    ensures observed == v1",
     "  {",
     "    var b: BindingKind := ReactiveProxy;",
     ...replay,
-    "    tracked := TracksUpdates(b);",
-    "    observed := ReadObservedVersion(b, v0, v1);",
+    "    var initial := InitProxyStore(map[0 := v0]);",
+    `    var subscribed := ${subscription};`,
+    "    var updated := MutateTarget(subscribed, 0, v1);",
+    ...(scope === "invocation" ? [] : ["    assert 1 in updated.notified;"]),
+    `    var current := ${activation};`,
+    "    observed := ReadBinding(current, 0, b);",
     "  }",
   ].join("\n")
 }
@@ -74,6 +86,16 @@ const cleanCounterexample = (ob: VueObligation, member: BayleafMemberOutcome | u
   return pickFrameworkCounterexample(member?.counterexample, ob.counterexample)
 }
 
+const bindingDetail = (ob: VueObligation): string => {
+  if (ob.symbolic?.kind === "destructure") {
+    if (ob.symbolic.lifetime === "invocation")
+      return "Each new invocation reads the replacement value at binding time. Later asynchronous uses of that snapshot are outside this claim."
+    if (ob.symbolic.lifetime === "tracked") return "The proxy read subscribes its effect. A replacement notifies the effect and its next evaluation reads the new value."
+    return "The retained reference observes the current proxy value after replacement."
+  }
+  return "Lowered source obligation verified by Bayleaf against vue/ReactivityKernel."
+}
+
 const recordMember = async (
   ob: VueObligation,
   member: BayleafMemberOutcome | undefined,
@@ -90,7 +112,7 @@ const recordMember = async (
       subject: ob.ruleId,
       property: `${ob.file}:${ob.line} ${ob.subject}`,
       level,
-      detail: cycle?.detail ?? "Lowered source obligation verified by Bayleaf against vue/ReactivityKernel.",
+      detail: cycle?.detail ?? bindingDetail(ob),
     })
   } else {
     const ce = cycle?.counterexample ?? (status === "refuted" ? cleanCounterexample(ob, member) : undefined)

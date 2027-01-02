@@ -12,6 +12,7 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   ...UTF16_PRELUDE,
   ...INTEGER_FLOAT_PRELUDE,
   ...NATIVE_FLOAT_PRELUDE,
+  SpZeroRank: { deps: [], code: "function SpZeroRank(x:int):int { if x == -1 then 0 else x }" },
   MIN_SAFE_INT: {
     deps: [],
     code: "const MIN_SAFE_INT: int := -9007199254740991",

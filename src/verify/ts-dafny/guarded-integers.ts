@@ -1,7 +1,8 @@
-import { verifyNativeBatches } from "./native-batch"
+import { rootId, verifyNativeBatches, type NativeBatch } from "./native-batch"
 import { createOrderCompiler } from "./order-module"
-import { functionExpressions, visitDistinctExpressions } from "./reference-call-ir"
-import type { IrFunction, IrModule, TsDafnyVerifyOptions, TsDafnyVerifyResult } from "./types"
+import { verifyScheduled } from "./proof-schedule"
+import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
+import type { IrFunction, IrModule, TsDafnyVerifyOptions } from "./types"
 
 // This IR scan only schedules an alternative proof. A guard may be on the
 // wrong branch or test an unrelated value. Bayleaf must establish exact
@@ -22,7 +23,7 @@ const worthTrying = (fn: IrFunction): boolean => {
 
 export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions) => {
   const accepted = new Set<string>()
-  const batches: TsDafnyVerifyResult[] = []
+  const batches: NativeBatch[] = []
   let compiler: ReturnType<typeof createOrderCompiler> | undefined
   for (const root of roots) {
     if (opts.signal?.aborted || !worthTrying(root)) continue
@@ -32,10 +33,96 @@ export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFun
     const [proof] = await verifyNativeBatches(compiler.compiledModule(), [lowered], opts)
     // A failed precondition here is a limitation of this encoding, not a
     // source error. Preserve the full IEEE path for every unproved root.
-    if (proof?.status !== "verified" || !proof.receipt || proof.verifiedCount !== 1 || !proof.verifiedFunctions?.includes(root.name)) continue
+    if (proof?.status !== "verified" || !proof.receipt || proof.verifiedCount !== 1 || !proof.verifiedRootIds.includes(rootId(root))) continue
     if (proof.failedCount || proof.findings.length || proof.counterexamples.length) continue
     accepted.add(root.dafnyName)
     batches.push(proof)
   }
   return { accepted, batches }
+}
+
+const signedCandidate = (fn: IrFunction): boolean => {
+  if (!fn.ensuresText?.length) return false
+  let sameValue = false
+  let safe = false
+  let indexed = false
+  let inductive = false
+  visitStatements(fn.body, (s) => {
+    if (s.kind === "while" && s.invariants.length) inductive = true
+  })
+  for (const part of functionExpressions(fn)) {
+    visitDistinctExpressions(part, (e) => {
+      if (e.kind === "call" && e.name === "JsSameValue") sameValue = true
+      if (e.kind === "call" && e.name === "IsSafeInt") safe = true
+      if (e.kind === "index" || e.kind === "indexUpdate") indexed = true
+    })
+    if (sameValue || (safe && (indexed || inductive))) return true
+  }
+  return false
+}
+
+// Keep the original FP closure available. A rank conversion is a partial
+// operation. Even a single unproved conversion in a dependency invalidates
+// that alternative, and a signed-rank countermodel may use a non-IEEE code.
+export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<readonly NativeBatch[]> => {
+  if (!roots.length || opts.signal?.aborted) return verifyNativeBatches(floats, roots, opts)
+  const active = new Set(roots.map(rootId))
+  const compiler = createOrderCompiler(source, false, false, true)
+  const candidates: IrFunction[] = []
+  for (const fn of source.functions) {
+    if (!active.has(rootId(fn)) || !signedCandidate(fn)) continue
+    const compiled = await compiler.lower(fn)
+    if (compiled) candidates.push(compiled)
+  }
+  const covered = new Set<string>()
+  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, async (mod, stage, options) => certifiedSubset(mod, stage, options, covered), true)
+  for (const batch of ranked) for (const id of batch.verifiedRootIds) covered.add(id)
+  return [
+    ...ranked,
+    ...(await verifyScheduled(
+      floats,
+      roots.filter((fn) => !covered.has(rootId(fn))),
+      opts,
+      verifyNativeBatches
+    )),
+  ]
+}
+
+// A failed conversion in one root must not force unrelated roots onto
+// the Float64 path. Recheck the smaller closure to obtain its own receipt.
+// Partial member results only schedule work, never certify a root.
+const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[], opts: TsDafnyVerifyOptions, covered: Set<string>): Promise<readonly NativeBatch[]> => {
+  const batches = await verifyNativeBatches(mod, candidates, opts)
+  // An abstract countermodel alone proves nothing about the source. A
+  // confirmed concrete execution of that very member refutes its contract
+  // in either numeric encoding. Never reuse a failure in a dependency.
+  const [only] = candidates
+  const [batch] = batches
+  if (only && candidates.length === 1 && batches.length === 1 && batch?.status === "sat" && !batch.verifiedCount && batch.failedCount === 1 && batch.findings.length === 1) {
+    const [witness] = batch.counterexamples
+    if (
+      witness?.confirmedObligation &&
+      witness.replayed &&
+      witness.functionName === only.name &&
+      witness.filePath === only.filePath &&
+      witness.line === only.line &&
+      batch.members.some((m) => m.outcome === "Errors" && m.name === mod.name + "." + only.dafnyName)
+    ) {
+      covered.add(rootId(only))
+      return batches
+    }
+  }
+  // A checked summary may omit a fact its caller needs. Preserve the
+  // original inline encoding as the precise alternative in that case.
+  if (mod.proofFrames && !opts.signal?.aborted && batches.some((b) => b.usedFrames && (b.status === "unknown" || b.status === "error"))) {
+    const { proofFrames: _previous, ...inline } = mod
+    return certifiedSubset(inline, candidates, opts, covered)
+  }
+  const checked = new Set(batches.flatMap((batch) => batch.verifiedRootIds))
+  const subset = candidates.filter((fn) => checked.has(rootId(fn)))
+  if (subset.length === candidates.length) {
+    const complete = batches.every((batch) => batch.status === "verified" && batch.receipt && !batch.failedCount && !batch.findings.length && !batch.counterexamples.length)
+    return complete && checked.size === candidates.length ? batches : []
+  }
+  return !opts.signal?.aborted && subset.length ? certifiedSubset(mod, subset, opts, covered) : []
 }

@@ -1,8 +1,11 @@
 // Emits clean self-contained Dafny .dfy source from ts-dafny IR using TsPrelude definitions.
+import { flatMapAsync, mapAsync } from "../../lang/ts/async"
 import { escapeDafnyUtf16 as escapeDafnyString } from "./case-conversion"
 import { memberMeta } from "./contract-findings"
 import { emitTypeDecl, expandPrelude } from "./emit-declarations"
 import { appendEmitHelpers } from "./emit-helpers"
+import { frameProofParts } from "./emit-frames"
+import { refinementPredicates } from "./emit-refinements"
 import { isStringIrType, withEmitBindings, type EmitCtx, type EmitTypeEnv } from "./emit-scope"
 import { modelFieldType, readDiscriminant } from "./lower-discriminant"
 import { dafnySafeName } from "./lower-stmt-helpers"
@@ -131,7 +134,7 @@ const exprMentionsReal = (e: IrExpr, realNames: ReadonlySet<string>): boolean =>
   }
 }
 
-const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
+const emitExpr = async (e: IrExpr, ctx: EmitCtx, coerceReal = false): Promise<string> => {
   const { realNames } = ctx
   switch (e.kind) {
     case "int":
@@ -149,15 +152,15 @@ const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
     case "var":
       return e.name
     case "old":
-      return `old(${emitExpr(e.expr, ctx)})`
+      return `old(${await emitExpr(e.expr, ctx)})`
     case "field": {
       const owner = inferIrType(e.target, ctx)
       const tag = owner === undefined ? undefined : readDiscriminant(e.target, e.field, owner, ctx.env.typeDecls)
-      return tag === undefined ? `${emitExpr(e.target, ctx)}.${dafnySafeName(e.field)}` : emitExpr(tag, ctx, coerceReal)
+      return tag === undefined ? `${await emitExpr(e.target, ctx)}.${dafnySafeName(e.field)}` : await emitExpr(tag, ctx, coerceReal)
     }
     case "index": {
-      const targetStr = emitExpr(e.target, ctx)
-      const idxStr = emitExpr(e.index, ctx)
+      const targetStr = await emitExpr(e.target, ctx)
+      const idxStr = await emitExpr(e.index, ctx)
       if (isStringIrExpr(e.target, ctx)) {
         if (e.index.kind === "int" && e.index.raw === undefined) return `${targetStr}[${e.index.value}..${e.index.value + 1}]`
         if (e.index.kind === "var") return `${targetStr}[${e.index.name}..${e.index.name} + 1]`
@@ -166,37 +169,37 @@ const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
       return `${targetStr}[${idxStr}]`
     }
     case "len":
-      return `|${emitExpr(e.target, ctx)}|`
+      return `|${await emitExpr(e.target, ctx)}|`
     case "indexUpdate":
-      return `${emitExpr(e.target, ctx)}[${emitExpr(e.index, ctx)} := ${emitExpr(e.value, ctx)}]`
+      return `${await emitExpr(e.target, ctx)}[${await emitExpr(e.index, ctx)} := ${await emitExpr(e.value, ctx)}]`
     case "tupleItem":
-      return `${emitExpr(e.target, ctx)}.${e.position}`
+      return `${await emitExpr(e.target, ctx)}.${e.position}`
     case "seqInit":
-      return `seq(${emitExpr(e.len, ctx)}, ${e.name} requires ${emitExpr(e.guard, ctx)} => ${emitExpr(e.body, ctx)})`
+      return `seq(${await emitExpr(e.len, ctx)}, ${e.name} requires ${await emitExpr(e.guard, ctx)} => ${await emitExpr(e.body, ctx)})`
     case "mapInit": {
       const bodyCtx = withEmitBindings(ctx, [{ name: e.name, type: e.keyType }])
-      return `(map ${e.name}: ${formatIrType(e.keyType)} | ${e.name} in ${emitExpr(e.target, ctx)} :: ${emitExpr(e.body, bodyCtx)})`
+      return `(map ${e.name}: ${formatIrType(e.keyType)} | ${e.name} in ${await emitExpr(e.target, ctx)} :: ${await emitExpr(e.body, bodyCtx)})`
     }
     case "unop":
-      return e.op === "!" ? `!(${emitExpr(e.expr, ctx)})` : `-(${emitExpr(e.expr, ctx, coerceReal)})`
+      return e.op === "!" ? `!(${await emitExpr(e.expr, ctx)})` : `-(${await emitExpr(e.expr, ctx, coerceReal)})`
     case "binop": {
       if (e.op === "%" && !exprMentionsReal(e.left, realNames) && !exprMentionsReal(e.right, realNames)) {
-        return `JsMod(${emitExpr(e.left, ctx)}, ${emitExpr(e.right, ctx)})`
+        return `JsMod(${await emitExpr(e.left, ctx)}, ${await emitExpr(e.right, ctx)})`
       }
       if (e.op === "/" && !coerceReal && !exprMentionsReal(e.left, realNames) && !exprMentionsReal(e.right, realNames)) {
-        if (e.division === "bigint" || (e.division === undefined && ctx.bigintArithmetic)) return `JsIntDiv(${emitExpr(e.left, ctx)}, ${emitExpr(e.right, ctx)})`
+        if (e.division === "bigint" || (e.division === undefined && ctx.bigintArithmetic)) return `JsIntDiv(${await emitExpr(e.left, ctx)}, ${await emitExpr(e.right, ctx)})`
         // Exact JS integer division idiom: (a - (a % b)) / b == JsIntDiv(a, b).
         if (
           e.left.kind === "binop" &&
           e.left.op === "-" &&
           e.left.right.kind === "binop" &&
           e.left.right.op === "%" &&
-          emitExpr(e.left.left, ctx) === emitExpr(e.left.right.left, ctx) &&
-          emitExpr(e.right, ctx) === emitExpr(e.left.right.right, ctx)
+          (await emitExpr(e.left.left, ctx)) === (await emitExpr(e.left.right.left, ctx)) &&
+          (await emitExpr(e.right, ctx)) === (await emitExpr(e.left.right.right, ctx))
         ) {
-          return `JsIntDiv(${emitExpr(e.left.left, ctx)}, ${emitExpr(e.right, ctx)})`
+          return `JsIntDiv(${await emitExpr(e.left.left, ctx)}, ${await emitExpr(e.right, ctx)})`
         }
-        return `((${emitExpr(e.left, ctx)} as real) / (${emitExpr(e.right, ctx)} as real))`
+        return `((${await emitExpr(e.left, ctx)} as real) / (${await emitExpr(e.right, ctx)} as real))`
       }
       const isCmpOrArith =
         e.op === "+" || e.op === "-" || e.op === "*" || e.op === "/" || e.op === "<" || e.op === "<=" || e.op === ">" || e.op === ">=" || e.op === "==" || e.op === "!="
@@ -215,8 +218,8 @@ const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
             ? ({ kind: "field", target: e.right, field: "value" } as IrExpr)
             : e.right
       const needReal = isCmpOrArith && (exprMentionsReal(leftExpr, realNames) || exprMentionsReal(rightExpr, realNames))
-      const l = emitExpr(leftExpr, ctx, needReal)
-      const r = emitExpr(rightExpr, ctx, needReal)
+      const l = await emitExpr(leftExpr, ctx, needReal)
+      const r = await emitExpr(rightExpr, ctx, needReal)
       return `(${l} ${e.op} ${r})`
     }
     case "ternary": {
@@ -225,57 +228,61 @@ const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
       const thenBranch = fOpt && !tOpt ? wrapOpt(e.thenExpr, ctx) : e.thenExpr
       const elseBranch = tOpt && !fOpt ? wrapOpt(e.elseExpr, ctx) : e.elseExpr
       const needReal = coerceReal || exprMentionsReal(thenBranch, realNames) || exprMentionsReal(elseBranch, realNames)
-      return `(if ${emitExpr(e.cond, ctx)} then ${emitExpr(thenBranch, ctx, needReal)} else ${emitExpr(elseBranch, ctx, needReal)})`
+      return `(if ${await emitExpr(e.cond, ctx)} then ${await emitExpr(thenBranch, ctx, needReal)} else ${await emitExpr(elseBranch, ctx, needReal)})`
     }
     case "let": {
       const valType = e.bindingType ?? inferIrType(e.value, ctx)
       const bodyCtx = withEmitBindings(ctx, [{ name: e.name, type: valType }])
       const type = e.bindingType ? `: ${formatIrType(e.bindingType)}` : ""
-      const checks = e.checks?.map((check) => `assert ${emitExpr(check, bodyCtx)}; `).join("") ?? ""
-      return `(var ${e.name}${type} := ${emitExpr(e.value, ctx)}; ${checks}${emitExpr(e.body, bodyCtx, coerceReal)})`
+      const checks = e.checks?.map(async (check) => `assert ${await emitExpr(check, bodyCtx)}; `).join("") ?? ""
+      return `(var ${e.name}${type} := ${await emitExpr(e.value, ctx)}; ${checks}${await emitExpr(e.body, bodyCtx, coerceReal)})`
     }
     case "call":
       if (e.ownSlotTest) {
-        const key = emitExpr(e.args[1]!, ctx)
-        const base = emitExpr(e.args[0]!, ctx)
+        const key = await emitExpr(e.args[1]!, ctx)
+        const base = await emitExpr(e.args[0]!, ctx)
         const present = e.name === "SpPresentSlot" ? ` && ${base}[${key}].Some?` : ""
         return `(0 <= ${key} && ${key} < |${base}|${present})`
       }
-      if (e.integerToBinary64) return `(${emitExpr(e.args[0]!, ctx)} as fp64)`
+      if (e.integerToBinary64) return `(${await emitExpr(e.args[0]!, ctx)} as fp64)`
       if (e.name === "IsSafeInt" && e.args.length === 1 && exprMentionsReal(e.args[0]!, realNames)) {
-        const a = emitExpr(e.args[0]!, ctx, true)
+        const a = await emitExpr(e.args[0]!, ctx, true)
         return `(var spSafe := ${a}; (spSafe == (spSafe.Floor as real)) && IsSafeInt(spSafe.Floor))`
       }
       if ((e.name === "MathFloor" || e.name === "MathCeil" || e.name === "MathTrunc" || e.name === "MathRound") && e.args.length === 1) {
         const arg0 = e.args[0]!
         if (arg0.kind === "binop" && arg0.op === "/") {
-          const l = exprMentionsReal(arg0.left, realNames) ? emitExpr(arg0.left, ctx, true) : `(${emitExpr(arg0.left, ctx)} as real)`
-          const r = exprMentionsReal(arg0.right, realNames) ? emitExpr(arg0.right, ctx, true) : `(${emitExpr(arg0.right, ctx)} as real)`
+          const l = exprMentionsReal(arg0.left, realNames) ? await emitExpr(arg0.left, ctx, true) : `(${await emitExpr(arg0.left, ctx)} as real)`
+          const r = exprMentionsReal(arg0.right, realNames) ? await emitExpr(arg0.right, ctx, true) : `(${await emitExpr(arg0.right, ctx)} as real)`
           return `${e.name}((${l} / ${r}))`
         }
-        return `${e.name}((${emitExpr(arg0, ctx, true)}) as real)`
+        return `${e.name}((${await emitExpr(arg0, ctx, true)}) as real)`
       }
-      return `${e.name}(${e.args.map((a) => emitExpr(a, ctx)).join(", ")})`
+      return `${e.name}(${(await mapAsync(e.args, async (a) => await emitExpr(a, ctx))).join(", ")})`
     case "seq":
-      return `[${e.elems.map((el) => emitExpr(el, ctx, coerceReal)).join(", ")}]`
+      return `[${(await mapAsync(e.elems, async (el) => await emitExpr(el, ctx, coerceReal))).join(", ")}]`
     case "set":
-      return `{${e.elems.map((el) => emitExpr(el, ctx)).join(", ")}}`
+      return `{${(await mapAsync(e.elems, async (el) => await emitExpr(el, ctx))).join(", ")}}`
     case "map":
-      return `map[${e.entries.map((en) => `${emitExpr(en.key, ctx)} := ${emitExpr(en.value, ctx)}`).join(", ")}]`
+      return `map[${(await mapAsync(e.entries, async (en) => `${await emitExpr(en.key, ctx)} := ${await emitExpr(en.value, ctx)}`)).join(", ")}]`
     case "tuple":
-      return `(${e.elems.map((el) => emitExpr(el, ctx)).join(", ")})`
+      return `(${(await mapAsync(e.elems, async (el) => await emitExpr(el, ctx))).join(", ")})`
     case "record":
-      return e.typeName.length > 0 ? `${e.typeName}(${e.fields.map((f) => emitExpr(f.value, ctx)).join(", ")})` : `/* unlowerable-record */ __UnlowerableRecord__`
+      return e.typeName.length > 0
+        ? `${e.typeName}(${(await mapAsync(e.fields, async (f) => await emitExpr(f.value, ctx))).join(", ")})`
+        : `/* unlowerable-record */ __UnlowerableRecord__`
     case "recordUpdate":
-      return `${emitExpr(e.base, ctx)}.(${e.updates.map((u) => `${dafnySafeName(u.name)} := ${emitExpr(u.value, ctx)}`).join(", ")})`
+      return `${await emitExpr(e.base, ctx)}.(${(await mapAsync(e.updates, async (u) => `${dafnySafeName(u.name)} := ${await emitExpr(u.value, ctx)}`)).join(", ")})`
     case "datatypeCtor":
-      return `${e.ctorName}(${e.args.map((a) => emitExpr(a.value, ctx)).join(", ")})`
+      return `${e.ctorName}(${(await mapAsync(e.args, async (a) => await emitExpr(a.value, ctx))).join(", ")})`
     case "isVariant":
-      return `${emitExpr(e.target, ctx)}.${e.ctorName}?`
+      return `${await emitExpr(e.target, ctx)}.${e.ctorName}?`
     case "quant": {
+      const factored = await ctx.env.refinements?.factor(e, ctx, inferIrType, emitExpr)
+      if (factored) return factored
       const bodyCtx = withEmitBindings(ctx, e.vars)
       const vars = e.vars.map((v) => (v.type !== undefined ? `${v.name}: ${formatIrType(v.type)}` : v.name)).join(", ")
-      return `(${e.quantifier} ${vars} :: ${emitExpr(e.body, bodyCtx)})`
+      return `(${e.quantifier} ${vars} :: ${await emitExpr(e.body, bodyCtx)})`
     }
     case "raw":
       return e.code
@@ -284,7 +291,7 @@ const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
 
 const cloneEmitCtx = (ctx: EmitCtx): EmitCtx => ({ ...ctx, stringNames: new Set(ctx.stringNames), varTypes: new Map(ctx.varTypes) })
 
-const emitStmt = (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: boolean, isVoid: boolean, loopStep: readonly IrStmt[] = []): readonly string[] => {
+const emitStmt = async (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: boolean, isVoid: boolean, loopStep: readonly IrStmt[] = []): Promise<readonly string[]> => {
   switch (s.kind) {
     case "varDecl": {
       const ty = s.type !== undefined ? `: ${formatIrType(s.type)}` : ""
@@ -292,7 +299,7 @@ const emitStmt = (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: boolean, i
       const out =
         initExpr === undefined
           ? [`${indent}var ${s.name}${ty}${s.ready ? " :| true" : ""};`]
-          : [`${indent}var ${s.name}${ty} := ${emitExpr(initExpr, ctx, s.type?.kind === "prim" && s.type.name === "real")};`]
+          : [`${indent}var ${s.name}${ty} := ${await emitExpr(initExpr, ctx, s.type?.kind === "prim" && s.type.name === "real")};`]
       const inferred = s.type ?? (s.init !== undefined ? inferIrType(s.init, ctx) : undefined)
       const strings = ctx.stringNames as Set<string>
       const varTypes = ctx.varTypes as Map<string, IrType>
@@ -303,28 +310,32 @@ const emitStmt = (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: boolean, i
       return out
     }
     case "assign": {
-      if (s.index !== undefined) return [`${indent}${s.target} := ${s.target}[${emitExpr(s.index, ctx)} := ${emitExpr(s.value, ctx)}];`]
+      if (s.index !== undefined) return [`${indent}${s.target} := ${s.target}[${await emitExpr(s.index, ctx)} := ${await emitExpr(s.value, ctx)}];`]
       const target = ctx.varTypes.get(s.target)
       const value = target && resolveTypeAlias(target, ctx.env.typeDecls, true).kind === "option" ? wrapOpt(s.value, ctx) : s.value
-      return [`${indent}${s.target} := ${emitExpr(value, ctx, ctx.realNames.has(s.target))};`]
+      return [`${indent}${s.target} := ${await emitExpr(value, ctx, ctx.realNames.has(s.target))};`]
     }
     case "return": {
       if (s.value === undefined || isVoid) return [`${indent}return;`]
       const val = ctx.retType.kind === "option" ? wrapOpt(s.value, ctx) : s.value
       const assignment =
         ctx.resultIdentity === undefined || s.identity === undefined
-          ? `result := ${emitExpr(val, ctx, retIsReal)};`
-          : `result, ${ctx.resultIdentity} := ${emitExpr(val, ctx, retIsReal)}, ${emitExpr(s.identity, ctx)};`
+          ? `result := ${await emitExpr(val, ctx, retIsReal)};`
+          : `result, ${ctx.resultIdentity} := ${await emitExpr(val, ctx, retIsReal)}, ${await emitExpr(s.identity, ctx)};`
       return [`${indent}${assignment}`, `${indent}return;`]
     }
     case "break":
       return [`${indent}break;`]
     case "continue":
-      return [...loopStep.flatMap((st) => emitStmt(st, indent, ctx, retIsReal, isVoid)), `${indent}continue;`]
-    case "assert":
-      return [`${indent}assert ${s.errorMessage ? `{:error ${escapeDafnyString(s.errorMessage)}} ` : ""}${emitExpr(s.expr, ctx)};`]
+      return [...(await flatMapAsync(loopStep, async (st) => await emitStmt(st, indent, ctx, retIsReal, isVoid))), `${indent}continue;`]
+    case "assert": {
+      // Check the prefix through each completed outer frame independently.
+      // Dafny carries all preceding path conditions into the next query.
+      const split = ctx.env.refinements && s.frameDepth === (ctx.inFrame ? 2 : 1) ? "{:split_here} " : ""
+      return [`${indent}assert ${split}${s.errorMessage ? `{:error ${escapeDafnyString(s.errorMessage)}} ` : ""}${await emitExpr(s.expr, ctx)};`]
+    }
     case "ghost":
-      return [`${indent}${s.declare ? "ghost var " : ""}${s.name} := ${emitExpr(s.expr, ctx)};`]
+      return [`${indent}${s.declare ? "ghost var " : ""}${s.name} := ${await emitExpr(s.expr, ctx)};`]
     case "havoc": {
       const ty = s.type !== undefined ? `: ${formatIrType(s.type)}` : ""
       const strings = ctx.stringNames as Set<string>
@@ -336,39 +347,41 @@ const emitStmt = (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: boolean, i
       return [`${indent}var ${s.target}${ty} :| true;`]
     }
     case "expr":
-      return [`${indent}${emitExpr(s.expr, ctx)};`]
+      return [`${indent}${await emitExpr(s.expr, ctx)};`]
     case "block": {
+      const call = await ctx.env.refinements?.extract(s, ctx, emitExpr, emitStmt)
+      if (call) return [indent + call]
       const blockCtx = cloneEmitCtx(ctx)
-      return [`${indent}{`, ...s.stmts.flatMap((st) => emitStmt(st, `${indent}  `, blockCtx, retIsReal, isVoid, loopStep)), `${indent}}`]
+      return [`${indent}{`, ...(await flatMapAsync(s.stmts, async (st) => await emitStmt(st, `${indent}  `, blockCtx, retIsReal, isVoid, loopStep))), `${indent}}`]
     }
     case "if": {
-      const lines = [`${indent}if ${emitExpr(s.cond, ctx)} {`]
+      const lines = [`${indent}if ${await emitExpr(s.cond, ctx)} {`]
       const thenCtx = cloneEmitCtx(ctx)
-      for (const st of s.thenBranch) lines.push(...emitStmt(st, `${indent}  `, thenCtx, retIsReal, isVoid, loopStep))
+      for (const st of s.thenBranch) lines.push(...(await emitStmt(st, `${indent}  `, thenCtx, retIsReal, isVoid, loopStep)))
       if (s.elseBranch !== undefined && s.elseBranch.length > 0) {
         lines.push(`${indent}} else {`)
         const elseCtx = cloneEmitCtx(ctx)
-        for (const st of s.elseBranch) lines.push(...emitStmt(st, `${indent}  `, elseCtx, retIsReal, isVoid, loopStep))
+        for (const st of s.elseBranch) lines.push(...(await emitStmt(st, `${indent}  `, elseCtx, retIsReal, isVoid, loopStep)))
       }
       lines.push(`${indent}}`)
       return lines
     }
     case "while": {
-      const lines = [`${indent}while ${emitExpr(s.cond, ctx)}`]
-      for (const inv of s.invariants) lines.push(`${indent}  invariant ${emitExpr(inv, ctx)}`)
-      if (s.decreases.length > 0) lines.push(`${indent}  decreases ${s.decreases.map((dec) => emitExpr(dec, ctx)).join(", ")}`)
+      const lines = [`${indent}while ${await emitExpr(s.cond, ctx)}`]
+      for (const inv of s.invariants) lines.push(`${indent}  invariant ${await emitExpr(inv, ctx)}`)
+      if (s.decreases.length > 0) lines.push(`${indent}  decreases ${(await mapAsync(s.decreases, async (dec) => await emitExpr(dec, ctx))).join(", ")}`)
       lines.push(`${indent}{`)
       const bodyCtx = cloneEmitCtx(ctx)
       const step = s.step ?? []
-      for (const st of s.body) lines.push(...emitStmt(st, `${indent}  `, bodyCtx, retIsReal, isVoid, step))
-      for (const st of step) lines.push(...emitStmt(st, `${indent}  `, bodyCtx, retIsReal, isVoid))
+      for (const st of s.body) lines.push(...(await emitStmt(st, `${indent}  `, bodyCtx, retIsReal, isVoid, step)))
+      for (const st of step) lines.push(...(await emitStmt(st, `${indent}  `, bodyCtx, retIsReal, isVoid)))
       lines.push(`${indent}}`)
       return lines
     }
   }
 }
 
-const emitFunction = (fn: IrFunction, env: EmitTypeEnv, isolateAssertions: boolean): readonly string[] => {
+const emitFunction = async (fn: IrFunction, env: EmitTypeEnv, isolateAssertions: boolean): Promise<readonly string[]> => {
   const tp = fn.typeParams.length > 0 ? `<${fn.typeParams.join(", ")}>` : ""
   const isolation = isolateAssertions ? "{:isolate_assertions} " : ""
   const params = fn.params.map((p) => `${p.name}: ${formatIrType(p.type)}`).join(", ")
@@ -400,23 +413,23 @@ const emitFunction = (fn: IrFunction, env: EmitTypeEnv, isolateAssertions: boole
     for (const output of fn.postStateOutputs ?? []) outputs.push(`${output.name}: ${formatIrType(output.type)}`)
     const returnsClause = outputs.length ? ` returns (${outputs.join(", ")})` : ""
     lines.push(`  method ${isolation}${fn.dafnyName}${tp}(${params})${returnsClause}`)
-    for (const req of fn.requires) lines.push(`    requires ${emitExpr(req, ctx)}`)
-    for (const ens of fn.ensures) lines.push(`    ensures ${emitExpr(ens, ctx)}`)
-    for (const dec of fn.decreases) lines.push(`    decreases ${emitExpr(dec, ctx)}`)
+    for (const req of fn.requires) lines.push(`    requires ${await emitExpr(req, ctx)}`)
+    for (const ens of fn.ensures) lines.push(`    ensures ${await emitExpr(ens, ctx)}`)
+    for (const dec of fn.decreases) lines.push(`    decreases ${await emitExpr(dec, ctx)}`)
     lines.push("  {")
-    for (const st of fn.body) lines.push(...emitStmt(st, "    ", ctx, retIsReal, isVoid))
+    for (const st of fn.body) lines.push(...(await emitStmt(st, "    ", ctx, retIsReal, isVoid)))
     lines.push("  }")
   } else {
     lines.push(`  function ${isolation}${fn.dafnyName}${tp}(${params}): (result: ${formatIrType(fn.returnType)})`)
-    for (const req of fn.requires) lines.push(`    requires ${emitExpr(req, ctx)}`)
-    for (const ens of fn.ensures) lines.push(`    ensures ${emitExpr(ens, ctx)}`)
-    for (const dec of fn.decreases) lines.push(`    decreases ${emitExpr(dec, ctx)}`)
+    for (const req of fn.requires) lines.push(`    requires ${await emitExpr(req, ctx)}`)
+    for (const ens of fn.ensures) lines.push(`    ensures ${await emitExpr(ens, ctx)}`)
+    for (const dec of fn.decreases) lines.push(`    decreases ${await emitExpr(dec, ctx)}`)
     lines.push("  {")
     const bodyExpr = fn.returnType.kind === "option" ? wrapOpt(fn.bodyExpr, ctx) : fn.bodyExpr
-    lines.push(`    ${emitExpr(bodyExpr, ctx, retIsReal)}`)
+    lines.push(`    ${await emitExpr(bodyExpr, ctx, retIsReal)}`)
     if (fn.byMethod) {
       lines.push("  } by method {")
-      for (const st of fn.body) lines.push(...emitStmt(st, "    ", ctx, retIsReal, isVoid))
+      for (const st of fn.body) lines.push(...(await emitStmt(st, "    ", ctx, retIsReal, isVoid)))
     }
     lines.push("  }")
   }
@@ -424,27 +437,19 @@ const emitFunction = (fn: IrFunction, env: EmitTypeEnv, isolateAssertions: boole
 }
 
 /** Emit a standalone Dafny `.dfy` program from a lowered `IrModule`. */
-export const emitTsModuleDafny = (rawMod: IrModule, opts: EmitDafnyOptions = {}): EmitDafnyResult => {
+export const emitTsModuleDafny = async (rawMod: IrModule, opts: EmitDafnyOptions = {}): Promise<EmitDafnyResult> => {
   const shaken = opts.treeShake === true && rawMod.functions.some((f) => f.hasContracts)
   const mod = shaken ? treeShakeIrModule(rawMod) : rawMod
   const typeEnv: EmitTypeEnv = {
+    ...(mod.orderedNumbers && mod.functions.some((fn) => fn.expandedCalls !== undefined) && !mod.functions.some((fn) => fn.typeParams.length)
+      ? { refinements: refinementPredicates(mod) }
+      : {}),
     typeDecls: new Map(mod.types.map((t) => [t.name, t])),
     fnReturnTypes: new Map([...(mod.helperFunctions ?? []), ...mod.functions].map((f) => [f.dafnyName, f.returnType])),
     constTypes: new Map(mod.consts.map((c) => [c.name, c.type])),
   }
   const constCtx: EmitCtx = { realNames: new Set(), stringNames: new Set(), varTypes: new Map(), retType: { kind: "unknown" }, env: typeEnv }
-  const memberMap = new Map<
-    string,
-    {
-      readonly name: string
-      readonly line: number
-      readonly filePath: string
-      readonly params?: readonly string[]
-      readonly isMethod?: boolean
-      readonly hasReturn?: boolean
-      readonly ensuresText?: readonly string[]
-    }
-  >()
+  const memberMap = new Map<string, ReturnType<typeof memberMeta>>()
   const neededHelpers = new Set(shaken ? [] : mod.preludeHelpers)
   for (const t of mod.types) {
     if (t.kind === "record" && t.fields.some((f) => f.type.kind === "option")) neededHelpers.add("Option")
@@ -454,25 +459,28 @@ export const emitTsModuleDafny = (rawMod: IrModule, opts: EmitDafnyOptions = {})
     if (fn.returnType.kind === "option" || fn.params.some((p) => p.type.kind === "option")) neededHelpers.add("Option")
     if (fn.returnType.kind === "result" || fn.params.some((p) => p.type.kind === "result")) neededHelpers.add("Result")
   }
+  const roots = new Map<string, readonly [number, number]>()
   const bodyLines: string[] = []
   for (const td of mod.types) bodyLines.push(emitTypeDecl(td))
   if (mod.types.length > 0) bodyLines.push("")
-  for (const c of mod.consts) bodyLines.push(`  const ${c.name}: ${formatIrType(c.type)} := ${emitExpr(c.value, constCtx)}`)
+  for (const c of mod.consts) bodyLines.push(`  const ${c.name}: ${formatIrType(c.type)} := ${await emitExpr(c.value, constCtx)}`)
   if (mod.consts.length > 0) bodyLines.push("")
 
   for (const hf of mod.helperFunctions ?? []) {
-    const hfLines = emitFunction(hf, typeEnv, opts.isolateAssertions === true)
+    const hfLines = await emitFunction(hf, typeEnv, opts.isolateAssertions === true)
     bodyLines.push(...hfLines)
     bodyLines.push("")
   }
   for (const fn of mod.functions) {
-    const fnLines = emitFunction(fn, typeEnv, opts.isolateAssertions === true)
+    const fnLines = await emitFunction(fn, typeEnv, opts.isolateAssertions === true)
     const meta = memberMeta(fn)
     memberMap.set(fn.dafnyName, meta)
     memberMap.set(`${mod.name}.${fn.dafnyName}`, meta)
+    if (fn.hasContracts && fn.isMethod) roots.set(mod.name + "." + fn.dafnyName, [bodyLines.length, bodyLines.length + fnLines.length])
     bodyLines.push(...fnLines)
     bodyLines.push("")
   }
+  if (typeEnv.refinements) bodyLines.push(...typeEnv.refinements.declarations, ...typeEnv.refinements.methods.values())
   const bodyJoined = bodyLines.join("\n")
   for (const name of Object.keys(PRELUDE_SNIPPETS)) {
     if (bodyJoined.includes(`${name}(`) || new RegExp(`\\b${name}\\b`).test(bodyJoined)) neededHelpers.add(name)
@@ -483,6 +491,7 @@ export const emitTsModuleDafny = (rawMod: IrModule, opts: EmitDafnyOptions = {})
 
   const lines: string[] = [`// Generated by Screenproof ts-dafny compiler from ${mod.filePath}`, `module ${mod.name} {`]
   appendEmitHelpers(lines, usedPrelude, bodyJoined)
+  const parts = frameProofParts(lines, bodyLines, roots, typeEnv.refinements?.methods)
   lines.push(...bodyLines, "}")
-  return { dfySource: `${lines.join("\n")}\n`, memberMap, usedPrelude }
+  return { dfySource: `${lines.join("\n")}\n`, memberMap, usedPrelude, ...parts }
 }

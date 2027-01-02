@@ -201,6 +201,16 @@ const executeApi = async (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Ext
     }
     return done(s, first)
   }
+  // Evaluate exactly on lowered numeric inputs. Coercion of a reference
+  // can call user code and must stay on the ordinary call path.
+  if (name === "global:Math.min" || name === "global:Math.max" || name === "global:Math.round") {
+    const values = args.map(concrete)
+    const numbers = values.flatMap((v) => (v.kind === "literal" && typeof v.value === "number" ? [v.value] : []))
+    if (numbers.length === args.length) {
+      const result = name === "global:Math.min" ? Math.min(...numbers) : name === "global:Math.max" ? Math.max(...numbers) : Math.round(numbers[0] ?? NaN)
+      return done(s, literal(result))
+    }
+  }
   if (name === "global:Math.random") return done(s, atom(fresh(s, "random"), "Math.random()", "input", "number"))
   if (name === "global:Date.now") return done(s, atom(fresh(s, "clock"), "Date.now()", "input", "number"))
   const unary = PURE_MATH[name]

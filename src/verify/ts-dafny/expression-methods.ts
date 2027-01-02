@@ -83,24 +83,91 @@ export const lowerExpressionMethods = (functions: readonly IrFunction[], fresh: 
     methods(bodyExpr, (callee) => required.add(callee))
     byName.set(name, { ...fn, isMethod: false, bodyExpr })
   }
-  // A loop-based predicate can have a partial contract, leaving no total
-  // function definition. Evaluate a direct condition once at its original
-  // control-flow site. The method body and every precondition still check.
+  // An extracted return expression can still depend on a loop-based method
+  // without a total function specification. Retain its source statements
+  // instead, and propagate the method signature through its callers.
+  const callers = new Map<string, Set<string>>()
+  const queue = new Set<string>()
+  for (const fn of byName.values()) {
+    if (fn.isMethod && !fn.byMethod) queue.add(fn.dafnyName)
+    if (fn.isMethod || !fn.bodyExpr || !fn.body.length) continue
+    visitDistinctExpressions(fn.bodyExpr, (e) => {
+      if (e.kind !== "call" || !byName.has(e.name)) return
+      const parents = callers.get(e.name) ?? new Set<string>()
+      parents.add(fn.dafnyName)
+      callers.set(e.name, parents)
+    })
+  }
+  for (const name of queue) {
+    for (const caller of callers.get(name) ?? []) {
+      const fn = byName.get(caller)!
+      if (fn.isMethod) continue
+      const { bodyExpr: _expression, ...statements } = fn
+      byName.set(caller, { ...statements, isMethod: true })
+      queue.add(caller)
+    }
+  }
+
+  // Dafny methods are statements. Evaluate nested scalar calls under the
+  // same branch condition as the source, respecting short-circuiting.
+  const nested = (e: IrExpr, out: IrStmt[], standalone = false): IrExpr => {
+    if (e.kind === "binop" && (e.op === "&&" || e.op === "||")) {
+      const left = nested(e.left, out)
+      const rightStmts: IrStmt[] = []
+      const right = nested(e.right, rightStmts)
+      if (!rightStmts.length) return { ...e, left, right }
+      const name = fresh("spCondition")
+      const local: IrExpr = { kind: "var", name }
+      out.push(
+        { kind: "varDecl", name, type: { kind: "prim", name: "bool" }, mutable: true, init: left },
+        {
+          kind: "if",
+          cond: e.op === "&&" ? local : { kind: "unop", op: "!", expr: local },
+          thenBranch: [...rightStmts, { kind: "assign", target: name, value: right }],
+        }
+      )
+      return local
+    }
+    if (e.kind === "unop" && e.op === "!") return { ...e, expr: nested(e.expr, out) }
+    if (e.kind !== "call") return e
+    const fn = byName.get(e.name)
+    if (!fn || fn.hasReferenceModel || fn.resultIdentity || fn.postStateOutputs?.length || !scalar(fn.returnType) || fn.params.some((p) => !scalar(p.type))) return e
+    // Only scalar inputs cross this boundary. Bind earlier expressions
+    // before later calls so that preconditions are checked in source order.
+    const inputs = e.args.map((arg) => {
+      const steps: IrStmt[] = []
+      return { expr: nested(arg, steps), steps }
+    })
+    const args = inputs.map(({ expr, steps }, i) => {
+      out.push(...steps)
+      if (expr.kind === "var" || !inputs.slice(i + 1).some((arg) => arg.steps.length)) return expr
+      const name = fresh("spArgument")
+      out.push({ kind: "varDecl", name, init: expr, mutable: false })
+      return { kind: "var" as const, name }
+    })
+    const call = { ...e, args }
+    if (standalone || !fn.isMethod || fn.byMethod) return call
+    const type = resolveTypeAlias(fn.returnType, decls)
+    const name = fresh(type.kind === "prim" && type.name === "bool" ? "spPredicate" : "spValue")
+    out.push({ kind: "varDecl", name, type, mutable: false, init: call })
+    return { kind: "var", name }
+  }
   const branchCalls = (statements: readonly IrStmt[]): IrStmt[] =>
     statements.flatMap((s): IrStmt[] => {
       if (s.kind === "block") return [{ ...s, stmts: branchCalls(s.stmts) }]
       if (s.kind === "while") return [{ ...s, body: branchCalls(s.body), ...(s.step ? { step: branchCalls(s.step) } : {}) }]
-      if (s.kind !== "if") return [s]
-      const branch = { ...s, thenBranch: branchCalls(s.thenBranch), ...(s.elseBranch ? { elseBranch: branchCalls(s.elseBranch) } : {}) }
-      const fn = s.cond.kind === "call" && byName.get(s.cond.name)
-      if (!fn || !fn.isMethod || fn.byMethod || fn.hasReferenceModel || fn.resultIdentity || fn.postStateOutputs?.length || fn.params.some((p) => !scalar(p.type))) return [branch]
-      const t = resolveTypeAlias(fn.returnType, decls)
-      if (t.kind !== "prim" || t.name !== "bool") return [branch]
-      const name = fresh("spPredicate")
-      return [
-        { kind: "varDecl", name, type: t, mutable: false, init: s.cond },
-        { ...branch, cond: { kind: "var", name } },
-      ]
+      const out: IrStmt[] = []
+      if (s.kind === "if") {
+        const cond = nested(s.cond, out)
+        out.push({ ...s, cond, thenBranch: branchCalls(s.thenBranch), ...(s.elseBranch ? { elseBranch: branchCalls(s.elseBranch) } : {}) })
+      } else if (s.kind === "varDecl" && s.init) {
+        const init = nested(s.init, out, true)
+        out.push({ ...s, init })
+      } else if ((s.kind === "return" && s.value && !s.identity) || (s.kind === "assign" && !s.index && !s.mutatesReference)) {
+        const value = nested(s.value!, out, true)
+        out.push({ ...s, value })
+      } else out.push(s)
+      return out
     })
   return functions.map((entry) => {
     const fn = byName.get(entry.dafnyName)!

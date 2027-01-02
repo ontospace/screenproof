@@ -1,4 +1,5 @@
 import { flatMapAsync } from "../../lang/ts/async"
+import { rawTemplate } from "./float-templates"
 import { withSpread, type Applied } from "./float-arguments"
 import { typedWidths } from "./float-types"
 import { readBinding } from "./float-ambient"
@@ -10,6 +11,7 @@ import { reference } from "./float-reference"
 import { bindObjectLiteral, fieldHistory, literalKey } from "./float-records"
 import { declaredAccessor, readProjection } from "./float-class-projection"
 import { joinPaths } from "./float-join"
+import { compress } from "./float-summary"
 import { slotCases } from "./float-slots"
 // Expression evaluation is ordered. Each branch carries its store and short-circuit guard.
 import type { TsExpression } from "../ast-utils"
@@ -189,6 +191,39 @@ const applyUpdate = async (
   })
 }
 
+// At the right edge of a logical expression the left value is dead.
+// Split there first, then join the stores that reach the right operand.
+// A short-circuit exit still carries the original value, including its
+// identity, nullability and sign of zero. Exceptions bypass both edges.
+const logical = async (host: ExprHost, node: import("../../lang/ts").BinaryExpression, op: string, state: FlowState, frame?: Frame): Promise<ExprFlow[]> => {
+  const paths = await evaluate(host, node.left, state, frame)
+  const stop: ExprFlow[] = []
+  const next: ExprFlow[] = []
+  for (const path of paths) {
+    if (path.thrown) {
+      stop.push(path)
+      continue
+    }
+    const { state: s, value: left } = path
+    observe(left)
+    const guard = op === "??" ? nullish(left) : op === "||" ? not(truthOf(left)) : truthOf(left)
+    const take = knownGuard(s.facts, guard)
+    if (take !== false) next.push({ state: take === true ? s : fork(s, guard), value: UNDEF })
+    if (take !== true) stop.push({ state: take === false ? s : fork(s, not(guard)), value: left })
+  }
+  const m = host.model
+  const live = next.length > 3 ? joinPaths(next) : next
+  const inputs: ExprFlow[] =
+    m.compactPaths && live.length > m.pathLimit
+      ? compress(
+          m,
+          live.map((p) => ({ state: p.state, completion: "next" as const }))
+        ).map((p) => ({ state: p.state, value: UNDEF }))
+      : live
+  const right = await flatMapAsync(inputs, async (p) => await evaluate(host, node.right, p.state, frame))
+  return [...right, ...stop]
+}
+
 const evalBinary = async (host: ExprHost, node: import("../../lang/ts").BinaryExpression, s: FlowState, frame?: Frame): Promise<ExprFlow[]> => {
   const m = host.model
   const { ts } = m
@@ -226,18 +261,9 @@ const evalBinary = async (host: ExprHost, node: import("../../lang/ts").BinaryEx
       return when === undefined ? await write(r.state) : await choosePath(r.state, when, write, async (st) => await one(st, r.target))
     })
   }
+  if (op === "&&" || op === "||" || op === "??") return await logical(host, node, op, s, frame)
   return await step(await evaluate(host, node.left, s, frame), async (st, l) => {
     if (op === ",") return await evaluate(host, node.right, st, frame)
-    if (op === "&&" || op === "||" || op === "??") {
-      observe(l)
-      const condition = op === "??" ? nullish(l) : op === "||" ? not(truthOf(l)) : truthOf(l)
-      return await choosePath(
-        st,
-        condition,
-        async (next) => await evaluate(host, node.right, next, frame),
-        async (next) => await one(next, l)
-      )
-    }
     return await step(await evaluate(host, node.right, st, frame), async (end, r) =>
       op === "in" ? await membership(m, end, l, r) : rejectsSymbolOperands(op, l, r) ? await conversionError(end, l, r) : await one(end, applyBinary(m, end, node, op, l, r, frame))
     )
@@ -259,6 +285,10 @@ export const evaluate = async (host: ExprHost, node: TsExpression, s: FlowState,
       if (cls) return await one(s, value({ kind: "ref", id: cls.definition.id }))
     }
     return await one(s, frame && !ts.isArrowFunction(frame.fn) ? UNDEF : m.unknown("new.target"))
+  }
+  if (ts.isTaggedTemplateExpression(node)) {
+    const tagged = await rawTemplate(host, node, s, frame)
+    if (tagged) return tagged
   }
   if (ts.isTemplateExpression(node)) {
     let paths = await one(s, textValue(node.head.text))

@@ -13,7 +13,7 @@ const verify = async (code: string, name: string) => verifyTsModuleWithBayleaf(c
 const emitCode = async (code: string, name: string): Promise<{ readonly dfy: string; readonly hasContracts: boolean }> => {
   const sf = await parseSource(`${name}.ts`, code)
   const mod = await lowerTsModule(ts, sf)
-  return { dfy: emitTsModuleDafny(mod).dfySource, hasContracts: mod.functions.some((f) => f.hasContracts) }
+  return { dfy: (await emitTsModuleDafny(mod)).dfySource, hasContracts: mod.functions.some((f) => f.hasContracts) }
 }
 const runBayleafRaw = (dfy: string): string => {
   const dir = mkdtempSync(join(tmpdir(), "sp-r4-"))

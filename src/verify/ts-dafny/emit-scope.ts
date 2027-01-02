@@ -1,13 +1,16 @@
+import type { refinementPredicates } from "./emit-refinements"
 import { resolveTypeAlias, UNKNOWN_TYPE } from "./lower-types"
 import type { IrType, IrTypeDecl } from "./types"
 
 export interface EmitTypeEnv {
+  readonly refinements?: ReturnType<typeof refinementPredicates>
   readonly typeDecls: ReadonlyMap<string, IrTypeDecl>
   readonly fnReturnTypes: ReadonlyMap<string, IrType>
   readonly constTypes: ReadonlyMap<string, IrType>
 }
 
 export interface EmitCtx {
+  readonly inFrame?: true
   readonly bigintArithmetic?: boolean
   readonly realNames: ReadonlySet<string>
   readonly stringNames: ReadonlySet<string>

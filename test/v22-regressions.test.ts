@@ -70,7 +70,7 @@ describe("v2.2.0 regressions", () => {
     expect(parsed.findings.filter((f) => f.message.includes('Unknown //@ directive "verify"'))).toEqual([])
 
     const mod = await lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod)
+    const emitted = await emitTsModuleDafny(mod)
     expect(emitted.dfySource).not.toContain("__sp_")
     expect(emitted.dfySource).toContain("type_: string")
     expect(emitted.dfySource).toContain("match_: int")

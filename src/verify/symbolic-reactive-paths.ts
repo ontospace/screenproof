@@ -1,4 +1,4 @@
-import { all, choose, constOf, knownGuard, not, type Term as FpTerm } from "./auto-proof/float-terms"
+import { all, choose, constOf, not, type Term as FpTerm } from "./auto-proof/float-terms"
 import type { ReactiveFunction, ReactiveProgram, ReactiveStatement, Term } from "./symbolic-reactive-program"
 import { mutatePathHeap } from "./symbolic-reactive-path-heap"
 import { applyReactivePathOperation, reactivePathProperty } from "./symbolic-reactive-path-ops"
@@ -48,7 +48,10 @@ const addressOfSlot = (s: PathState, frame: PathFrame, id: string): string | und
 const select = (v: PathValue, s: PathState, yes: (s: PathState) => readonly Flow[], no: (s: PathState) => readonly Flow[]): readonly Flow[] => {
   const test = truthy(v)
   if (test === undefined) return [unresolved(s, v.kind === "unknown" ? v.reason : "Branch predicate is not modeled")]
-  const known = knownGuard(s.facts, test)
+  // Retain the equations for each symbolic arm. A write under an
+  // inconsistent interval still needs an UNSAT decision in decideIssues.
+  // all() below only eliminates a guard and its identical negation.
+  const known = constOf(test)
   if (known !== undefined) return known ? yes(s) : no(s)
   const fork = (fact: FpTerm, arm: (state: PathState) => readonly Flow[]): readonly Flow[] => {
     const facts = [...s.facts, fact]

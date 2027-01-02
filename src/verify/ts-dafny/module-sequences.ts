@@ -2,23 +2,35 @@ import { forEachChildAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsModule, type TsSourceFile, type TsNode, type TsExpression } from "../ast-utils"
 import { memberUses } from "./module-enum-reads"
 import { declarationKey } from "./module-symbols"
+import type { IntrinsicRef } from "./intrinsic-bindings"
 
 type Declaration = import("../../lang/ts").VariableDeclaration
 const reads = new Set(["includes", "indexOf", "lastIndexOf", "at", "slice", "join"])
 
-/** Only a private array literal with no writes or escaping aliases can serve
- * as a fixed sequence. This establishes the frame, not any user contract. */
-export const immutableSequences = async (ts: TsModule, sf: TsSourceFile, binding: (e: TsExpression) => string | undefined | Promise<string | undefined>) => {
+/** A private literal is stable when there are no writes or escaping aliases.
+ * A frozen literal may also be exported. The constant evaluator separately
+ * requires every slot to contain a primitive, since freeze is shallow. */
+export const immutableSequences = async (
+  ts: TsModule,
+  sf: TsSourceFile,
+  binding: (e: TsExpression) => string | undefined | Promise<string | undefined>,
+  intrinsic?: (e: TsExpression) => IntrinsicRef | undefined | Promise<IntrinsicRef | undefined>
+) => {
   const candidates = new Map<string, Declaration>()
   const arrays = new Map<Declaration, readonly TsExpression[]>()
   if (!ts.isExternalModule(sf)) return arrays
   for (const stmt of sf.statements) {
-    if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const) || stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue
+    if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
     for (const d of stmt.declarationList.declarations) {
       if (!ts.isIdentifier(d.name) || !d.initializer) continue
-      const init = unwrapExpr(ts, d.initializer)
+      const source = unwrapExpr(ts, d.initializer)
+      const call = ts.isCallExpression(source) && !source.questionDotToken && source.arguments.length === 1 ? source : undefined
+      const ref = call && (await intrinsic?.(call.expression))
+      const frozen = call && ref?.owner === "Object" && ref.member === "freeze"
+      if (!frozen && stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue
+      const init = frozen ? unwrapExpr(ts, call.arguments[0]!) : source
       if (!ts.isArrayLiteralExpression(init) || !init.elements.length || init.elements.some((e) => ts.isOmittedExpression(e) || ts.isSpreadElement(e))) continue
-      candidates.set(d.name.text, d)
+      if (!frozen) candidates.set(d.name.text, d)
       arrays.set(d, init.elements)
     }
   }

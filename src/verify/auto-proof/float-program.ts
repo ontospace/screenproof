@@ -48,16 +48,14 @@ import { symbolConstructor } from "./float-symbols"
 import { projectStartup } from "./float-startup"
 import type { AutoProofOptions } from "./types"
 import { classParameterProperties } from "./float-class-parameters"
-// Re-lower an exhausted graph once with smaller path partitions.
-// Start from a fresh module store: joining evidence
-// from partial and complete executions would mix distinct symbol spaces.
+// Re-lower an exhausted graph once with smaller path partitions and a fresh module store.
 export const lowerProgram = async (prog: DataflowProgram, allFiles: readonly TsSourceFile[], files: ReadonlySet<TsSourceFile>, opts: AutoProofOptions, runtimeRoot?: Fn) => {
   let first: Awaited<ReturnType<typeof lowerGraph>> | undefined = await lowerGraph(prog, allFiles, files, opts, runtimeRoot)
   if (!first.model.exhausted || opts.signal?.aborted) return first
   first = undefined
   return await lowerGraph(prog, allFiles, files, opts, runtimeRoot, true)
 }
-export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => Promise<readonly Value[]> }
+export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => Promise<readonly Value[] | undefined> }
 export const lowerReplay = async (prog: DataflowProgram, sources: readonly TsSourceFile[], opts: AutoProofOptions, entry: ReplayEntry) =>
   (await lowerGraph(prog, sources, new Set(sources), opts, undefined, false, entry)).model
 const lowerGraph = async (
@@ -315,7 +313,13 @@ const lowerGraph = async (
     for (const s of modules) {
       if (opts.signal?.aborted) break
       m.steps = m.loopCount = 0
-      const returned = await execute(replay.fn, await replay.prepare(m, s), s, undefined, true)
+      const prepared = await replay.prepare(m, s)
+      if (!prepared) {
+        s.gaps.add("the selected invocation is unavailable")
+        replay.exits?.push({ state: s, completion: "next" })
+        continue
+      }
+      const returned = await execute(replay.fn, prepared, s, undefined, true)
       replay.exits?.push(...returned)
     }
     return { model: m, studies, groups, sources: allFiles }
@@ -450,10 +454,7 @@ const lowerGraph = async (
       else m.roots.add(fn)
       await flush()
     }
-    // A startup gap is inherited by every branch of this store. Such a
-    // store can supply incomplete diagnostics at the selected class
-    // boundaries, but no induction fact or witness to a different module.
-    // Re-exports are still resolved by moduleClassValues.
+    // Startup gaps taint this store's branches; keep diagnostics only (no induction facts or cross-module witnesses).
     if (exportedClasses && !restart())
       for (const sf of module.gaps.size ? files : allFiles) {
         for (const cls of await moduleClassValues(m, snapshot, sf)) {

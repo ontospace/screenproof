@@ -10,6 +10,7 @@ import {
   attachIssue,
   branch,
   cap,
+  expandPaths,
   isCollection,
   isError,
   isMissing,
@@ -117,19 +118,15 @@ export class Execution {
       )
     })
     const body = fn.declaration.body
-    return cap(
-      this.ctx,
-      site,
-      await flatMapAsync(parameters, async ({ state: ready, value }) => {
-        if (isError(value)) return [branch({ ...ready, frame: state.frame }, value)]
-        const completed = ts.isBlock(body)
-          ? (await executeStatements(this, ready, body.statements)).map((result) =>
-              branch(result.state, result.value.kind === "return" || result.value.kind === "throw" ? result.value.value : UNDEFINED)
-            )
-          : await this.evaluate(ready, body)
-        return completed.map((done) => branch({ ...done.state, frame: state.frame }, done.value))
-      })
-    )
+    return await expandPaths(this.ctx, site, parameters, async ({ state: ready, value }) => {
+      if (isError(value)) return [branch({ ...ready, frame: state.frame }, value)]
+      const completed = ts.isBlock(body)
+        ? (await executeStatements(this, ready, body.statements)).map((result) =>
+            branch(result.state, result.value.kind === "return" || result.value.kind === "throw" ? result.value.value : UNDEFINED)
+          )
+        : await this.evaluate(ready, body)
+      return completed.map((done) => branch({ ...done.state, frame: state.frame }, done.value))
+    })
   }
 
   async bindParameter(state: RenderState, declaration: ParameterDeclaration, value: Value): Promise<Branch<Value>[]> {

@@ -256,4 +256,4 @@ Run `screenproof rules --profile all` to list every rule across plugins, framewo
 - [Engines, proof levels, and browser oracle](./docs/engines.md)
 - [Authoring plugins, kernels, and library contracts](./docs/authoring.md)
 - [Integrations (ESLint/Oxlint, bundlers, CI)](./docs/integrations.md)
-- [Migrating to v3.0.0](./docs/migration-v3.md)
+- [Migrating to 2.3.0](./docs/migration-2.3.md)

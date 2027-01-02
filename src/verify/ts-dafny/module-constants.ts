@@ -2,6 +2,7 @@ import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsSourceFile
 import { runtimeValueType } from "./lower-record-expression"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_REAL, PRIM_STRING } from "./lower-types"
 import { immutableSequences } from "./module-sequences"
+import type { IntrinsicRef } from "./intrinsic-bindings"
 import type { IrConst, IrType } from "./types"
 
 type Constant = string | boolean | number | bigint
@@ -123,11 +124,12 @@ export const lowerConstants = async (
   ts: TsModule,
   sf: TsSourceFile,
   hint?: (declaration: import("../../lang/ts").VariableDeclaration, value: IrType) => IrType | undefined | Promise<IrType | undefined>,
-  binding?: (e: TsExpression) => string | undefined | Promise<string | undefined>
+  binding?: (e: TsExpression) => string | undefined | Promise<string | undefined>,
+  intrinsic?: (e: TsExpression) => IntrinsicRef | undefined | Promise<IntrinsicRef | undefined>
 ): Promise<IrConst[]> => {
   const scope = new Map<string, Constant>()
   const result: IrConst[] = []
-  const sequences = binding && (await immutableSequences(ts, sf, binding))
+  const sequences = binding && (await immutableSequences(ts, sf, binding, intrinsic))
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
     for (const d of stmt.declarationList.declarations) {

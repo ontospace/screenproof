@@ -1,6 +1,6 @@
-# Migrating to v3.0.0
+# Migrating to 2.3.0
 
-Screenproof v3.0.0 replaces the `typescript` package with the async `tsrs` front end, adds native/established parsers across JavaScript, CSS, SCSS/Sass, Tailwind, HTML, Vue, Svelte, Prisma, and SQL, introduces the multi-language plugin API, and drops the Exact framework.
+Screenproof 2.3.0 replaces the `typescript` package with the async `tsrs` front end, adds native/established parsers across JavaScript, CSS, SCSS/Sass, Tailwind, HTML, Vue, Svelte, Prisma, and SQL, introduces the multi-language plugin API, and drops the Exact framework.
 
 ## Breaking changes
 
@@ -42,7 +42,7 @@ const parsed = color.parseColor("oklch(0.7 0.15 240)")
 
 Calling color parsing in a browser before `loadCssParser()` fails with `"the CSS parser is not loaded; await loadCssParser() first"`.
 
-## New in v3.0.0
+## New in 2.3.0
 
 ### Multi-language plugin API
 
