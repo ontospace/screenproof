@@ -1,5 +1,5 @@
 // In-process Node/Bun N-API v8 adapter for @ontoapp/bayleaf/node (zero shell-outs).
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -60,6 +60,24 @@ const isAddonOverrideMissing = (): boolean => {
 }
 
 const isBayleafNodeEnvDisabled = (): boolean => process.env.BAYLEAF_MODE === "wasm"
+
+// bayleafVersion() identifies the binary, not the JS wrapper which forwards
+// cancellation. Overriding only the binary leaves the installed wrapper in use.
+const deadlineReason = (engine: string, timeoutMs: number, queued: boolean | undefined): string => {
+  const reason = `${engine} exceeded timeout of ${timeoutMs}ms${queued ? " waiting for a cancelled native worker to stop" : ""}`
+  if (!process.env.BAYLEAF_NATIVE_ADDON_PATH?.trim()) return reason
+  try {
+    const entry = createRequire(import.meta.url).resolve("@ontoapp/bayleaf/node")
+    const pkg = JSON.parse(readFileSync(resolve(entry, "../../package.json"), "utf8")) as { version?: unknown }
+    const native = cachedMod?.bayleafVersion().split(" ")[0]
+    if (native && typeof pkg.version === "string" && pkg.version !== native) {
+      return `${reason}. @ontoapp/bayleaf ${pkg.version} and native addon ${native} differ. The worker may still be running. Install the matching package or unset BAYLEAF_NATIVE_ADDON_PATH.`
+    }
+  } catch {
+    // Package metadata may be absent from a bundle.
+  }
+  return reason
+}
 
 /** Return true when `@ontoapp/bayleaf/node` may serve a Dafny verification call without violating explicit overrides. */
 export const canUseBayleafNodeForDafny = (opts: BayleafRunOptions): boolean => {
@@ -199,7 +217,11 @@ export const supportsBayleafNodeArithmetic = async (signal?: AbortSignal): Promi
   if (signal?.aborted) return false
   const mod = await loadBayleafNode()
   if (!mod) return false
-  arithmeticCapability ??= runNativeTask(() => mod.verifyDafny("lemma SpSolverOption() ensures true {}", { arithmeticSolver: "invalid", timeoutSecs: 2 }), 2500, undefined)
+  arithmeticCapability ??= runNativeTask(
+    (probeSignal) => mod.verifyDafny("lemma SpSolverOption() ensures true {}", { arithmeticSolver: "invalid", timeoutSecs: 2, signal: probeSignal }),
+    2500,
+    undefined
+  )
     .then((probe) => probe.ok && probe.value.status === "Error" && !!probe.value.reason?.includes("arithmeticSolver"))
     .catch(() => false)
   return arithmeticCapability
@@ -212,7 +234,11 @@ export const supportsBayleafNodeUtf16 = async (signal?: AbortSignal): Promise<bo
   if (signal?.aborted) return false
   const mod = await loadBayleafNode()
   if (mod === undefined) return false
-  utf16Capability ??= runNativeTask(() => mod.verifyDafny('lemma SpUtf16Mode() ensures |"😀"| == 2 {}', { unicodeChar: false, timeoutSecs: 2 }), 2500, undefined)
+  utf16Capability ??= runNativeTask(
+    (probeSignal) => mod.verifyDafny('lemma SpUtf16Mode() ensures |"😀"| == 2 {}', { unicodeChar: false, timeoutSecs: 2, signal: probeSignal }),
+    2500,
+    undefined
+  )
     .then((probe) => probe.ok && probe.value.status === "Correct" && probe.value.members.some((m) => m.outcome === "Correct"))
     .catch(() => false)
   return utf16Capability
@@ -272,7 +298,7 @@ export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions)
         status: "timeout",
         backendUsed: "native",
         members: [],
-        reason: raced.aborted ? "bayleaf aborted by caller signal" : `bayleaf exceeded timeout of ${timeoutMs}ms`,
+        reason: raced.aborted ? "bayleaf aborted by caller signal" : deadlineReason("bayleaf", timeoutMs, raced.queued),
         durationMs: Date.now() - startedAt,
         assertionCount: 0,
         solverVersionTag: getBayleafNodeVersionTag() ?? "bayleaf-node",
@@ -349,7 +375,7 @@ export const runNodeSmt2 = async (smt2: string, opts: SmtRunOptions): Promise<No
     if (!raced.ok) {
       return {
         status: "timeout",
-        reason: raced.aborted ? "z3 aborted by caller signal" : `z3 exceeded timeout of ${timeoutMs}ms`,
+        reason: raced.aborted ? "z3 aborted by caller signal" : deadlineReason("z3", timeoutMs, raced.queued),
         solverVersionTag: getBayleafNodeZ3VersionTag() ?? "bayleaf-node-z3",
       }
     }

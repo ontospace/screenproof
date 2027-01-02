@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { hasUnsettledSolverTasks, runNativeTask } from "../src/verify/native-task"
 import { runNodeSmt2 } from "../src/verify/bayleaf-node"
+import { proveDafnyWithBayleaf } from "../src/verify/bayleaf"
 
 test("pre-cancelled work never starts and a stale result cannot replace an abort", async () => {
   const ctrl = new AbortController()
@@ -64,6 +65,82 @@ test("startup failure detaches the cancellation listener", async () => {
   ctrl.abort()
   expect(hasUnsettledSolverTasks()).toBe(false)
 })
+test("a cancelled worker holds its slot through native cleanup, including late errors", async () => {
+  const ctrl = new AbortController()
+  let reject!: (reason: Error) => void
+  const cancelled = runNativeTask(
+    () =>
+      new Promise<never>((_, fail) => {
+        reject = fail
+      }),
+    15000,
+    ctrl.signal
+  )
+  ctrl.abort()
+  expect(await cancelled).toEqual({ ok: false, aborted: true })
+  const calls: string[] = []
+  const enqueue = (name: string) => runNativeTask(async () => calls.push(name), 15000)
+  const first = enqueue("first")
+  expect(calls).toEqual([])
+  // A separate free slot still serves the oldest request.
+  const second = enqueue("second")
+  expect(await first).toEqual({ ok: true, value: 1 })
+  expect(calls).toEqual(["first"])
+  reject(new Error("cancelled"))
+  expect(await second).toEqual({ ok: true, value: 2 })
+  expect(calls).toEqual(["first", "second"])
+  expect(hasUnsettledSolverTasks()).toBe(false)
+})
+test("a deadline or caller abort while waiting for cleanup never launches a solve", async () => {
+  let finish!: () => void
+  const deadline = runNativeTask(
+    () =>
+      new Promise<void>((done) => {
+        finish = done
+      }),
+    10
+  )
+  expect(await deadline).toEqual({ ok: false, aborted: false })
+  let calls = 0
+  const ctrl = new AbortController()
+  const stopped = runNativeTask(async () => ++calls, 15000, ctrl.signal)
+  ctrl.abort()
+  expect(await stopped).toEqual({ ok: false, aborted: true, queued: true })
+  expect(await runNativeTask(async () => ++calls, 15)).toEqual({ ok: false, aborted: false, queued: true })
+  finish()
+  await Promise.resolve()
+  expect(calls).toBe(0)
+  expect(hasUnsettledSolverTasks()).toBe(false)
+})
+test("a waiting native proof reports the deadline and cannot produce a receipt", async () => {
+  const source = "lemma Fresh(x: int) ensures x + 1 > x {}"
+  const previous = new AbortController()
+  let finish!: () => void
+  const abandoned = runNativeTask(
+    () =>
+      new Promise<void>((done) => {
+        finish = done
+      }),
+    15000,
+    previous.signal
+  )
+  previous.abort()
+  await abandoned
+  try {
+    const blocked = await proveDafnyWithBayleaf(source, { backend: "native", timeoutMs: 20 })
+    expect(blocked).toMatchObject({ status: "timeout", members: [], assertionCount: 0 })
+    expect(blocked.reason).toContain("waiting for a cancelled native worker to stop")
+    expect(blocked.receipt).toBeUndefined()
+  } finally {
+    finish()
+  }
+  const fresh = await proveDafnyWithBayleaf(source, { backend: "native", timeoutMs: 3000 })
+  expect(fresh).toMatchObject({ status: "verified", backendUsed: "native" })
+  expect(fresh.receipt).toBeDefined()
+  const bad = await proveDafnyWithBayleaf(source.replace("1", "0"), { backend: "native", timeoutMs: 3000 })
+  expect(bad.status).toBe("sat")
+  expect(bad.receipt).toBeUndefined()
+}, 15000)
 test("a standalone command flushes its complete receipt even if a cancelled native job retains the event loop", () => {
   const program = [
     'import {runNativeTask} from "./src/verify/native-task.ts"',
