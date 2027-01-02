@@ -1,6 +1,7 @@
 import { rootId, verifyNativeBatches, type NativeBatch } from "./native-batch"
 import { createOrderCompiler } from "./order-module"
-import { functionExpressions, visitDistinctExpressions } from "./reference-call-ir"
+import { verifyScheduled } from "./proof-schedule"
+import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import type { IrFunction, IrModule, TsDafnyVerifyOptions } from "./types"
 
 // This IR scan only schedules an alternative proof. A guard may be on the
@@ -45,13 +46,17 @@ const signedCandidate = (fn: IrFunction): boolean => {
   let sameValue = false
   let safe = false
   let indexed = false
+  let inductive = false
+  visitStatements(fn.body, (s) => {
+    if (s.kind === "while" && s.invariants.length) inductive = true
+  })
   for (const part of functionExpressions(fn)) {
     visitDistinctExpressions(part, (e) => {
       if (e.kind === "call" && e.name === "JsSameValue") sameValue = true
       if (e.kind === "call" && e.name === "IsSafeInt") safe = true
       if (e.kind === "index" || e.kind === "indexUpdate") indexed = true
     })
-    if (sameValue || (safe && indexed)) return true
+    if (sameValue || (safe && (indexed || inductive))) return true
   }
   return false
 }
@@ -69,15 +74,15 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
     const compiled = compiler.lower(fn)
     if (compiled) candidates.push(compiled)
   }
-  if (!candidates.length) return verifyNativeBatches(floats, roots, opts)
-  const ranked = await certifiedSubset(compiler.compiledModule(), candidates, opts)
+  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, certifiedSubset)
   const covered = new Set(ranked.flatMap((batch) => batch.verifiedRootIds))
   return [
     ...ranked,
-    ...(await verifyNativeBatches(
+    ...(await verifyScheduled(
       floats,
       roots.filter((fn) => !covered.has(rootId(fn))),
-      opts
+      opts,
+      verifyNativeBatches
     )),
   ]
 }
