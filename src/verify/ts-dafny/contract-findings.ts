@@ -96,7 +96,7 @@ const replay = async (
         // Domain refinements are separately checked by the heap solver.
         if (checkResult && failed.kind === "postcondition" && !fn.ensuresText?.[failed.index ?? -1]) continue
         const confirmed = { assertion, postcondition: post, invariant, precondition: requirement || assertion, cycle: false, progress: false, definedness }
-        if (!confirmed[failed.kind]) continue
+        if (!confirmed[failed.kind] && !(post && failed.uncaught)) continue
         const bindings = displayArguments(
           fn.params.map((p) => p.name),
           saved

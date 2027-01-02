@@ -127,6 +127,7 @@ const formatVerification = (run: FileRun, rootDir: string, code: string, res: Ts
     verifiedCount: res.verifiedCount,
     failedCount: res.failedCount,
     ...(res.verifiedFunctions !== undefined ? { verifiedFunctions: res.verifiedFunctions } : {}),
+    ...(res.exceptionalCompletions !== undefined ? { exceptionalCompletions: res.exceptionalCompletions } : {}),
     ...(res.backendUsed !== undefined ? { backendUsed: res.backendUsed } : {}),
     ...(res.cached !== undefined ? { cached: res.cached } : {}),
     ...(passed && receipt !== undefined ? { receipt, level: "smt-proved" as const } : {}),

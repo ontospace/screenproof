@@ -9,6 +9,7 @@ type Flow = { kind: "return"; value: Value } | { kind: "continue" | "break" | "a
 export interface Refutation {
   readonly kind: "postcondition" | "assertion" | "invariant" | "precondition" | "cycle" | "progress" | "definedness"
   readonly detail?: string
+  readonly uncaught?: true
   readonly before?: readonly number[]
   readonly after?: readonly number[]
   readonly previousIteration?: number
@@ -22,6 +23,9 @@ export interface Refutation {
 
 class FailedCall {
   constructor(readonly refutation: Refutation) {}
+}
+class AbruptCompletion {
+  constructor(readonly callee: string) {}
 }
 // For scalar-only frames this key covers the complete mutable store. String
 // encoding includes type tags and distinguishes NaN, signed zero and infinity.
@@ -382,8 +386,20 @@ export const createReplay = (mod: IrModule) => {
       }
       inPreconditions = false
       if (depth === 0) domainEstablished = true
-      if (depth === 0 && feasibilityOnly) return { value: undefined }
-      const flow = fn.body.length || !fn.bodyExpr ? run(fn.body) : { kind: "return" as const, value: evalExpr(fn.bodyExpr) }
+      if (depth === 0 && feasibilityOnly) {
+        if (fn.exceptional && !truth(evalExpr(fn.exceptional.normal, initial))) return noReplay()
+        return { value: undefined }
+      }
+      if (fn.abruptOnly) throw new AbruptCompletion(fn.name)
+      const execute = () => (fn.body.length || !fn.bodyExpr ? run(fn.body) : { kind: "return" as const, value: evalExpr(fn.bodyExpr) })
+      let flow
+      try {
+        flow = execute()
+      } catch (error) {
+        if (!(error instanceof AbruptCompletion) || depth !== 0 || !domainEstablished) throw error
+        if (fn.exceptional && truth(evalExpr(fn.exceptional.allowed, initial)) && !truth(evalExpr(fn.exceptional.normal, initial))) return { value: undefined }
+        throw new FailedCall({ kind: "definedness", uncaught: true, detail: "uncaught throw from " + error.callee })
+      }
       if (flow?.kind === "invariant") return { value: undefined, failure: flow }
       if (flow?.kind === "assertion") return { value: undefined, failure: { kind: "assertion" } }
       if (flow?.kind !== "return" && !(fn.returnType.kind === "prim" && fn.returnType.name === "unit")) return noReplay()

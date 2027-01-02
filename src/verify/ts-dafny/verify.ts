@@ -94,7 +94,8 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
 
   const contractFns = mod.functions.filter((f) => f.hasContracts)
   if (contractFns.length === 0) {
-    return makeEmptyResult(filePath, "skipped", startedAt, "no contract-bearing functions found", {
+    const unsupported = mod.findings.find((f) => f.ruleId === "ts/contract-error" && f.severity === "inconclusive" && f.functionName)
+    return makeEmptyResult(filePath, unsupported ? "unknown" : "skipped", startedAt, unsupported?.message ?? "no contract-bearing functions found", {
       findings: mod.findings,
       trustBoundary: sanitizeTrustNotes(mod.trustNotes),
       dfySource: (await emitTsModuleDafny(mod, { treeShake: true })).dfySource,
@@ -399,6 +400,9 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
   for (const attempt of [...fp, ...slotMisses.values()]) if (attempt.verdict === "refuted") verified.delete(rootId(attempt))
   const verifiedRoots = [...verified].flatMap((id) => roots.get(id) ?? [])
   const verifiedFunctions = verifiedRoots.map((fn) => fn.name)
+  const exceptionalCompletions = verifiedRoots.flatMap((fn) =>
+    fn.exceptional ? [{ functionName: fn.name, line: fn.line, mayThrow: fn.exceptional.text, ensures: fn.ensuresText![0]! }] : []
+  )
   const verifiedCount = verifiedFunctions.length
   const counterexamples = [...fpCounterexamples, ...batches.flatMap((b) => b.counterexamples)]
   const firstCe = counterexamples[0]?.message
@@ -444,6 +448,7 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
     status,
     verifiedCount,
     verifiedFunctions,
+    ...(exceptionalCompletions.length ? { exceptionalCompletions } : {}),
     failedCount,
     findings,
     trustBoundary,

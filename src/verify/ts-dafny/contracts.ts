@@ -6,6 +6,7 @@ import type { ContractDirective, ContractFinding, ContractKind } from "./types"
 const VALID_DIRECTIVES = new Set<ContractKind>([
   "requires",
   "ensures",
+  "may-throw",
   "invariant",
   "decreases",
   "assert",

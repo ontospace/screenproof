@@ -116,6 +116,21 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
 
   const numberOptions = { allowWarnings: true, ...(mod.orderedNumbers ? { arithmeticSolver: 6 as const } : {}) }
   const utf16 = /["]|\bstring\b/.test(activeEmitted.dfySource)
+  // An exception permission needs a real witness inside the normal domain.
+  // A witness for the precondition alone could permit only exceptional inputs.
+  for (const fn of nativeFns)
+    if (fn.exceptional) {
+      if (!(await hasSourceWitness(activeMod, fn)))
+        return incompleteBatch({
+          ruleId: "ts/contract-error",
+          severity: "inconclusive",
+          message: "No concrete input established the normal completion domain of " + fn.name + ".",
+          functionName: fn.name,
+          filePath: fn.filePath,
+          line: fn.line,
+          column: 1,
+        })
+    }
   if (!opts.skipVacuityCheck) {
     const vac = checkDafnyVacuity(activeEmitted.dfySource)
     if (vac.vacuous) {
@@ -132,6 +147,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     // Semantic precondition-satisfiability probe via Bayleaf: if `requires ==> false` proves, preconditions contradict.
     const fnsWithReq: IrFunction[] = []
     for (const fn of nativeFns) {
+      if (fn.exceptional) continue
       if (!fn.requires.length) continue
       const inhabited = mod.orderedNumbers ? await hasSourceWitness(activeMod, fn) : hasPreconditionWitness(fn) || (await proveReferenceWitness(activeMod, fn, opts))
       if (!inhabited) fnsWithReq.push(fn)

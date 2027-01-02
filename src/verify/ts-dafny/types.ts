@@ -7,6 +7,7 @@ import type { VcCache } from "./../cache"
 export type ContractKind =
   | "requires"
   | "ensures"
+  | "may-throw"
   | "invariant"
   | "decreases"
   | "assert"
@@ -286,6 +287,10 @@ export interface IrFunction {
   readonly requiresText?: readonly string[]
   readonly ensures: readonly IrExpr[]
   readonly ensuresText?: readonly string[]
+  /** A terminal throw or explicit permission for an exceptional completion.
+   * The source interpreter and verifier check the same input predicate. */
+  readonly abruptOnly?: true
+  readonly exceptional?: { readonly allowed: IrExpr; readonly text: string; readonly normal: IrExpr }
   /** Position of each source clause after inserting compiler-generated obligations. */
   readonly sourcePostconditions?: readonly number[]
   readonly decreases: readonly IrExpr[]
@@ -394,6 +399,7 @@ export interface TsDafnyVerifyResult {
   readonly backendUsed?: "native" | "wasm"
   readonly verifiedCount: number
   readonly verifiedFunctions?: readonly string[]
+  readonly exceptionalCompletions?: readonly { readonly functionName: string; readonly line: number; readonly mayThrow: string; readonly ensures: string }[]
   readonly failedCount: number
   readonly members: readonly BayleafMemberOutcome[]
   readonly findings: readonly ContractFinding[]

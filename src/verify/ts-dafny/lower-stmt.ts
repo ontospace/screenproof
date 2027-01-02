@@ -25,6 +25,7 @@ import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBounda
 
 import { numericDomain } from "./numeric-domain"
 import { createUtf16IndexCertification } from "./utf16-integers"
+import { exceptionalDomain, lowerCompletions } from "./exceptional-completions"
 
 const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
 
@@ -83,6 +84,7 @@ export const lowerTsModule = async (
 
   const functions: IrFunction[] = []
   const inputRefinements = new Map<string, number>()
+  const deferredCleanup = new Set<string>()
   const sourceFunctions = new Map<string, IrFunction>()
   const flatMaps = new WeakMap<IrExpr, FlatMapProjection>()
   const referenceContexts = new Map<string, ExprLowerCtx>()
@@ -94,7 +96,7 @@ export const lowerTsModule = async (
     const line = lineOf(sf, leadNode)
     const isSkip = directives.some((d) => d.kind === "skip")
     const externDir = directives.find((d) => d.kind === "extern")
-    const contractDirs = directives.filter((d) => d.kind === "requires" || d.kind === "ensures" || d.kind === "decreases")
+    const contractDirs = directives.filter((d) => d.kind === "requires" || d.kind === "ensures" || d.kind === "decreases" || d.kind === "may-throw")
     const typeDirs = directives.filter((d) => d.kind === "type")
     parsed.markRead([...contractDirs, ...directives.filter((d) => d.kind === "verify" || d.kind === "skip" || d.kind === "extern")])
 
@@ -117,7 +119,12 @@ export const lowerTsModule = async (
       trustNotes.push({ name, dafnyName, reason: "Skipped via //@ skip directive.", line, filePath: sf.fileName, kind: "skip" })
       continue
     }
-    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? await detectMixedIo(ts, fn.body, throwingFns, intrinsics.resolve) : undefined
+    const abruptOnly = scope.abrupt.has(fn)
+    const ioReason = hasAsyncModifier(ts, fn)
+      ? "async function"
+      : !abruptOnly && fn.body !== undefined
+        ? await detectMixedIo(ts, fn.body, scope.unresolvedThrows, intrinsics.resolve)
+        : undefined
     if (externDir !== undefined) {
       markBodyDirectivesRead()
       trustNotes.push({ name, dafnyName, reason: externDir.reason ?? "marked //@ extern", line, filePath: sf.fileName, kind: "extern" })
@@ -312,6 +319,7 @@ export const lowerTsModule = async (
     }
     const proofBody = parsed.forStatementInline(bodyNode).some((d) => d.kind === "assert" || d.kind === "invariant" || d.kind === "decreases" || d.kind === "ghost")
     const features = detectImperativeFeatures(ts, bodyNode, name)
+    if (features.hasTry) deferredCleanup.add(dafnyName)
     const isMethod =
       proofBody ||
       destructuredDecls.length > 0 ||
@@ -320,9 +328,11 @@ export const lowerTsModule = async (
       features.hasTry ||
       (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s)))
 
-    const rawBody: readonly IrStmt[] = ts.isBlock(bodyNode)
-      ? await lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
-      : [{ kind: "return", value: projectUtf16Value(await lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
+    const rawBody: readonly IrStmt[] = abruptOnly
+      ? [{ kind: "return", value: { kind: "null", isUndefined: true } }]
+      : ts.isBlock(bodyNode)
+        ? await lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
+        : [{ kind: "return", value: projectUtf16Value(await lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
     const body: readonly IrStmt[] = destructuredDecls.length > 0 ? [...destructuredDecls, ...rawBody] : rawBody
     if (observation?.bound) await lowerEnsures(bindObservation(bodyExprCtx, body, substExpr))
     const bodyExpr: IrExpr | undefined = !isMethod ? extractPureBodyExpr(rawBody) : undefined
@@ -341,7 +351,11 @@ export const lowerTsModule = async (
       fnTrust.push(note)
       trustNotes.push(note)
     }
-    const allBodyExprs = collectExprsFromStmts(rawBody)
+    const exceptionDirs = contractDirs.filter((d) => d.kind === "may-throw")
+    const exceptional = exceptionDirs.length
+      ? exceptionalDomain(exceptionDirs, params, ensuresText, enss, await substExpr(await parseContractExpr(exceptionDirs[0]!.expr, exprCtx)))
+      : undefined
+    const allBodyExprs = [...collectExprsFromStmts(rawBody), ...(exceptional ? [exceptional.allowed] : [])]
     const resolvedBody = bodyExpr ?? extractPureReturn(body)
     const typeOf = (e: IrExpr): IrType => resolveTypeAlias(inferExprType(e, exprCtx), exprCtx.typeDecls)
     const reads = [...arrayElementReads([...reqs, ...enss, ...decs, ...allBodyExprs], typeOf), ...implicitReads]
@@ -372,7 +386,18 @@ export const lowerTsModule = async (
         trustNotes.push(fi)
       }
 
+    if (exceptionDirs.length && !exceptional)
+      exprCtx.addTrustNote({
+        kind: "unsupported-stmt",
+        name,
+        dafnyName,
+        line,
+        filePath: sf.fileName,
+        reason: "A may-throw clause needs one input-only predicate and one ensures implication with a pure input guard.",
+      })
     const semantics: IrFunction = {
+      ...(abruptOnly ? { abruptOnly: true as const } : {}),
+      ...(exceptional ? { exceptional } : {}),
       ...(reads.length ? { arrayElementReads: reads } : {}),
       name,
       dafnyName,
@@ -420,7 +445,8 @@ export const lowerTsModule = async (
   }
   const indexedFunctions = functions.map(withIndexCertification)
   const indexedHelpers = helperFunctions.map(withIndexCertification)
-  const referenceFunctions = await lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes, inputRefinements, indexedHelpers)
+  const completions = await lowerCompletions(indexedFunctions, indexedHelpers, preludeSet, trustNotes, deferredCleanup)
+  const referenceFunctions = await lowerReferenceCalls(completions, referenceContexts, trustNotes, inputRefinements, indexedHelpers)
   const recursiveNotes = recursiveTypeBoundaries(referenceFunctions, env)
   trustNotes.push(...recursiveNotes.values())
   const loweredFunctions = referenceFunctions.map((fn) => {

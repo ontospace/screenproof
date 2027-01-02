@@ -17,6 +17,7 @@ export interface ContractFileResult {
   readonly verifiedCount: number
   readonly failedCount: number
   readonly verifiedFunctions?: readonly string[]
+  readonly exceptionalCompletions?: TsDafnyVerifyResult["exceptionalCompletions"]
   readonly backendUsed?: TsDafnyVerifyResult["backendUsed"]
   readonly cached?: boolean
   readonly reason?: string
@@ -47,6 +48,9 @@ const renderFile = (file: ContractFileResult): readonly string[] => {
   const flags = `${file.cached ? " · cached" : ""}${file.isolateAssertions ? " · isolated assertions" : ""}`
   return [
     `${file.filePath} [${file.status}] ${counts}${flags}${receipt}${reason}`,
+    ...(file.exceptionalCompletions ?? []).map(
+      (scope) => `  ${scope.functionName} (line ${scope.line}) may throw only if (${scope.mayThrow}). It must return when the premise holds in ensures ${scope.ensures}`
+    ),
     ...file.findings.map((finding) => `  ${finding.filePath}:${finding.line}:${finding.column} ${finding.ruleId} ${finding.message}`),
     ...file.counterexamples.map(
       (witness) => `  Witness ${witness.functionName ?? file.filePath}${witness.bindings === undefined ? ` · ${witness.message}` : ` · ${witness.bindings}`}`

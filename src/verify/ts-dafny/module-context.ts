@@ -1,5 +1,6 @@
 import { forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { JS_VALUE_SYMBOLS } from "./js-value-model"
+import { abruptHelper } from "./abrupt-helpers"
 import { unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
 import { isExportTarget } from "./commonjs-exports"
 import { parseContracts } from "./contracts"
@@ -120,10 +121,11 @@ export const createModuleContext = async (
     const prefix = index === 0 ? "" : "spImport" + index + "_"
     const fnNameMap = new Map(entries.map((e) => [e.name, fresh(prefix + e.name)]))
     const knownFns = new Set(fnNameMap.keys())
-    return { sf, parsed, findings, annotations, entries, throwingFns, fnNameMap, knownFns, prefix }
+    return { sf, parsed, findings, annotations, entries, throwingFns, unresolvedThrows: throwingFns, abrupt: new Set<FnNode>(), fnNameMap, knownFns, prefix }
   })
   env.resolveExternalType = await externalTypeModels(sources, bindings, symbols, env)
   const functionBindings = new Set(scopes.flatMap(({ entries }) => entries.map(({ fn }) => declarationKey(bindingNode(ts, fn)))))
+  for (const sf of sources) for (const stmt of sf.statements) if (ts.isClassDeclaration(stmt)) functionBindings.add(declarationKey(stmt))
   const writtenFunctions = new Set<string>()
   const markWrite = async (target: import("../../lang/ts").Expression): Promise<void> => {
     const e = unwrapExpr(ts, target)
@@ -155,6 +157,23 @@ export const createModuleContext = async (
     await forEachChildAsync(node, visitWrites)
   }
   for (const source of sources) await visitWrites(source)
+  const abrupt = abruptHelper(ts, sources, intrinsics, writtenFunctions)
+  for (const scope of scopes) {
+    if (!scope.throwingFns.size) continue
+    for (const { fn, directives } of scope.entries) {
+      if (directives.length || !fn.body || !(await abrupt(fn))) continue
+      const { body } = fn
+      if (!scope.parsed.directives.some((d) => d.pos >= body.getStart() && d.pos < body.getEnd())) scope.abrupt.add(fn)
+    }
+    // A try/finally still needs to know about every possible throw. The
+    // mixed-I/O exclusion alone can defer pure terminal throws to lowering.
+    if (scope.abrupt.size)
+      scope.unresolvedThrows = await collectThrowingFunctions(
+        ts,
+        scope.entries.filter((e) => !scope.abrupt.has(e.fn)).map((e) => ({ name: e.name, body: e.fn.body })),
+        intrinsics.resolve
+      )
+  }
   await resolveTypeDecls(env)
   const mutableEnums = env.enums.size > 0 ? await mutableEnumObjects(ts, sources, symbols.enumObject) : new Set<string>()
   for (const scope of scopes) await scope.annotations.validate()

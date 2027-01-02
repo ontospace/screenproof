@@ -116,6 +116,26 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
   for (const expr of fn.requires) collect(expr)
   const lengthGuard = [...seen].some((e) => e.kind === "len")
   for (const expr of [...fn.ensures, ...collectExprsFromStmts(fn.body)]) collect(expr)
+  // A forwarding caller may not mention the boundary at which its
+  // callee throws. Include the reachable exception predicates as source
+  // input hints. Replay still evaluates the actual arguments and body.
+  if (mod.sourceFunctions && [...mod.sourceFunctions.values()].some((f) => f.exceptional)) {
+    const pending = new Set([fn])
+    for (const f of pending) {
+      if (f.exceptional) {
+        collect(f.exceptional.allowed)
+        collect(f.exceptional.normal)
+      }
+      const expressions = new Set(collectExprsFromStmts(f.body))
+      for (const e of expressions) {
+        if (e.kind === "call") {
+          const callee = mod.sourceFunctions.get(e.name)
+          if (callee) pending.add(callee)
+        }
+        for (const part of childrenOf(e)) expressions.add(part)
+      }
+    }
+  }
   const signedZero = [...seen].some((e) => e.kind === "call" && e.name === "JsSameValue")
   const numbers = new Set<number>([0, 1, -1, 2])
   for (const x of [NaN, Infinity, -Infinity, -0.5, 0.5, -0, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Number.MIN_VALUE]) numbers.add(x)
