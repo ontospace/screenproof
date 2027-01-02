@@ -294,6 +294,16 @@ export const exploreSources = async (model: Model): Promise<void> => {
   for (const [source, local] of catalog) {
     const projected = reachableCandidateFiles(model, source, catalog).filter((c) => model.selected === undefined || model.selected.has(model.location(c.node).file))
     if (projected.length === 0) continue
+    if (model.ctx.opts.signal?.aborted) {
+      const seen = new Set<string>()
+      for (const item of projected) {
+        const key = `${item.rule}:${model.location(item.node).file}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        model.issue(item.rule, item.node, "JavaScript runtime verification was cancelled.")
+      }
+      continue
+    }
     const env = model.modules.get(source)!
     const caller: Frame = { env, anchor: source, depth: 0 }
     model.resetSteps()

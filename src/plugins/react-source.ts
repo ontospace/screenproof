@@ -91,6 +91,7 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
   }
   const consume = (report: ReactVerificationReport | ReactTreeReport, path: string, tree: boolean) => {
     const failed = new Set<string>()
+    const incompleteRules = new Set(report.checked.filter((c) => c.incomplete).map((c) => c.ruleId))
     for (const f of report.findings) {
       const code = REACT_CODE_TO_RULE[f.code]
       if (!enabledRuleIds.has(code) || (code === provider) !== tree) continue
@@ -98,7 +99,7 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
       const source = f.fileName?.replace(/^\//, "") ?? path
       if (!inScope(source) && !inScope(path)) continue
       if (code === "react/async-unmount-race" && f.severity === "info" && f.queue) {
-        if (f.queue === "detached")
+        if (f.queue === "detached" && !incompleteRules.has(code))
           proved.push({
             ruleId: code,
             subject: source + ":" + f.line,

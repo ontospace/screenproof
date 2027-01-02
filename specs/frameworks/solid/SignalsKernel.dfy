@@ -251,10 +251,10 @@ module SolidSignalsKernel {
     decreases |order|
   {
     if |order| == 0 then vals
+    else if nodes[order[0]].SigNode? then
+      EvalOrder(nodes, sigs, vals[order[0] := sigs[order[0]]], order[1..])
     else
-      var id := order[0];
-      var nextVal := if nodes[id].SigNode? then sigs[id] else ApplyDagOp(nodes[id].op, vals, nodes[id].deps);
-      EvalOrder(nodes, sigs, vals[id := nextVal], order[1..])
+      EvalOrder(nodes, sigs, vals[order[0] := ApplyDagOp(nodes[order[0]].op, vals, nodes[order[0]].deps)], order[1..])
   }
 
   lemma EvalOrderPreservesCoherence(nodes: map<nat, DagNode>, sigs: map<nat, int>, vals: map<nat, int>, done: set<nat>, order: seq<nat>)

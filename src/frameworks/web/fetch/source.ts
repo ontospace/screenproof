@@ -1,6 +1,6 @@
-import { forEachChildAsync, mapAsync } from "../../../lang/ts/async"
+import { mapAsync } from "../../../lang/ts/async"
 import { isTypeOnlyImport } from "../../../lang/ts/compat"
-import type { FunctionLikeDeclaration, Identifier, Node, ParameterDeclaration, SourceFile, Type } from "../../../lang/ts"
+import type { CallExpression, FunctionLikeDeclaration, Identifier, Node, ParameterDeclaration, SourceFile, Type } from "../../../lang/ts"
 import type { SourceBatch } from "../../../standard/define"
 import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
@@ -59,47 +59,46 @@ const edges = (program: DataflowProgram, source: SourceFile): string[] => {
   })
 }
 
-const hints = new Map<string, readonly FetchRule[]>([
-  ["fetch", [BODY, STATUS, CORS, ABORT]],
-  ["Request", [BODY, CORS, ABORT]],
-  ["Response", [BODY, STATUS]],
-  ["ReadableStream", [LOCK, TEXT]],
-  ["getReader", [LOCK, STATUS]],
-  ["bodyUsed", [BODY]],
-  ["body", [BODY, LOCK, STATUS]],
-  ["status", [STATUS]],
-  ["json", [BODY, STATUS]],
-  ["text", [BODY]],
-  ["arrayBuffer", [BODY]],
-  ["bytes", [BODY]],
-  ["blob", [BODY]],
-  ["clone", [BODY]],
-  ["URL", [ORIGIN]],
-  ["origin", [ORIGIN]],
-  ["AbortController", [ABORT]],
-  ["AbortSignal", [ABORT]],
-  ["aborted", [ABORT]],
-  ["throwIfAborted", [ABORT]],
-  ["TextDecoder", [TEXT]],
-  ["decode", [TEXT]],
-  ["MessageEvent", [ORIGIN]],
-])
+const hints = new Map<string, FetchRule[]>()
+for (const [rule, names] of [
+  [BODY, ["fetch", "Request", "Response", "bodyUsed", "body", "json", "text", "arrayBuffer", "bytes", "blob", "clone"]],
+  [STATUS, ["fetch", "Response", "getReader", "body", "status", "json"]],
+  [CORS, ["fetch", "Request"]],
+  [LOCK, ["ReadableStream", "getReader", "body"]],
+  [ORIGIN, ["URL", "origin", "MessageEvent"]],
+  [ABORT, ["fetch", "Request", "AbortController", "AbortSignal", "aborted", "throwIfAborted"]],
+  [TEXT, ["ReadableStream", "TextDecoder", "decode"]],
+] as const)
+  for (const name of names) hints.set(name, [...(hints.get(name) ?? []), rule])
+
+const globalNames = new Set(["window", "globalThis", "self"])
+
+const collectNodes = (ts: DataflowProgram["ts"], root: Node, pick: (node: Node) => boolean): Node[] => {
+  const out: Node[] = []
+  const walk = (node: Node): void => {
+    if (pick(node)) out.push(node)
+    ts.forEachChild(node, walk)
+  }
+  walk(root)
+  return out
+}
 
 const candidates = async (program: DataflowProgram, source: SourceFile, active: ReadonlySet<FetchRule>): Promise<Candidate[]> => {
-  const out: Candidate[] = []
   const { ts } = program
-  const walk = async (node: Node): Promise<void> => {
-    if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
-      const name = node.text
-      const declaration = ts.isIdentifier(node) ? (await program.symbolOf(node))?.declarations?.[0] : undefined
-      const userDefined = declaration !== undefined && declaration.getSourceFile().fileName !== SYNTHETIC_LIB_PATH
-      const global = ["window", "globalThis", "self"].includes(name)
-      const selected = global && !userDefined ? [...active] : (hints.get(name) ?? []).filter((rule) => active.has(rule))
-      if (selected.length !== 0) out.push({ node, rules: selected })
+  const matched = collectNodes(ts, source, (n) => (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) && (globalNames.has(n.text) || hints.has(n.text)))
+  const out: Candidate[] = []
+  for (const node of matched) {
+    const name = (node as Identifier).text
+    if (globalNames.has(name) && ts.isIdentifier(node)) {
+      const decl = (await program.symbolOf(node))?.declarations?.[0]
+      if (decl === undefined || decl.getSourceFile().fileName === SYNTHETIC_LIB_PATH) {
+        out.push({ node, rules: [...active] })
+        continue
+      }
     }
-    await forEachChildAsync(node, walk)
+    const selected = (hints.get(name) ?? []).filter((rule) => active.has(rule))
+    if (selected.length !== 0) out.push({ node, rules: selected })
   }
-  await walk(source)
   return out
 }
 
@@ -156,23 +155,40 @@ export const lowerProject = async (ctx: SourceBatch, active: ReadonlySet<FetchRu
   }
   const found = new Map(await mapAsync([...sourcePaths.keys()], async (source) => [source, await candidates(program, source, active)]))
   const called = new Set<Node>()
-  for (const source of sourcePaths.keys()) {
-    const walk = async (node: Node): Promise<void> => {
-      if (ts.isCallExpression(node)) {
-        const target = await program.resolveCalleeDecl(node)
-        if (target?.body !== undefined) called.add(target)
-      }
-      await forEachChildAsync(node, walk)
-    }
-    await walk(source)
-  }
-  const plans: Plan[] = []
+  const callsScanned = new Set<SourceFile>()
+  const importers = new Map<string, Set<string>>()
   const imported = new Set<string>()
   for (const [source, path] of sourcePaths)
     for (const dependency of edges(program, source)) {
       const target = resolveLocalTsImport(path, dependency, paths)
-      if (target !== undefined) imported.add(target)
+      if (target === undefined) continue
+      imported.add(target)
+      const list = importers.get(target) ?? new Set<string>()
+      list.add(path)
+      importers.set(target, list)
     }
+  const scanCallsFor = async (entry: string): Promise<void> => {
+    const entrySf = program.getSourceFile(entry)
+    if (entrySf === undefined) return
+    const queue = [entry],
+      seen = new Set<string>(),
+      isMod = ts.isExternalModule(entrySf)
+    while (queue.length > 0) {
+      const cur = queue.pop()!
+      if (seen.has(cur)) continue
+      seen.add(cur)
+      const sf = program.getSourceFile(cur)
+      if (sf !== undefined && !callsScanned.has(sf)) {
+        callsScanned.add(sf)
+        for (const c of collectNodes(ts, sf, ts.isCallExpression)) {
+          const t = await program.resolveCalleeDecl(c as CallExpression)
+          if (t?.body !== undefined) called.add(t)
+        }
+      }
+      if (!isMod) for (const caller of importers.get(cur) ?? []) queue.push(caller)
+    }
+  }
+  const plans: Plan[] = []
   for (const [source, path] of sourcePaths) {
     const files: SourceFile[] = []
     const unavailable = new Set<string>()
@@ -198,6 +214,7 @@ export const lowerProject = async (ctx: SourceBatch, active: ReadonlySet<FetchRu
     visit(source, path)
     const candidatesInPlan = files.flatMap((file) => found.get(file) ?? []).filter(({ node }) => ctx.opts.onlyFiles === undefined || ctx.opts.onlyFiles.has(site(node).file))
     if (candidatesInPlan.length === 0) continue
+    await scanCallsFor(path)
     const entries = await roots(program, source, called)
     if (imported.has(path) && entries.length === 0) continue
     plans.push({ source, files, roots: entries, candidates: candidatesInPlan, unavailable: [...unavailable] })
@@ -350,18 +367,21 @@ const forScope = async (project: Project, plan: Plan, root: Root | undefined): P
   const direct = new Set<Node>()
   const visited = new Set<Node>()
   const trace = async (node: Node): Promise<void> => {
-    if (visited.has(node)) return
-    visited.add(node)
-    direct.add(node)
-    if (ts.isCallExpression(node)) {
-      const fn = await project.program.resolveCalleeDecl(node)
-      if (fn?.body !== undefined) await trace(fn)
+    const pending = collectNodes(ts, node, (cur) => {
+      if (visited.has(cur)) return false
+      visited.add(cur)
+      direct.add(cur)
+      return ts.isCallExpression(cur) || ts.isIdentifier(cur)
+    })
+    for (const cur of pending) {
+      if (ts.isCallExpression(cur)) {
+        const fn = await project.program.resolveCalleeDecl(cur)
+        if (fn?.body !== undefined) await trace(fn)
+      } else {
+        const binding = (await project.program.symbolOf(cur))?.valueDeclaration
+        if (binding !== undefined && ts.isVariableDeclaration(binding) && binding.initializer !== undefined) await trace(binding.initializer)
+      }
     }
-    if (ts.isIdentifier(node)) {
-      const binding = (await project.program.symbolOf(node))?.valueDeclaration
-      if (binding !== undefined && ts.isVariableDeclaration(binding) && binding.initializer !== undefined) await trace(binding.initializer)
-    }
-    await forEachChildAsync(node, trace)
   }
   await trace(root.node)
   const result = plan.candidates.filter((item) => direct.has(item.node))

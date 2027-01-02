@@ -118,7 +118,7 @@ export const checkEffectsLifecycle = async (rt: Runtime, evidence: ReactEvidence
                 ? "The local setter runs after unmount and cannot render the detached instance."
                 : "A retired effect reaches a setter on a mounted instance. This trace alone does not establish an overwrite.",
               "static-ir-proved",
-              `mount -> ${reset}${ended.trace.length > 0 ? ` -> ${ended.trace.join(" -> ")}` : ""} -> ${use.node.getText()}${replay.inputs ? ` with ${replay.inputs}` : ""}`
+              `mount${reset === "cleanup" && ended.trace.includes("unmount") ? "" : ` -> ${reset}`}${ended.trace.length > 0 ? ` -> ${ended.trace.join(" -> ")}` : ""} -> ${use.node.getText()}${replay.inputs ? ` with ${replay.inputs}` : ""}`
             ),
           })
         }

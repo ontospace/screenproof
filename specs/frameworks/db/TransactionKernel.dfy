@@ -407,31 +407,52 @@ module DbTransactionKernel {
   lemma TryCatchFinallyUnitOfWorkIsSafe(p: PoolState, conn: nat, throws: bool)
     requires PoolInv(p)
     requires conn !in p.checkedOut
-    ensures var endOp := if throws then ThrowInTx(conn, true) else CommitTx(conn);
-            var end := RunPoolTrace(p, [Checkout(conn), BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)]);
-            PoolInv(end) && end.leaked == {} && end.terminalQueries == 0 && conn !in end.checkedOut
+    ensures throws ==>
+      (var end := RunPoolTrace(p, [Checkout(conn), BeginTx(conn), QueryTx(conn), ThrowInTx(conn, true), ReleaseConn(conn, true)]);
+       PoolInv(end) && end.leaked == {} && end.terminalQueries == 0 && conn !in end.checkedOut)
+    ensures !throws ==>
+      (var end := RunPoolTrace(p, [Checkout(conn), BeginTx(conn), QueryTx(conn), CommitTx(conn), ReleaseConn(conn, true)]);
+       PoolInv(end) && end.leaked == {} && end.terminalQueries == 0 && conn !in end.checkedOut)
   {
-    var endOp := if throws then ThrowInTx(conn, true) else CommitTx(conn);
     var p1 := StepPool(p, Checkout(conn));
     var p2 := StepPool(p1, BeginTx(conn));
     var p3 := StepPool(p2, QueryTx(conn));
-    var p4 := StepPool(p3, endOp);
-    var p5 := StepPool(p4, ReleaseConn(conn, true));
     assert PoolInv(p1) && conn in p1.checkedOut && p1.checkedOut[conn] == Idle;
     assert PoolInv(p2) && conn in p2.checkedOut && p2.checkedOut[conn] == InTx;
     assert PoolInv(p3) && p3 == p2;
-    assert PoolInv(p4) && conn in p4.checkedOut && IsTerminalPhase(p4.checkedOut[conn]);
-    assert PoolInv(p5) && conn !in p5.checkedOut;
-    assert [Checkout(conn), BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)] == [Checkout(conn)] + [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)];
-    RunPoolTraceCons(p, Checkout(conn), [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)]);
-    assert [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)] == [BeginTx(conn)] + [QueryTx(conn), endOp, ReleaseConn(conn, true)];
-    RunPoolTraceCons(p1, BeginTx(conn), [QueryTx(conn), endOp, ReleaseConn(conn, true)]);
-    assert [QueryTx(conn), endOp, ReleaseConn(conn, true)] == [QueryTx(conn)] + [endOp, ReleaseConn(conn, true)];
-    RunPoolTraceCons(p2, QueryTx(conn), [endOp, ReleaseConn(conn, true)]);
-    assert [endOp, ReleaseConn(conn, true)] == [endOp] + [ReleaseConn(conn, true)];
-    RunPoolTraceCons(p3, endOp, [ReleaseConn(conn, true)]);
-    assert [ReleaseConn(conn, true)] == [ReleaseConn(conn, true)] + [];
-    RunPoolTraceCons(p4, ReleaseConn(conn, true), []);
+    if throws {
+      var endOp := ThrowInTx(conn, true);
+      var p4 := StepPool(p3, endOp);
+      var p5 := StepPool(p4, ReleaseConn(conn, true));
+      assert PoolInv(p4) && conn in p4.checkedOut && IsTerminalPhase(p4.checkedOut[conn]);
+      assert PoolInv(p5) && conn !in p5.checkedOut;
+      assert [Checkout(conn), BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)] == [Checkout(conn)] + [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)];
+      RunPoolTraceCons(p, Checkout(conn), [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)]);
+      assert [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)] == [BeginTx(conn)] + [QueryTx(conn), endOp, ReleaseConn(conn, true)];
+      RunPoolTraceCons(p1, BeginTx(conn), [QueryTx(conn), endOp, ReleaseConn(conn, true)]);
+      assert [QueryTx(conn), endOp, ReleaseConn(conn, true)] == [QueryTx(conn)] + [endOp, ReleaseConn(conn, true)];
+      RunPoolTraceCons(p2, QueryTx(conn), [endOp, ReleaseConn(conn, true)]);
+      assert [endOp, ReleaseConn(conn, true)] == [endOp] + [ReleaseConn(conn, true)];
+      RunPoolTraceCons(p3, endOp, [ReleaseConn(conn, true)]);
+      assert [ReleaseConn(conn, true)] == [ReleaseConn(conn, true)] + [];
+      RunPoolTraceCons(p4, ReleaseConn(conn, true), []);
+    } else {
+      var endOp := CommitTx(conn);
+      var p4 := StepPool(p3, endOp);
+      var p5 := StepPool(p4, ReleaseConn(conn, true));
+      assert PoolInv(p4) && conn in p4.checkedOut && IsTerminalPhase(p4.checkedOut[conn]);
+      assert PoolInv(p5) && conn !in p5.checkedOut;
+      assert [Checkout(conn), BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)] == [Checkout(conn)] + [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)];
+      RunPoolTraceCons(p, Checkout(conn), [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)]);
+      assert [BeginTx(conn), QueryTx(conn), endOp, ReleaseConn(conn, true)] == [BeginTx(conn)] + [QueryTx(conn), endOp, ReleaseConn(conn, true)];
+      RunPoolTraceCons(p1, BeginTx(conn), [QueryTx(conn), endOp, ReleaseConn(conn, true)]);
+      assert [QueryTx(conn), endOp, ReleaseConn(conn, true)] == [QueryTx(conn)] + [endOp, ReleaseConn(conn, true)];
+      RunPoolTraceCons(p2, QueryTx(conn), [endOp, ReleaseConn(conn, true)]);
+      assert [endOp, ReleaseConn(conn, true)] == [endOp] + [ReleaseConn(conn, true)];
+      RunPoolTraceCons(p3, endOp, [ReleaseConn(conn, true)]);
+      assert [ReleaseConn(conn, true)] == [ReleaseConn(conn, true)] + [];
+      RunPoolTraceCons(p4, ReleaseConn(conn, true), []);
+    }
   }
 
   lemma NestedSavepointRollbackKeepsOuterTxOpen(p: PoolState, conn: nat)

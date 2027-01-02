@@ -131,6 +131,10 @@ export const runJs = async (ctx: SourceBatch): Promise<void> => {
       if (seen.has(digest)) continue
       seen.add(digest)
       let decision: Decision
+      if (ctx.opts.signal?.aborted) {
+        model.issue(candidate.rule, candidate.site, "JavaScript runtime verification was cancelled.")
+        continue
+      }
       try {
         decision = await decide(ctx, candidate)
       } catch (err) {

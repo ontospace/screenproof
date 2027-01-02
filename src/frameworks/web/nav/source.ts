@@ -1,4 +1,3 @@
-import { forEachChildAsync } from "../../../lang/ts/async"
 import { parseSource } from "../../../lang/ts/client"
 import { isTypeOnlyImport } from "../../../lang/ts/compat"
 import type { FunctionLikeDeclaration, Identifier, Node, SourceFile } from "../../../lang/ts"
@@ -128,14 +127,19 @@ const isReactHookCall = async (program: DataflowProgram, expr: import("../../../
 const moduleHasJsx = async (program: DataflowProgram, root: Node): Promise<boolean> => {
   const { ts } = program
   let found = false
-  const visit = async (node: Node): Promise<void> => {
+  const calls: import("../../../lang/ts").CallExpression[] = []
+  const visit = (node: Node): void => {
     if (found) return
     if (ts.isJsxElement(node) || ts.isJsxFragment(node) || ts.isJsxSelfClosingElement(node)) found = true
-    else if (ts.isCallExpression(node) && (await isReactHookCall(program, node.expression))) found = true
-    else await forEachChildAsync(node, visit)
+    else {
+      if (ts.isCallExpression(node)) calls.push(node)
+      ts.forEachChild(node, visit)
+    }
   }
-  await visit(root)
-  return found
+  visit(root)
+  if (found) return true
+  for (const call of calls) if (await isReactHookCall(program, call.expression)) return true
+  return false
 }
 
 const rootsFor = async (program: DataflowProgram, file: SourceFile, candidates: readonly Candidate[]): Promise<Root[]> => {
@@ -153,20 +157,30 @@ const rootsFor = async (program: DataflowProgram, file: SourceFile, candidates: 
       if (checked.has(node)) return false
       checked.add(node)
       if (anchors.has(node)) return true
-      if (ts.isCallExpression(node)) {
-        const target = await program.resolveCalleeDecl(node)
-        if (target?.body !== undefined && (await has(target.body))) return true
+      const edges: Node[] = []
+      let hitAnchor = false
+      const walk = (cur: Node): void => {
+        if (hitAnchor) return
+        if (cur !== node && anchors.has(cur)) {
+          hitAnchor = true
+          return
+        }
+        if (ts.isCallExpression(cur) || ts.isJsxOpeningElement(cur) || ts.isJsxSelfClosingElement(cur)) edges.push(cur)
+        ts.forEachChild(cur, walk)
       }
-      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-        const binding = (await program.symbolOf(node.tagName))?.valueDeclaration
-        const declaration = binding && ts.isVariableDeclaration(binding) ? binding.initializer : binding
-        if (declaration && callable(declaration) && declaration.body && (await has(declaration.body))) return true
+      walk(node)
+      if (hitAnchor) return true
+      for (const cur of edges) {
+        if (ts.isCallExpression(cur)) {
+          const target = await program.resolveCalleeDecl(cur)
+          if (target?.body !== undefined && (await has(target.body))) return true
+        } else if (ts.isJsxOpeningElement(cur) || ts.isJsxSelfClosingElement(cur)) {
+          const binding = (await program.symbolOf(cur.tagName))?.valueDeclaration
+          const declaration = binding && ts.isVariableDeclaration(binding) ? binding.initializer : binding
+          if (declaration && callable(declaration) && declaration.body && (await has(declaration.body))) return true
+        }
       }
-      let found = false
-      await forEachChildAsync(node, async (child) => {
-        if (!found && (await has(child))) found = true
-      })
-      return found
+      return false
     }
     return await has(fn)
   }

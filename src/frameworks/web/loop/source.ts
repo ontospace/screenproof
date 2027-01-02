@@ -1,4 +1,3 @@
-import { forEachChildAsync } from "../../../lang/ts/async"
 import type { Node, SourceFile } from "../../../lang/ts"
 import { readStyles, styleGapFindings } from "../../../kernel/sources"
 import type { SourceBatch, SourceInput } from "../../../standard/define"
@@ -59,21 +58,28 @@ const triggers = new Map<string, readonly LoopRule[]>([
 
 const candidates = async (df: DataflowProgram, input: SourceFile): Promise<LoopCandidate[]> => {
   const { ts } = df
-  const result: LoopCandidate[] = []
-  const walk = async (node: Node): Promise<void> => {
+  const pending: { readonly node: Node; readonly checkAmbient: boolean; readonly candidate: LoopCandidate }[] = []
+  const hasJsDoc = input.text.includes("screenproof-no-effects")
+  const walk = (node: Node): void => {
     if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
       const ids = triggers.get(node.text)
-      const parent = node.parent
       if (ids !== undefined) {
+        const parent = node.parent
         const member = (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isElementAccessExpression(parent) && parent.argumentExpression === node)
-        if (member || (ts.isIdentifier(node) && (await ambient(df, node)))) result.push({ node: member ? parent : node, rules: ids, hostName: node.text })
+        if (member) pending.push({ node, checkAmbient: false, candidate: { node: parent, rules: ids, hostName: node.text } })
+        else if (ts.isIdentifier(node)) pending.push({ node, checkAmbient: true, candidate: { node, rules: ids, hostName: node.text } })
       }
     }
-    if (ts.isAwaitExpression(node)) result.push({ node, rules: [REJECT, CAUSE] })
-    if (ts.getJSDocTags(node).some((tag) => tag.tagName.text === "screenproof-no-effects")) result.push({ node, rules: [CAUSE] })
-    await forEachChildAsync(node, walk)
+    if (ts.isAwaitExpression(node)) pending.push({ node, checkAmbient: false, candidate: { node, rules: [REJECT, CAUSE] } })
+    if (hasJsDoc && ts.getJSDocTags(node).some((tag) => tag.tagName.text === "screenproof-no-effects"))
+      pending.push({ node, checkAmbient: false, candidate: { node, rules: [CAUSE] } })
+    ts.forEachChild(node, walk)
   }
-  await walk(input)
+  walk(input)
+  const result: LoopCandidate[] = []
+  for (const item of pending) {
+    if (!item.checkAmbient || (await ambient(df, item.node))) result.push(item.candidate)
+  }
   return result
 }
 

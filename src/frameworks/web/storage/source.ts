@@ -1,7 +1,6 @@
-import { forEachChildAsync } from "../../../lang/ts/async"
 import { isTypeOnlyImport } from "../../../lang/ts/compat"
 import { URL } from "node:url"
-import type { Expression, Node, SourceFile } from "../../../lang/ts"
+import type { CallExpression, Expression, NewExpression, Node, SourceFile } from "../../../lang/ts"
 import type { SourceBatch, SourceInput } from "../../../standard/define"
 import { readCssDocument, type DocumentElement } from "../../../extract/css/document"
 import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
@@ -111,8 +110,10 @@ export interface Project {
 }
 
 export const ambient = async (df: DataflowProgram, node: Node): Promise<boolean> => {
-  const d = (await df.symbolOf(node))?.valueDeclaration
-  if (d === undefined) return (await df.symbolOf(node)) === undefined
+  const sym = await df.symbolOf(node)
+  if (sym === undefined) return true
+  const d = sym.valueDeclaration
+  if (d === undefined) return false
   // The shared program gives built-ins a declaration file and a synthetic
   // library declaration. An authored value shadows the host name.
   return d.getSourceFile().isDeclarationFile
@@ -135,20 +136,26 @@ const candidateRules = new Map<string, readonly StorageRule[]>([
 
 const selectCandidates = async (df: DataflowProgram, sf: SourceFile): Promise<Candidate[]> => {
   const { ts } = df
-  const found: Candidate[] = []
-  const walk = async (node: Node): Promise<void> => {
+  const pending: { readonly node: Node; readonly rules: readonly StorageRule[]; readonly needsAmbient: boolean }[] = []
+  const walk = (node: Node): void => {
     if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
       const rules = candidateRules.get(node.text)
       if (rules !== undefined) {
         const parent = node.parent
         const key = (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isElementAccessExpression(parent) && parent.argumentExpression === node)
-        if (key || (ts.isIdentifier(node) && (await ambient(df, node)))) found.push({ node, rules })
+        if (key) pending.push({ node, rules, needsAmbient: false })
+        else if (ts.isIdentifier(node)) pending.push({ node, rules, needsAmbient: true })
       }
     }
-    if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier) && node.moduleSpecifier.text === "idb") found.push({ node, rules: [IDB] })
-    await forEachChildAsync(node, walk)
+    if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier) && node.moduleSpecifier.text === "idb")
+      pending.push({ node, rules: [IDB], needsAmbient: false })
+    ts.forEachChild(node, walk)
   }
-  await walk(sf)
+  walk(sf)
+  const found: Candidate[] = []
+  for (const item of pending) {
+    if (!item.needsAmbient || (await ambient(df, item.node))) found.push({ node: item.node, rules: item.rules })
+  }
   return found
 }
 
@@ -224,12 +231,50 @@ interface References {
   readonly documents: string[]
 }
 
+const resourceTargets = new Set(["Worker", "SharedWorker", "open"])
+const resourceRoots = new Set(["Worker", "SharedWorker", "open", "window", "globalThis", "self"])
+
 const resourceReferences = async (df: DataflowProgram, sf: SourceFile, asset: Project["asset"], documentBases: readonly string[]): Promise<References> => {
   const { ts } = df
   const scripts: string[] = []
   const documents: string[] = []
   const path = fileOf(sf)
-  const walk = async (node: Node): Promise<void> => {
+  const consts: { readonly name: string; readonly init: Expression }[] = []
+  const sites: (NewExpression | CallExpression)[] = []
+  const walk = (node: Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined && (node.parent.flags & ts.NodeFlags.Const) !== 0)
+      consts.push({ name: node.name.text, init: unwrapExpr(ts, node.initializer) })
+    if (ts.isNewExpression(node) || ts.isCallExpression(node)) sites.push(node)
+    ts.forEachChild(node, walk)
+  }
+  walk(sf)
+  if (sites.length === 0) return { scripts, documents }
+  const relevant = new Set(resourceRoots)
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const c of consts) {
+      if (relevant.has(c.name)) continue
+      const match =
+        (ts.isIdentifier(c.init) && relevant.has(c.init.text)) ||
+        (ts.isPropertyAccessExpression(c.init) &&
+          resourceTargets.has(c.init.name.text) &&
+          ts.isIdentifier(unwrapExpr(ts, c.init.expression)) &&
+          relevant.has(unwrapExpr(ts, c.init.expression).getText()))
+      if (match) {
+        relevant.add(c.name)
+        grew = true
+      }
+    }
+  }
+  const couldMatch = (expr: Expression): boolean => {
+    const u = unwrapExpr(ts, expr)
+    if (ts.isIdentifier(u)) return relevant.has(u.text)
+    if (ts.isPropertyAccessExpression(u)) return resourceTargets.has(u.name.text)
+    return false
+  }
+  for (const node of sites) {
+    if (!couldMatch(node.expression)) continue
     if (ts.isNewExpression(node) && ["Worker", "SharedWorker"].includes((await platformName(df, node.expression)) ?? "")) {
       const ref = await literalReference(df, node.arguments?.[0])
       if (ref !== undefined) {
@@ -239,8 +284,7 @@ const resourceReferences = async (df: DataflowProgram, sf: SourceFile, asset: Pr
           if (resolved !== undefined) scripts.push(resolved)
         }
       }
-    }
-    if (ts.isCallExpression(node) && (await platformName(df, node.expression)) === "open") {
+    } else if (ts.isCallExpression(node) && (await platformName(df, node.expression)) === "open") {
       const ref = await literalReference(df, node.arguments[0])
       if (ref !== undefined) {
         const bases = ref.moduleRelative ? [path] : [path, ...documentBases]
@@ -250,9 +294,7 @@ const resourceReferences = async (df: DataflowProgram, sf: SourceFile, asset: Pr
         }
       }
     }
-    await forEachChildAsync(node, walk)
   }
-  await walk(sf)
   return { scripts, documents }
 }
 

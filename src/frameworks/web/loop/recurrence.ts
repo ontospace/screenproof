@@ -1,4 +1,3 @@
-import { forEachChildAsync } from "../../../lang/ts/async"
 import type { Identifier, Node } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
@@ -64,8 +63,8 @@ const selfUpdate = async (df: DataflowProgram, item: Identifier, key: string): P
 export const closedNumberSlots = async (df: DataflowProgram, paths: ReadonlySet<string>, inline: ReadonlyMap<string, string>): Promise<ReadonlyMap<string, ClosedNumberSlot>> => {
   const { ts } = df
   const roots = [...paths].flatMap((path) => df.getSourceFile(path) ?? [])
-  const candidates = new Map<string, Candidate>()
-  const find = async (node: Node): Promise<void> => {
+  const decls: { readonly name: Identifier }[] = []
+  const find = (node: Node): void => {
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
@@ -75,30 +74,42 @@ export const closedNumberSlots = async (df: DataflowProgram, paths: ReadonlySet<
     ) {
       const statement = node.parent.parent
       const exposed = ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
-      const symbol = await df.symbolId(node.name)
-      if (!exposed && symbol !== undefined) candidates.set(symbol, { symbol, name: node.name, updates: [], escapes: false })
+      if (!exposed) decls.push({ name: node.name })
     }
-    await forEachChildAsync(node, find)
+    ts.forEachChild(node, find)
   }
-  for (const root of roots) await find(root)
-  const check = async (node: Node): Promise<void> => {
-    if (ts.isIdentifier(node)) {
-      const short = ts.isShorthandPropertyAssignment(node.parent) ? (await df.checker.getShorthandAssignmentValueSymbol(node.parent))?.valueDeclaration : undefined
-      const key = short !== undefined && "name" in short ? await df.symbolId(short.name as Node) : await df.symbolId(node)
-      const candidate = key === undefined ? undefined : candidates.get(key)
-      if (candidate !== undefined && candidate.name !== node && !candidate.escapes) {
-        const update = await selfUpdate(df, node, candidate.symbol)
-        if (update === undefined) candidate.escapes = true
-        else {
-          const site = siteOf(update.statement, inline)
-          if (!candidate.updates.some((prior) => prior.site.file === site.file && prior.site.line === site.line && prior.site.column === site.column))
-            candidate.updates.push({ site, operation: update.operation })
-        }
+  for (const root of roots) find(root)
+  if (decls.length === 0) return new Map()
+  const candidates = new Map<string, Candidate>()
+  const names = new Set<string>()
+  for (const { name } of decls) {
+    const symbol = await df.symbolId(name)
+    if (symbol !== undefined) {
+      candidates.set(symbol, { symbol, name, updates: [], escapes: false })
+      names.add(name.text)
+    }
+  }
+  if (candidates.size === 0) return new Map()
+  const refs: Identifier[] = []
+  const check = (node: Node): void => {
+    if (ts.isIdentifier(node) && names.has(node.text)) refs.push(node)
+    ts.forEachChild(node, check)
+  }
+  for (const root of roots) check(root)
+  for (const node of refs) {
+    const short = ts.isShorthandPropertyAssignment(node.parent) ? (await df.checker.getShorthandAssignmentValueSymbol(node.parent))?.valueDeclaration : undefined
+    const key = short !== undefined && "name" in short ? await df.symbolId(short.name as Node) : await df.symbolId(node)
+    const candidate = key === undefined ? undefined : candidates.get(key)
+    if (candidate !== undefined && candidate.name !== node && !candidate.escapes) {
+      const update = await selfUpdate(df, node, candidate.symbol)
+      if (update === undefined) candidate.escapes = true
+      else {
+        const site = siteOf(update.statement, inline)
+        if (!candidate.updates.some((prior) => prior.site.file === site.file && prior.site.line === site.line && prior.site.column === site.column))
+          candidate.updates.push({ site, operation: update.operation })
       }
     }
-    await forEachChildAsync(node, check)
   }
-  for (const root of roots) await check(root)
   return new Map(
     [...candidates.values()]
       .filter((item) => !item.escapes && item.updates.length > 0)

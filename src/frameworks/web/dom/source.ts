@@ -100,7 +100,24 @@ const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPa
   return [...imported.values()]
 }
 
-export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
+interface SharedDomBase {
+  readonly project: SourceBatch["opts"]["project"]
+  readonly styles: Awaited<ReturnType<typeof readStyles>>
+  readonly sources: ReadonlyMap<string, CssSource>
+  readonly html: readonly InputDocument[]
+  readonly inlinePaths: ReadonlyMap<string, string>
+  readonly program: DataflowProgram
+  readonly paths: ReadonlySet<string>
+  readonly rulesByFile: ReadonlyMap<string, ReadonlySet<DomRule>>
+  readonly importsByFile: ReadonlyMap<string, readonly string[]>
+  readonly importedFiles: ReadonlySet<string>
+}
+
+const domBaseCache = new WeakMap<readonly SourceBatch["codeFiles"][number][], SharedDomBase>()
+
+const buildDomBase = async (ctx: SourceBatch): Promise<SharedDomBase> => {
+  const cached = domBaseCache.get(ctx.codeFiles)
+  if (cached !== undefined && cached.project === ctx.opts.project) return cached
   const styles = await readStyles(ctx.opts)
   const sources = new Map(styles.files.map((file) => [file.filePath, file] as const))
   const code = [...ctx.codeFiles]
@@ -194,6 +211,28 @@ export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
   }
   const program = await getOrCreateDataflowProgram(ctx.ts, inlinePaths.size === 0 ? ctx.codeFiles : code)
   const paths = new Set(code.map(({ path }) => path))
+  const rulesByFile = new Map<string, ReadonlySet<DomRule>>()
+  const importsByFile = new Map<string, readonly string[]>()
+  const importedFiles = new Set<string>()
+  for (const path of paths) {
+    const sf = program.getSourceFile(path)
+    if (sf === undefined) continue
+    rulesByFile.set(path, candidateRules(sf, program))
+    const specs = moduleImports(program, sf)
+    importsByFile.set(path, specs)
+    for (const spec of specs) {
+      const target = resolveLocalTsImport(path, spec, paths)
+      if (target !== undefined) importedFiles.add(target)
+    }
+  }
+  const base: SharedDomBase = { project: ctx.opts.project, styles, sources, html, inlinePaths, program, paths, rulesByFile, importsByFile, importedFiles }
+  domBaseCache.set(ctx.codeFiles, base)
+  return base
+}
+
+export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
+  const base = await buildDomBase(ctx)
+  const { styles, sources, html, inlinePaths, program, paths, rulesByFile, importsByFile, importedFiles } = base
   const coveredScripts = new Set<string>()
   const scriptRules = (entries: readonly string[]): { rules: Set<DomRule>; modulePaths: Set<string> } => {
     const rules = new Set<DomRule>()
@@ -202,10 +241,9 @@ export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
       if (seen.has(path)) return
       seen.add(path)
       coveredScripts.add(path)
-      const sf = program.getSourceFile(path)
-      if (sf === undefined) return
-      for (const rule of candidateRules(sf, program)) rules.add(rule)
-      for (const spec of moduleImports(program, sf)) {
+      const local = rulesByFile.get(path)
+      if (local !== undefined) for (const rule of local) rules.add(rule)
+      for (const spec of importsByFile.get(path) ?? []) {
         const dependency = resolveLocalTsImport(path, spec, paths)
         if (dependency !== undefined) visit(dependency)
       }
@@ -224,16 +262,7 @@ export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
     const styleSources = [...doc.styleSources, ...additional.filter((item) => !doc.styleSources.some((prior) => prior.filePath === item.filePath))]
     return { ...doc, modulePaths, styleSources, styleOrderKnown: additional.length === 0, rules, jsx: false }
   })
-  const imports = new Set<string>()
-  for (const item of ctx.codeFiles) {
-    const sf = program.getSourceFile(item.path)
-    if (sf === undefined) continue
-    for (const spec of moduleImports(program, sf)) {
-      const path = resolveLocalTsImport(item.path, spec, paths)
-      if (path !== undefined) imports.add(path)
-    }
-  }
-  const entries = [...ctx.codeFiles.filter((item) => !imports.has(item.path)), ...ctx.codeFiles.filter((item) => imports.has(item.path))]
+  const entries = [...ctx.codeFiles.filter((item) => !importedFiles.has(item.path)), ...ctx.codeFiles.filter((item) => importedFiles.has(item.path))]
   for (const item of entries) {
     if (coveredScripts.has(item.path)) continue
     const { rules, modulePaths } = scriptRules([item.path])
