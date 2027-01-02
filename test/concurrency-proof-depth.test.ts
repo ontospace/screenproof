@@ -255,13 +255,13 @@ describe("concurrency obligations execute the relevant path", () => {
   })
 })
 
-test("returned promise chains preserve callback ordering and detached chains remain incomplete", async () => {
-  const query = (variant: "bad" | "guarded" | "detached") => `
+test("returned and detached promise chains preserve callback ordering and stale-overwrite detection", async () => {
+  const query = (variant: "bad" | "guarded" | "detached" | "detached-guarded") => `
     let revision = 0
     function load() {
       const id = ++revision
-      ${variant === "detached" ? "" : "return"} fetch("/entries").then(next => {
-        ${variant === "guarded" ? "if (id !== revision) return" : ""}
+      ${variant.startsWith("detached") ? "" : "return"} fetch("/entries").then(next => {
+        ${variant.endsWith("guarded") ? "if (id !== revision) return" : ""}
         setEntries(next)
       })
     }
@@ -272,7 +272,11 @@ test("returned promise chains preserve callback ordering and detached chains rem
   expect(good.proved[0]?.property).toBe("deep/concurrency/stale-response-overwrite")
   const detached = await verifyPromiseGraph(query("detached"))
   expect(detached.proved).toEqual([])
-  expect(detached.incomplete[0]?.message).toContain("Detached Promise chain")
+  expect(detached.findings).toContainEqual(expect.objectContaining({ code: "stale-response-overwrite", severity: "error", level: "bounded-model-checked" }))
+  expect(detached.findings.find((f) => f.code === "stale-response-overwrite")?.trace?.length).toBe(6)
+  const detachedGuarded = await verifyPromiseGraph(query("detached-guarded"))
+  expect(detachedGuarded.findings).toEqual([])
+  expect(detachedGuarded.proved[0]?.property).toBe("deep/concurrency/stale-response-overwrite")
 })
 
 test("enumerates both inputs of a boolean guard and both invocation choices", async () => {

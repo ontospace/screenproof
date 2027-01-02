@@ -387,6 +387,7 @@ describe("extract/effect-ui", () => {
 
   it("regression: skips .worktrees/android Gradle app and retains overlapping Expo Router groups", () => {
     const routes = extractFileSystemRoutes([
+      "mobile/app.json",
       "mobile/app/(tabs)/(home)/index.tsx",
       "mobile/app/(tabs)/(profile)/index.tsx",
       "mobile/app/(tabs)/(profile)/post/[id].tsx",
