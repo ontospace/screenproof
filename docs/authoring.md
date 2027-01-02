@@ -29,6 +29,27 @@ export function watchWorkspace(id: string): () => void {
 }
 ```
 
+### Check the input domain of a thrown error
+
+A `//@ ensures` clause with an implication still requires a normal return by default. When a function deliberately throws for certain inputs, state the permitted exception domain separately. For example, this function must return its input for lengths up to and including 64 UTF-16 code units.
+
+```ts
+function tooLong(): string {
+  throw new RangeError("Text exceeds 64 code units")
+}
+
+export function bounded(text: string): string {
+  //@ may-throw text.length > 64
+  //@ ensures text.length <= 64 ==> \result === text
+  if (text.length <= 64) return text
+  return tooLong()
+}
+```
+
+Screenproof checks that every throw satisfies `may-throw` and that every input satisfying the premise of `ensures` returns normally with the promised result. Returning normally on a longer input is permitted. Moving the throw to length 64 fails the proof. A caller must account for a possible throw before relying on the returned value.
+
+The current lowering accepts one `may-throw` and one implication in `ensures`. Both input predicates must use primitive arguments, their string lengths, comparisons and Boolean operations. The supported throw helper has a single terminal throw with a side-effect-free operand. A handler, cleanup block or unsupported value use can make verification inconclusive. The CLI prints the restriction under the file verdict and includes it in `exceptionalCompletions` in JSON.
+
 ## 2. Custom proof rules (`defineRule` / `definePlugin`)
 
 Write rules in `screenproof.config.ts` using `ctx.source(...)` (the parsed model of a file in any supported language) or `ctx.parseAst(...)` (TypeScript and JavaScript only) together with `ctx.smt.check(...)` (Z3) or `ctx.bayleaf.prove(...)` (Dafny). Avoid regex or substring matching on raw source text.
