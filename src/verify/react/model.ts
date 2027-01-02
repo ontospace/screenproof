@@ -157,6 +157,9 @@ export interface Deferred {
   readonly description: string
   readonly resource?: string
   readonly causal: boolean
+  /** An unsettled input whose continuation can be delayed independently of the render. */
+  readonly external?: string
+  readonly network?: string
   readonly waitsFor?: string
   readonly owner?: string
   readonly transitionOrigin?: TsNode
@@ -224,7 +227,7 @@ export interface ModelState {
   view?: Value
   priorRender?: { readonly hooks: readonly HookEvent[]; readonly effects: readonly HookEffect[]; readonly view?: Value }
   effectOwner?: string | undefined
-  retiredEffects: Set<string>
+  retiredEffects: Map<string, string>
   env: Map<string, Value>
   initializedModules: Set<string>
   heap: Map<string, Value>
@@ -300,7 +303,7 @@ export const createState = (): RunState => ({
   nextId: 1,
   fuel: 2500,
   phase: "module",
-  retiredEffects: new Set(),
+  retiredEffects: new Map(),
   env: new Map(),
   initializedModules: new Set(),
   heap: new Map(),
@@ -342,7 +345,7 @@ export const fork = (s: RunState): RunState => {
   return {
     ...s,
     env: new Map(s.env),
-    retiredEffects: new Set(s.retiredEffects),
+    retiredEffects: new Map(s.retiredEffects),
     initializedModules: new Set(s.initializedModules),
     heap: new Map(s.heap),
     choices: new Map(s.choices),

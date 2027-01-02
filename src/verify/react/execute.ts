@@ -5,7 +5,7 @@ import { unwrapExpr, type TsNode, type TsStatement } from "../ast-utils"
 import { arrayValue, knownArray, lexicalFrame, memberKey, nextLexical, readMember, writeName } from "./bindings"
 import { evaluate } from "./expressions"
 import { moduleDefaultKey } from "./imports"
-import { promisePossibilities, settle } from "./promises"
+import { delayedInput, promisePossibilities, settle } from "./promises"
 import { calc, choose, concrete, truth } from "./values"
 
 type Control = { readonly kind: "next" } | { readonly kind: "return"; readonly value: Value } | { readonly kind: "break" | "continue"; readonly label?: string }
@@ -322,6 +322,7 @@ export const scheduleAwait = (state: RunState, suspended: Extract<Outcome<Value>
   state.deferred.push({
     node: suspended.node,
     description: "await",
+    ...delayedInput(state, promise),
     causal: true,
     ...(state.effectOwner !== undefined ? { owner: state.effectOwner } : {}),
     ...(state.transitionOrigin === undefined ? {} : { transitionOrigin: state.transitionOrigin }),

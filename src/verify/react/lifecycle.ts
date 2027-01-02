@@ -106,7 +106,7 @@ export const renderUntilCommit = async (rt: Runtime, s: RunState, args?: readonl
 const cleanupEffect = async (rt: Runtime, s: RunState, row: Installed): Promise<readonly Outcome<Value>[]> => {
   s.phase = "cleanup"
   s.effectOwner = row.owner
-  s.retiredEffects.add(row.owner)
+  s.retiredEffects.set(row.owner, row.effect.slot)
   if (row.cleanup.kind === "literal" && row.cleanup.value === undefined) return done(s, UNDEFINED)
   return await invoke(rt, s, row.effect.frame, row.effect.node, row.cleanup, [])
 }

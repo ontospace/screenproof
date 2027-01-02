@@ -5,6 +5,8 @@ import type { DecisionOptions, ReactSmtRunner } from "./fp"
 import type { ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { findComponents, isNonReact } from "./bindings"
 import { checkDependencies } from "./dependencies"
+import { requestMember, deferredRequestCall } from "./request-host"
+import { checkResponseOrder } from "./async-race"
 import { checkBatches, checkEffectsLifecycle } from "./effect-checks"
 import { mergeChecks, ReactEvidence, weakestLevel, findPathWitness } from "./evidence"
 import { applyBatch, commit, initialize, renderUntilCommit as render, RERENDER_LIMIT, withTask, type CommittedOutcome, type Rendered } from "./lifecycle"
@@ -81,6 +83,7 @@ const runtime = (program: DataflowProgram, component: Component, options: ReactV
   program,
   component,
   options,
+  adapter: { member: requestMember, call: deferredRequestCall },
   global: { id: 0 },
   scopeIds: new WeakMap(),
 })
@@ -229,6 +232,7 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
   const rerenders = termination.renders.filter((p): p is Extract<Outcome<Rendered>, { kind: "done" }> => p.kind === "done").map((p) => ({ state: p.state, ...p.value }))
   const knownRenders = [...renders, ...eventRenders, ...rerenders]
   const commits = [...starts, ...reactiveStarts, ...termination.commits]
+  await checkResponseOrder(rt, evidence, starts, commits)
   await checkEffectsLifecycle(rt, evidence, commits)
   const batchReceipts = await checkBatches(rt, opts, evidence, [...commits.map((x) => x.state), ...events.map((e) => e.state)])
   for (const path of [...eventRenders, ...rerenders]) {

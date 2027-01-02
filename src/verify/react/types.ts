@@ -41,6 +41,8 @@ export type ReactFindingCode =
 export interface ReactFinding {
   readonly code: ReactFindingCode
   readonly severity: "error" | "warning" | "info" | "inconclusive"
+  /** Whether cleanup detached the local state queue or only retired its effect. */
+  readonly queue?: "detached" | "mounted"
   readonly component: string
   readonly fileName?: string
   readonly line: number

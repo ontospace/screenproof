@@ -4,6 +4,7 @@ import {
   absentMetadata,
   binary,
   choose,
+  dynamicAllocationTag,
   field,
   inBounds,
   index,
@@ -100,8 +101,7 @@ const inspect = (
     conditions.push(forall(bindings, present, { kind: "call", name: "SpKeySnapshot", args: [unwrapped, keys], returnType: { kind: "prim", name: "bool" } }))
   }
   if (allocationFloor) {
-    const dynamic = binary("&&", binary("<", tag, nullId), binary("!=", binary("%", tag, integer(2)), integer(0)))
-    conditions.push(forall(bindings, [...present, dynamic], binary(">=", tag, allocationFloor)))
+    conditions.push(forall(bindings, [...present, dynamicAllocationTag(tag)], binary(">=", tag, allocationFloor)))
   }
   sites.push({ snapshot: { ...node, value: unwrapped }, guards: present, bindings })
   const form = shape.form

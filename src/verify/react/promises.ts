@@ -65,12 +65,21 @@ const asSettlement = (out: Outcome<Value>, inherited?: Settlement): Settlement |
   return inherited ?? { kind: "fulfilled", value: out.value }
 }
 
+// An already resolved local promise queues a microtask. Only a pending
+// external result gives the scheduler an independent completion time.
+export const delayedInput = (s: RunState, value: Value) => {
+  if ((value.kind === "atom" || (value.kind === "promise" && value.resource !== undefined)) && !s.settled.has(value.id))
+    return { external: value.id, ...(value.kind === "promise" && value.resource !== undefined ? { network: value.resource } : {}) }
+  return {}
+}
+
 export const addThen = (rt: Runtime, s: RunState, f: Frame, at: TsNode, name: "then" | "catch" | "finally", recv: Value, args: readonly Value[]): readonly Outcome<Value>[] => {
   const id = fresh(s, "chained promise")
   const waitsFor = recv.kind === "promise" && recv.pending === true ? recv.id : undefined
   s.deferred.push({
     node: at,
     description: name,
+    ...delayedInput(s, recv),
     causal: true,
     ...(s.effectOwner !== undefined ? { owner: s.effectOwner } : {}),
     ...(s.transitionOrigin === undefined ? {} : { transitionOrigin: s.transitionOrigin }),

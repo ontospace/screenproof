@@ -6,9 +6,12 @@ import { getOrCreateDataflowProgram } from "../ts-dataflow"
 import { beginQueries } from "./float-solver"
 import { entryGraphs } from "./float-scope"
 import { lowerProgram } from "./float-program"
+import { runScenario } from "./float-scenario"
 import { reportFloatProgram } from "./float-report"
 import { AUTO_PROOF_RULE_IDS, type AutoProofFile, type AutoProofOptions, type AutoProofResult } from "./types"
 
+export type { BranchImport, BranchScenario, BranchScenarioResult } from "./float-scenario"
+export type { BranchCase, BranchInput, BranchTrace } from "./float-replay"
 export { AUTO_PROOF_RULE_IDS, MAX_SAFE_INT, MIN_SAFE_INT } from "./types"
 export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId, BranchEvidence } from "./types"
 
@@ -77,5 +80,16 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
     trustBoundary.push(...report.trustBoundary)
     for (const id of report.coveredRuleIds) coveredRuleIds.add(id)
   }
-  return { findings, proved, trustBoundary, coveredRuleIds, ...(opts.explainBranches ? { branches: reports.flatMap((r) => r?.branches ?? []) } : {}) }
+  const branchScenario =
+    opts.branchScenario && !opts.signal?.aborted && (!opts.enabledRuleIds || opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail"))
+      ? await runScenario(program, chosen, new Set(paths.values()), opts.branchScenario, shared)
+      : undefined
+  return {
+    findings,
+    proved,
+    trustBoundary,
+    coveredRuleIds,
+    ...(branchScenario ? { branchScenario } : {}),
+    ...(opts.explainBranches ? { branches: reports.flatMap((r) => r?.branches ?? []) } : {}),
+  }
 }

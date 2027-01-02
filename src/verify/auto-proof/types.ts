@@ -17,6 +17,8 @@ export type AutoProofRuleId = (typeof AUTO_PROOF_RULE_IDS)[number]
 
 /** In-memory source file passed to `runAutoProofs`. */
 export interface AutoProofFile {
+  /** Resolved module edges from the project snapshot. */
+  readonly imports?: ReadonlyMap<string, string>
   readonly path: string
   readonly code: string
 }
@@ -38,6 +40,8 @@ export type BranchEvidence = {
 
 /** Options controlling `runAutoProofs`. */
 export interface AutoProofOptions {
+  /** Optional exported calls. Only branchScenario results see the supplied module assumptions. */
+  readonly branchScenario?: import("./float-scenario").BranchScenario
   readonly cache?: VcCache
   readonly skipSmt?: boolean
   readonly signal?: AbortSignal
@@ -52,6 +56,8 @@ export interface AutoProofOptions {
 
 /** Result matching Screenproof's `FormalAuditResult` shape. */
 export interface AutoProofResult {
+  /** Conditional replay evidence, separate from the ordinary analysis. */
+  readonly branchScenario?: import("./float-scenario").BranchScenarioResult
   readonly branches?: readonly BranchEvidence[]
   readonly findings: readonly ReceiptFinding[]
   readonly proved: readonly ReceiptClaim[]
