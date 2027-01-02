@@ -2,13 +2,14 @@
 
 The release is in progress. A package version in the source tree does not confirm publication. Check the registry and the release workflows before publishing or migrating consumers.
 
-## Checkpoint on 2027-01-02 at 02:14 UTC
+## Checkpoint on 2027-01-02 at 02:45 UTC
 
 - Screenproof main includes the native parser merge (#14), import isolation (`e20b582`) and grouped unresolved branch reports (`bbfeece`). The import test now keeps a missing dependency unresolved when a different file has a valid import.
-- The React model distinguishes a detached setter from an older request that overwrites a mounted hook (`9c61533`). Keyed service responses now replay both completions after a parent update or an enabled event (`2a18717`). The service behavior is an explicit assumption. Concrete replays reached stale writes in three application components. The automatic search still needs verification.
-- Loop snapshots and checked refutations landed in `5aa7c97`, native cancellation in `efae414`, and import checks against the bound compiler graph in `3275a60`.
-- Bayleaf main includes per-module arithmetic settings (`c8dd166`). The current candidate rejected 54 incorrect arithmetic claims under each of three settings. A separate set of 54 expected successes yielded 37 proofs, 12 errors and 5 timeouts. Investigate these before publication.
-- Other active work covers heap and loop proofs, replay of branch conditions, and handling of native solver timeouts.
+- The React model distinguishes a detached setter from an older request that overwrites a mounted hook (`9c61533`). Response search uses request arguments and checks both completion orders (`9bed83e`). Three original components reproduced a stale write and their guarded variants passed these scenarios. The service model is an assumption. The general search still has incomplete paths.
+- Native cancellation (`efae414`), import checks (`3275a60`), loop call frames (`0146428`), cursor range proofs (`be53af6`) and runtime enum replay (`ffa5aa5`) are on main.
+- Bayleaf main has per-module arithmetic settings, solver isolation and diagnostic checks through `dcac132`. A previous build rejected all 54 incorrect claims under each of three settings. Recheck the matching valid claims and compare 18 external cases with pinned Dafny.
+- The integrated Bayleaf build still has failures in the language server cache, type inference, multiset verification and witness selection. Confirm the new parser API and remove Screenproof's separate Dafny scanner before release.
+- Other active work covers nested method calls, numeric text conversion, object properties and branch replay on the original projects.
 
 ## Order of work
 
