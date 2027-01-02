@@ -96,6 +96,10 @@ export const UTF16_PRELUDE: Readonly<Record<string, { readonly deps: readonly st
     deps: [],
     code: "datatype SpUtf16Number = SpUtf16NaN | SpUtf16Int(utf16Value: int)",
   },
+  SpUtf16NumberRank: {
+    deps: ["SpUtf16Number"],
+    code: `function SpUtf16NumberRank(n: SpUtf16Number): int { if n.SpUtf16Int? then n.utf16Value * ${NUMBER_ORDER_UNIT} else ${NUMBER_ORDER_NAN} }`,
+  },
   SpUtf16CharCodeAt: {
     deps: ["SpUtf16Number"],
     code: `function SpUtf16CharCodeAt(s: string, i: int): (n: SpUtf16Number)

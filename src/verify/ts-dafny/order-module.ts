@@ -13,7 +13,7 @@ import { numericForm, numericMode, numericRank, signedIndex, signedPostcondition
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
 import { cannotEncode, term, type Form, type Term, orderedUtf16Arguments } from "./number-order"
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
-import { floatUtf16Arguments, floatUtf16Comparison } from "./utf16-fp"
+import { floatUtf16Arguments, numericUtf16Comparison } from "./utf16-fp"
 import { UTF16_RETURN_TYPES } from "./utf16-model"
 
 interface Binding {
@@ -267,7 +267,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return term({ ...e, cond, thenExpr: t.expr, elseExpr: f.expr }, t.form, t.type ?? f.type)
         }
         case "call": {
-          const floatComparison = fp ? floatUtf16Comparison(e.name, e.args, value) : undefined
+          const floatComparison = numericUtf16Comparison(e.name, e.args, value, fp, compare)
           if (floatComparison !== undefined) return floatComparison
           const extrema = e.name === "MathMin" || e.name === "MathMax"
           const args = e.args.map((arg) => (extrema ? numericOperand(value(arg), context, literal) : value(arg)))
