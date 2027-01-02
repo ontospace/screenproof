@@ -1,7 +1,7 @@
 // At large fan-outs keep concrete paths for witness replay and a sound
 // union for the rest. A discarded binding is always an unknown value,
 // never undefined or the value of a representative execution.
-import { cloneFlow, value, UNDEF, type Flow, type FlowState, type FloatModel, type Value } from "./float-model"
+import { value, UNDEF, type Flow, type FlowState, type FloatModel, type Value } from "./float-model"
 import { emptyStorage, type StoredObject } from "./float-heap-store"
 import { contentsOf } from "./float-cells"
 import { sameStore } from "./float-join"
@@ -76,10 +76,10 @@ const union = (m: FloatModel, s: FlowState, key: string, values: readonly (Value
   return value(m.unknown(key), nil, undef)
 }
 
-const unionEscapes = <T>(first: ReadonlySet<T>, sets: readonly ReadonlySet<T>[]): ReadonlySet<T> => {
+const unionSets = <T>(first: ReadonlySet<T>, sets: readonly (ReadonlySet<T> | undefined)[]): ReadonlySet<T> => {
   let more: Set<T> | undefined
   for (const set of sets)
-    if (set !== first)
+    if (set && set !== first)
       for (const key of set) {
         if (!first.has(key)) (more ??= new Set(first)).add(key)
       }
@@ -89,21 +89,34 @@ const unionEscapes = <T>(first: ReadonlySet<T>, sets: readonly ReadonlySet<T>[])
 const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
   const states = paths.map((p) => p.state)
   const head = paths[0]!
+  // Keep import premises in path order. They are immutable and each
+  // new unresolved binding installs a fresh set. Mutable gaps must
+  // have a distinct container even when every path has the same gap.
+  const firstImports = states.find((s) => s.unresolvedImports)?.unresolvedImports
+  const gaps = new Set<string>()
+  for (const path of states) for (const gap of path.gaps) gaps.add(gap)
   const state: FlowState = {
-    ...cloneFlow(head.state),
-    unresolvedImports: states.some((s) => s.unresolvedImports) ? new Set(states.flatMap((s) => (s.unresolvedImports ? [...s.unresolvedImports] : []))) : undefined,
+    ...head.state,
+    cells: head.state.cells.fork(),
+    heap: head.state.heap.fork(),
+    unresolvedImports:
+      firstImports &&
+      unionSets(
+        firstImports,
+        states.map((s) => s.unresolvedImports)
+      ),
     concrete: false,
     domains: DomainHistory.common(states.map((s) => s.domains)),
     facts: common(states.map((s) => s.facts)),
     edits: common(states.map((s) => s.edits)),
     loopFacts: common(states.map((s) => s.loopFacts)),
     notes: common(states.map((s) => s.notes)),
-    gaps: new Set(states.flatMap((s) => [...s.gaps])),
-    escapedFns: unionEscapes(
+    gaps,
+    escapedFns: unionSets(
       head.state.escapedFns,
       states.map((s) => s.escapedFns)
     ),
-    escapedRefs: unionEscapes(
+    escapedRefs: unionSets(
       head.state.escapedRefs,
       states.map((s) => s.escapedRefs)
     ),
@@ -116,13 +129,11 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
   const changedCells = new Set<string>()
   const shared = states.every((branch) => head.state.cells.raw.changesFrom(branch.cells.raw, changedCells) !== undefined)
   const stores = states.map((s) => (shared ? s.cells.raw : s.cells.raw.snapshot()))
-  if (!shared) {
-    // Compaction can disconnect parent pointers. Include every binding
-    // in first-occurrence order, not only the last sparse update.
-    changedCells.clear()
-    for (const store of stores) for (const key of store.keys()) changedCells.add(key)
-  }
-  for (const k of changedCells) {
+  // Compaction can disconnect parent logs. Compare every head binding
+  // in insertion order. A later map has |later| - |head| + |head \ later|
+  // extra keys, including the case where deletion and insertion cancel.
+  const extras = shared ? undefined : stores.map((store) => store.size - stores[0]!.size)
+  for (const k of shared ? changedCells : stores[0]!.keys()) {
     const first = stores[0]!.get(k)
     let changed = false,
       missing = !first,
@@ -131,7 +142,10 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
       const cell = stores[i]!.get(k)
       if (cell === first) continue
       changed = true
-      if (!cell) missing = true
+      if (!cell) {
+        missing = true
+        if (extras) extras[i] = extras[i]! + 1
+      }
       if (cell?.kind !== "deferred") deferred = false
     }
     if (!changed) continue
@@ -150,9 +164,19 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
         )
       )
   }
+  // Every key absent from the head needs the same missing-value
+  // transfer. Append each once, at its first occurrence in path order.
+  if (extras)
+    for (let i = 1; i < stores.length; i++) {
+      if (!extras[i]) continue
+      for (const key of stores[i]!.keys()) {
+        if (stores[0]!.has(key) || state.cells.has(key)) continue
+        state.cells.invalidate(m, key, "missing")
+      }
+    }
   const changedObjects = new Set<number>()
   const sharedHeap = states.every((branch) => head.state.heap.changesFrom(branch.heap, changedObjects) !== undefined)
-  const objects = sharedHeap ? changedObjects : [...head.state.heap].map(([id]) => id)
+  const objects = sharedHeap ? changedObjects : head.state.heap.keys()
   // Widen each object once. Most calls invalidate entire stores,
   // leaving no fields or entries to visit. Gather the join metadata in
   // one pass, preserving order and the original term unions below.
@@ -160,17 +184,18 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
   for (const id of objects) {
     const store = state.heap.get(id)
     if (store === undefined) continue
-    versions.length = 0
+    versions.length = 1
+    versions[0] = store
     let equal = true,
-      frozen = true,
+      frozen = !!store.frozen,
       dense = true,
-      sized = true,
-      accessors = false,
-      hasFields = false,
-      unknown = false,
+      sized = store.cardinality !== undefined,
+      accessors = !!store.getters?.size,
+      hasFields = store.fields.size > 0,
+      unknown = !!store.classUnknownFields,
       epoch = store.epoch
-    for (const s of states) {
-      const o = s.heap.get(id)
+    for (let i = 1; i < states.length; i++) {
+      const o = states[i]!.heap.get(id)
       if (!o) break
       versions.push(o)
       equal &&= sameStore(store, o)

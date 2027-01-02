@@ -108,6 +108,9 @@ export class FlowHeap {
   [Symbol.iterator](): MapIterator<[number, StoredObject]> {
     return this.#objects.entries()
   }
+  keys(): MapIterator<number> {
+    return this.#objects.snapshot().keys()
+  }
   values(): MapIterator<StoredObject> {
     return this.#objects.values()
   }
