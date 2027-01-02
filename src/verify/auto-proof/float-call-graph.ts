@@ -2,6 +2,7 @@
 // graph reachability, store aliases and all obligations for every entry.
 import { forEachChildAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode, type TsSourceFile } from "../ast-utils"
+import { callbackFlow, type Dispatches } from "./float-callback-origin"
 import { assignedCells } from "./float-loop-state"
 import { isSymbolGlobal } from "./float-symbols"
 import type { FloatModel, Fn } from "./float-model"
@@ -58,7 +59,7 @@ const scanFile = async (m: FloatModel, sf: TsSourceFile) => {
 type CallSite = RecGroup["calls"][number]
 interface LinkCache {
   files: WeakMap<TsSourceFile, Awaited<ReturnType<typeof scanFile>>>
-  functions: WeakMap<Fn, { calls: CallSite[]; callbacks: Fn[]; writes: ReadonlySet<string> }>
+  functions: WeakMap<Fn, { indirect: CallSite["call"][]; calls: CallSite[]; callbacks: Fn[]; writes: ReadonlySet<string> }>
 }
 const programs = new WeakMap<DataflowProgram, LinkCache>()
 const links = (prog: DataflowProgram): LinkCache => {
@@ -96,6 +97,7 @@ export const callGraph = async (m: FloatModel, fns: readonly Fn[]): Promise<RecG
     if (!info) {
       const calls: CallSite[] = []
       const callbacks: Fn[] = []
+      const indirect: CallSite["call"][] = []
       const scan = async (n: TsNode): Promise<void> => {
         if (ts.isFunctionLike(n)) {
           if (ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) callbacks.push(n)
@@ -104,11 +106,12 @@ export const callGraph = async (m: FloatModel, fns: readonly Fn[]): Promise<RecG
         if (ts.isCallExpression(n)) {
           const target = await definitionOf(m.prog, n.expression)
           if (target !== undefined) calls.push({ from: fn, to: target, call: n })
+          else if (ts.isIdentifier(n.expression)) indirect.push(n)
         }
         await forEachChildAsync(n, scan)
       }
       if (fn.body) await scan(fn.body)
-      info = { calls, callbacks, writes: fn.body ? await assignedCells(m, fn.body) : new Set<string>() }
+      info = { calls, callbacks, indirect, writes: fn.body ? await assignedCells(m, fn.body) : new Set<string>() }
       cache.set(fn, info)
     }
     const local = info.calls.filter((site) => known.has(site.to))
@@ -150,4 +153,16 @@ export const callGraph = async (m: FloatModel, fns: readonly Fn[]): Promise<RecG
   }
   for (const fn of fns) if (!visited.has(fn)) connect(fn)
   return groups
+}
+
+export const callbackBindings = async (m: FloatModel, files: ReadonlyMap<TsSourceFile, string>) => {
+  const cache = links(m.prog).functions
+  const writes = new Set([...m.writes.values()].flatMap((s) => [...s]))
+  const checked: Dispatches = { bounds: [], edges: [] }
+  for (const fn of m.callEdges.keys()) {
+    if (m.opts.signal?.aborted) break
+    if (!files.has(fn.getSourceFile())) continue
+    await callbackFlow(m, fn, cache.get(fn)?.indirect ?? [], writes, checked)
+  }
+  return checked
 }

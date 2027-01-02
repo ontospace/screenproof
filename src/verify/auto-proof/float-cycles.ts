@@ -19,13 +19,13 @@ export interface CallCycle {
 
 const name = (fn: Fn) => fn.name?.getText() ?? ("name" in fn.parent ? (fn.parent.name as import("../../lang/ts").Node | undefined)?.getText() : undefined) ?? "callback"
 
-const agree = (source: Value, target: Value, from: RecursiveEdge, sharedHeap: boolean): Term | undefined => {
+const agree = (source: Value, target: Value, from: RecursiveEdge, sharedHeap: boolean, stableFrame: boolean): Term | undefined => {
   if (source.kind === "ref" || target.kind === "ref") {
     // Reference equality is meaningful only within one execution. The
     // entire traversed heap stays intact across this recursive edge.
     if (!sharedHeap || source.kind !== "ref" || target.kind !== "ref" || source.id !== target.id) return
     const obj = from.state.heap.get(source.id)
-    if (!obj?.input || obj.epoch !== 0) return
+    if (!obj || obj.epoch !== 0 || (!obj.input && !(stableFrame && obj.kind === "record" && !obj.external && !obj.getters && !obj.classObject))) return
     return all([not(nullish(source)), not(nullish(target))])
   }
   if (source.kind === "opaque" || target.kind === "opaque" || source.kind === "fn" || target.kind === "fn") return
@@ -56,15 +56,69 @@ const lengthOnly = async (m: FloatModel, fn: Fn, i: number): Promise<boolean> =>
   return only
 }
 
+// A recursive invocation cannot observe a previous activation's private
+// allocation when all roots and all pre-existing stores are unchanged
+// and only primitive arguments cross the edge. Keep tracked writes to
+// every pre-existing object and decline any escape or receiver transfer.
+const privateFrameWrites = (edges: readonly RecursiveEdge[], stableRecords = false): boolean => {
+  const first = edges[0]
+  if (edges.length !== 1 || !first || first.to !== first.from || first.receiver || first.sourceReceiver || first.scope || first.sourceScope) return false
+  const { entry, state } = first
+  if (
+    entry.jobs !== state.jobs ||
+    entry.escapedFns !== state.escapedFns ||
+    entry.escapedRefs !== state.escapedRefs ||
+    first.args.some((a) => a.kind !== "number" && a.kind !== "bool" && a.kind !== "string" && a.kind !== "nil" && !(stableRecords && a.kind === "ref" && entry.heap.has(a.id)))
+  )
+    return false
+  for (const [id, before] of entry.cells) {
+    const after = state.cells.get(id)
+    if (before === after) continue
+    // Function entry installs a fresh Value wrapper around the same
+    // declaration. A closure allocation, receiver or capture must match.
+    if (
+      before.kind !== "fn" ||
+      after?.kind !== "fn" ||
+      before.fn !== first.from ||
+      after.fn !== before.fn ||
+      before.binding !== after.binding ||
+      before.scope !== after.scope ||
+      before.allocation !== after.allocation ||
+      before.nil !== after.nil ||
+      before.undef !== after.undef
+    )
+      return false
+  }
+  for (const [id, o] of entry.heap) {
+    const after = state.heap.get(id)
+    if (!after || !sameStore(o, after)) return false
+  }
+  for (const { id } of state.edits.slice(entry.edits.length)) {
+    const record = state.heap.get(id)
+    if (entry.heap.has(id) || state.escapedRefs.has(id) || !record || record.kind !== "record" || record.external || record.classObject) return false
+  }
+  return true
+}
+
 const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): Promise<CallCycle | undefined> => {
   const joins: Term[] = []
   const sharedHeap = edges.every((e, i) => i === 0 || e.previous === edges[i - 1])
-  if (edges.some((e) => e.entry.edits.length !== e.state.edits.length)) {
+  if (edges.some((e) => e.entry.edits.length !== e.state.edits.length) && !privateFrameWrites(edges)) {
     if (!sharedHeap) return
     const same = sameRecordStore(edges[0]!.entry, edges.at(-1)!.state)
     if (same === undefined) return
     joins.push(same)
   }
+  // A caller can pass a record containing the active function itself.
+  // A module-level declaration has a single closure identity. Require
+  // the exact same typed arguments, lexical cells and heap at re-entry.
+  const first = edges[0]
+  const stableFrame =
+    first !== undefined &&
+    model.ts.isFunctionDeclaration(first.from) &&
+    model.ts.isSourceFile(first.from.parent) &&
+    first.args.some((a) => a.kind === "ref") &&
+    privateFrameWrites(edges, true)
   const captures = new Map<string, Value>()
   for (const edge of edges) {
     for (const [symbol, v] of edge.captured) {
@@ -98,7 +152,7 @@ const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): P
         joins.push(not(nullish(arg)), not(nullish(before)), term("same", outLength, inLength))
         continue
       }
-      const match = agree(arg, before, edge, sharedHeap)
+      const match = agree(arg, before, edge, sharedHeap, stableFrame)
       if (!match) return
       joins.push(match)
     }

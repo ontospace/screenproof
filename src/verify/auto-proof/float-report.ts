@@ -1,3 +1,5 @@
+import { callbackBindings } from "./float-call-graph"
+import { dispatchClaims } from "./float-callback-origin"
 import { loopDemand } from "./float-safety-plan"
 import { importBoundaries, importReason } from "./float-imports"
 import { groupImportIssues } from "./float-import-report"
@@ -390,6 +392,9 @@ export const reportFloatProgram = async (
       const checked = await proveRecursion(m, group)
       termResults.push(...checked)
     }
+    const { bounds, edges } = await callbackBindings(m, files)
+    out.proved.push(...dispatchClaims(bounds, (node) => (classGap(m, node) ? undefined : locate(node, files)?.location)))
+    termResults.push(...edges)
     reportTermination(m, out, termResults, files, startup)
   }
   const byNode = new Map<string, Obligation[]>()
