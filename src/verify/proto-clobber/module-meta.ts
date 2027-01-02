@@ -9,7 +9,7 @@ import {
   isSafeKeyTypeNode,
   isSafeNumericArrayLiteral,
 } from "./dom-globals"
-import { DANGEROUS_KEYS, collectAllExcludedKeysFromCond, extractStringSetValues, isNumericTypeNode, isSafeArrayOrMapType, isSafeContainerInit } from "./guards"
+import { DANGEROUS_KEYS, collectAllExcludedKeysFromCond, extractStringSetValues, isNumericTypeNode, isSafeArrayOrMapType } from "./guards"
 import {
   extractRegexExecCaptureSafeProto,
   getInterfaceNumericProps,
@@ -20,7 +20,8 @@ import {
   type GuardHelperInfo,
   type WalkEnv,
 } from "./local-scope"
-import { isSafeContainerElemType, isSafeStringLiteralInit, isSymbolExpr, isSymbolTypeNode, unwrapSingleTypeRefName } from "./safe-types"
+import { isSafeContainerElemType, isSafeContainerInit, isSafeStringLiteralInit, isSymbolExpr, isSymbolTypeNode, unwrapSingleTypeRefName } from "./safe-types"
+import { collectClassSafeProps, findEnclosingClassNode } from "./target-analysis"
 
 export interface ExportedProtoMeta {
   readonly safeKeys: Set<string>
@@ -54,6 +55,7 @@ export interface ModuleMeta {
   readonly moduleSafeKeyTypes: Set<string>
   readonly zodSafeProps: Set<string>
   readonly classSafeProps: Set<string>
+  readonly classSafePropsByClass: Map<import("../../lang/ts").Node, Set<string>>
   readonly classSafeElemProps: Set<string>
   readonly classNumericProps: Set<string>
   readonly classPropTypes: Map<string, string>
@@ -186,10 +188,9 @@ export const collectExportedProtoMeta = (ts: typeof import("../../lang/ts"), sf:
     const hasExport = ts.canHaveModifiers(stmt) && (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
     if (!hasExport) continue
     if (ts.isClassDeclaration(stmt) && stmt.name !== undefined) {
-      const safeP = new Set<string>()
+      const safeP = collectClassSafeProps(ts, sf, stmt, new Set(), true)
       const numM = new Set<string>()
       for (const m of stmt.members) {
-        if (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && isSafeArrayOrMapType(ts, m.type)) safeP.add(m.name.text)
         if (ts.isMethodDeclaration(m) && ts.isIdentifier(m.name) && isNumericTypeNode(ts, m.type)) numM.add(m.name.text)
       }
       if (safeP.size > 0) classSafeProps.set(stmt.name.text, safeP)
@@ -349,7 +350,11 @@ export const isSafeContainerExprFull = (
 ): boolean => {
   const expr = unwrapExpr(ts, rawExpr)
   if (isSafeContainerInit(ts, sf, expr)) return true
-  if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword && meta.classSafeProps.has(expr.name.text)) return true
+  if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword) {
+    if (meta.classSafeProps.has(expr.name.text)) return true
+    const cls = findEnclosingClassNode(ts, expr)
+    if (cls !== undefined && meta.classSafePropsByClass.get(cls)?.has(expr.name.text) === true) return true
+  }
   if (isSafeContainerExpr(ts, expr, env.safeContainers, env.varTypes, meta.typeSafeProps, env.refArrayVars)) return true
   if (ts.isCallExpression(expr)) {
     const cname = ts.isIdentifier(expr.expression) ? expr.expression.text : ts.isPropertyAccessExpression(expr.expression) ? expr.expression.name.text : undefined
@@ -403,6 +408,7 @@ export const collectModuleMeta = (
     moduleSafeKeyTypes: new Set(),
     zodSafeProps: new Set(),
     classSafeProps: new Set(),
+    classSafePropsByClass: new Map(),
     classSafeElemProps: new Set(),
     classNumericProps: new Set(),
     classPropTypes: new Map(),
@@ -410,9 +416,11 @@ export const collectModuleMeta = (
   }
   if (filePath.length > 0 && exportsByBase.size > 0) seedImports(ts, sf, filePath, exportsByBase, meta)
 
+  const classNodes: import("../../lang/ts").ClassLikeDeclaration[] = []
   const visit = (node: import("../../lang/ts").Node, fnScope: import("../../lang/ts").Node): void => {
     const atTop = fnScope === sf
-    if (ts.isClassDeclaration(node)) {
+    if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+      classNodes.push(node)
       for (const m of node.members) {
         if (ts.isMethodDeclaration(m) && ts.isIdentifier(m.name)) {
           if (isNumericTypeNode(ts, m.type)) meta.moduleNumericFns.add(m.name.text)
@@ -425,8 +433,6 @@ export const collectModuleMeta = (
           if (ref !== undefined) meta.classPropTypes.set(m.name.text, ref)
         }
         if (!ts.isPropertyDeclaration(m) || !ts.isIdentifier(m.name)) continue
-        if (isSafeArrayOrMapType(ts, m.type, meta.safeContainerTypes)) meta.classSafeProps.add(m.name.text)
-        else if (m.initializer !== undefined && ts.isArrayLiteralExpression(unwrapExpr(ts, m.initializer))) meta.classSafeProps.add(m.name.text)
         if (isSafeContainerElemType(ts, m.type, meta.safeContainerTypes)) meta.classSafeElemProps.add(m.name.text)
         if (isNumericTypeNode(ts, m.type)) meta.classNumericProps.add(m.name.text)
         const propRef = unwrapSingleTypeRefName(ts, m.type)
@@ -484,6 +490,10 @@ export const collectModuleMeta = (
     ts.forEachChild(node, (c) => visit(c, nextFn))
   }
   visit(sf, sf)
+  for (const cls of classNodes) {
+    const safeP = collectClassSafeProps(ts, sf, cls, meta.safeContainerTypes, false)
+    if (safeP.size > 0) meta.classSafePropsByClass.set(cls, safeP)
+  }
 
   return meta
 }

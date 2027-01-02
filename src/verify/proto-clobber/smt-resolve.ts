@@ -6,6 +6,7 @@ import { GLTF_DOCUMENT_METHODS, isDomGlobalName, isEnvMapTarget, isSafeDomGlobal
 import { DANGEROUS_KEYS, EMPTY_STRING_SET, SENSITIVE_SINKS, blocksAllDangerousKeys, extractBypassKeyFromModel, solveGuardWithZ3, type TsModule } from "./guards"
 import { getCallCalleeTail, isAssignmentOp, isLiteralDangerousKey, isNodeInSensitiveSink, unwrapExpr, type WalkEnv } from "./local-scope"
 import type { ProtoClobberFinding, ProtoClobberOptions } from "./portable"
+import { bindingContainsName, classifyProtoWrite, findLexicalVarDecl, formatProtoWriteSuffix, isReassignedInScope, type ProtoWriteClassification } from "./target-analysis"
 
 export interface PendingProtoSmt {
   readonly objText: string
@@ -14,6 +15,7 @@ export interface PendingProtoSmt {
   readonly location: string
   readonly excluded: Set<string>
   readonly clauses: string[]
+  readonly classification: ProtoWriteClassification
 }
 
 const seenFindingKeys = new WeakMap<ProtoClobberFinding[], Set<string>>()
@@ -40,6 +42,7 @@ const recordWriteOrQueue = (
   location: string,
   excluded: ReadonlySet<string>,
   clauses: readonly string[] | undefined,
+  classification: ProtoWriteClassification,
   smtEnabled: boolean,
   pendingSmt: PendingProtoSmt[],
   findings: ProtoClobberFinding[]
@@ -49,7 +52,7 @@ const recordWriteOrQueue = (
       pushDedup(findings, sf, pos, { code: "proto-escape-inconclusive", severity: "inconclusive", location, message: "An unresolved string guard requires an SMT decision." })
       return
     }
-    pendingSmt.push({ objText, keyText, opText, location, excluded: new Set(excluded), clauses: [...clauses] })
+    pendingSmt.push({ objText, keyText, opText, location, excluded: new Set(excluded), clauses: [...clauses], classification })
     return
   }
   const missing = DANGEROUS_KEYS.filter((k) => !excluded.has(k))
@@ -59,7 +62,7 @@ const recordWriteOrQueue = (
     location,
     keyExpr: keyText,
     missingKeys: missing,
-    message: `Dynamic write "${objText}[${keyText}] ${opText} ..." lacks dominating guard excluding ${missing.join(", ")}.`,
+    message: `Dynamic write "${objText}[${keyText}] ${opText} ..." lacks dominating guard excluding ${missing.join(", ")}${formatProtoWriteSuffix(classification)}`,
   })
 }
 
@@ -89,22 +92,6 @@ const buildPrimitiveBinaryOps = (ts: TsModule): ReadonlySet<import("../../lang/t
     k.BarToken,
     k.CaretToken,
   ])
-}
-
-const bindingContainsName = (ts: TsModule, binding: import("../../lang/ts").BindingName, name: string): boolean => {
-  if (ts.isIdentifier(binding)) return binding.text === name
-  return binding.elements.some((el) => ts.isBindingElement(el) && bindingContainsName(ts, el.name, name))
-}
-
-const findVarDeclInStatements = (ts: TsModule, stmts: readonly import("../../lang/ts").Statement[], name: string): import("../../lang/ts").VariableDeclaration | undefined => {
-  for (const stmt of stmts) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.name.text === name) return decl
-      }
-    }
-  }
-  return undefined
 }
 
 const hasDeclInStatements = (ts: TsModule, stmts: readonly import("../../lang/ts").Statement[], name: string): boolean => {
@@ -137,43 +124,6 @@ const isBindingShadowed = (ts: TsModule, siteNode: import("../../lang/ts").Node,
     }
   }
   return false
-}
-
-const findLexicalVarDecl = (
-  ts: TsModule,
-  siteNode: import("../../lang/ts").Node,
-  name: string
-): { decl?: import("../../lang/ts").VariableDeclaration; scope: import("../../lang/ts").Node } => {
-  let rootScope: import("../../lang/ts").Node = siteNode
-  for (let cur: import("../../lang/ts").Node | undefined = siteNode; cur !== undefined; cur = cur.parent) {
-    rootScope = cur
-    if (ts.isBlock(cur)) {
-      const found = findVarDeclInStatements(ts, cur.statements, name)
-      if (found) return { decl: found, scope: cur }
-    } else if (ts.isSourceFile(cur)) {
-      const found = findVarDeclInStatements(ts, cur.statements, name)
-      if (found) return { decl: found, scope: cur }
-    } else if (ts.isFunctionLike(cur)) {
-      if (cur.parameters.some((p) => ts.isParameter(p) && bindingContainsName(ts, p.name, name))) return { scope: cur }
-    } else if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingContainsName(ts, cur.variableDeclaration.name, name)) {
-      return { scope: cur }
-    }
-  }
-  return { scope: rootScope }
-}
-
-const isReassignedInScope = (ts: TsModule, scope: import("../../lang/ts").Node, name: string): boolean => {
-  let hit = false
-  const visit = (n: import("../../lang/ts").Node): void => {
-    if (hit) return
-    if (ts.isBinaryExpression(n) && isAssignmentOp(ts, n.operatorToken.kind) && ts.isIdentifier(n.left) && n.left.text === name) {
-      hit = true
-      return
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(scope)
-  return hit
 }
 
 const isNonProtoInitExpr = (ts: TsModule, raw: import("../../lang/ts").Expression, siteNode: import("../../lang/ts").Node, env: WalkEnv, seen: Set<string>): boolean => {
@@ -322,6 +272,12 @@ export const checkProtoWriteNode = (
   const [objText, keyText] = [node.left.expression.getText(sf), keyExpr.getText(sf)]
   const excluded = getExcludedForKey(ts, env, keyExpr, keyText)
   if (blocksAllDangerousKeys(excluded)) return true
+  const classification = classifyProtoWrite(ts, sf, node.left.expression, node, env, {
+    isKeySafeExpr,
+    isSafeMemberExpr,
+    isEnvMap: (e) => isEnvMapTarget(ts, e),
+    getExcluded: (k) => getExcludedForKey(ts, env, k, k.getText(sf)),
+  })
   recordWriteOrQueue(
     sf,
     node.getStart(sf),
@@ -331,6 +287,7 @@ export const checkProtoWriteNode = (
     `${filePath}:${lineOf(sf, node.getStart(sf))}`,
     excluded,
     smtClauses.get(keyText),
+    classification,
     smtEnabled,
     pendingSmt,
     findings
@@ -465,7 +422,7 @@ const pushSmtBypassFinding = (res: SmtRunResult, p: PendingProtoSmt, findings: P
     receipt: res.receipt,
     keyExpr: p.keyText,
     missingKeys: missing,
-    message: `Dynamic write "${p.objText}[${p.keyText}] ${p.opText} ..." can be bypassed by ${byText} despite non-literal guard.`,
+    message: `Dynamic write "${p.objText}[${p.keyText}] ${p.opText} ..." can be bypassed by ${byText} despite non-literal guard${formatProtoWriteSuffix(p.classification)}`,
   })
 }
 
