@@ -115,6 +115,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   const sparseFloats: typeof contractFns = []
   const sparseNative: typeof contractFns = []
   const sparseOrdered: typeof contractFns = []
+  const deferredProbes: typeof contractFns = []
   const slotProbed = new Set<string>()
   const probeOptions = {
     seed: opts.seeds?.[0] ?? 0,
@@ -190,7 +191,24 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
         if (queueHeap()) continue
       }
       const heapResult = fn.resultIdentity !== undefined || !!fn.postStateOutputs?.length || returnsArray
+      // Expanding a chain of heap-mutating calls in the scalar probe
+      // duplicates the sparse proof and cannot certify the post-state.
+      // Keep the precise FP witness path first on any concrete violation.
+      let observed: ContractFinding | undefined
+      if (fn.returnType.kind === "named" && fn.postStateOutputs?.length && fn.expandedCalls?.length && !opts.signal?.aborted) {
+        observed = replaySourceFailure(mod, fn, true)
+        if (!observed && queueHeap()) {
+          deferredProbes.push(fn)
+          continue
+        }
+      }
       const [probe] = await probeFloat64Contracts([fn], probeOptions)
+      if (observed && probe?.verdict !== "refuted") {
+        sourceFailures.push(observed)
+        loweredOrders.add(fn.dafnyName)
+        slotProbed.add(fn.dafnyName)
+        continue
+      }
       // A scalar proof cannot establish a heap result. A replayed SMT
       // counterexample already refutes the concrete postcondition, though.
       const refuted = probe?.verdict === "refuted" && probe.finding?.level === "smt-proved"
@@ -302,6 +320,17 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
     batches.push(...(await verifyNativeBatches(sparse, sparseNative, opts)), ...(await verifyNativeBatches(sparseOrder.compiledModule(), sparseOrdered, opts)))
   }
   if (sparse && sparseIeee && sparseFloats.length) batches.push(...(await verifyFloatBatches(sparse, sparseIeee.compiledModule(), sparseFloats, opts)))
+  // Only a complete proof of this source member discharges the alternate
+  // search for a concrete counterexample. Do not reuse sibling results.
+  const discharged = new Set(
+    batches.filter((b) => b.status === "verified" && b.receipt && !b.findings.length && !b.failedCount && !b.counterexamples.length).flatMap((b) => b.verifiedRootIds)
+  )
+  for (const fn of deferredProbes) {
+    if (opts.signal?.aborted) break
+    if (discharged.has(rootId(fn))) continue
+    const [probe] = await probeFloat64Contracts([fn], probeOptions)
+    if (probe) slotMisses.set(fn.dafnyName, probe)
+  }
   // A concrete refutation always wins, even if a separate abstraction
   // proves the contract. Keep the native explanation if it found it too.
   for (const failure of identityFailures.values()) {
@@ -316,7 +345,9 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
     if (!slotProbed.has(name) || probe.verdict !== "refuted" || !probe.finding) continue
     if (
       fpFindings.includes(probe.finding) ||
-      batches.some((batch) => batch.counterexamples.some((ce) => ce.filePath === probe.filePath && ce.functionName === probe.functionName && ce.replayed))
+      batches.some((batch) =>
+        batch.counterexamples.some((ce) => ce.filePath === probe.filePath && ce.functionName === probe.functionName && ce.line === probe.finding?.line && ce.replayed)
+      )
     )
       continue
     fpFindings.push(probe.finding)
