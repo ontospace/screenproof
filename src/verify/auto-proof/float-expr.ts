@@ -9,6 +9,7 @@ import { reference } from "./float-reference"
 import { bindObjectLiteral, fieldHistory, literalKey } from "./float-records"
 import { declaredAccessor, readProjection } from "./float-class-projection"
 import { joinPaths } from "./float-join"
+import { compress } from "./float-summary"
 import { slotCases } from "./float-slots"
 // Expression evaluation is ordered. Each branch carries its store and short-circuit guard.
 import type { TsExpression } from "../ast-utils"
@@ -175,6 +176,39 @@ const applyUpdate = (host: ExprHost, node: import("typescript").PrefixUnaryExpre
   })
 }
 
+// At the right edge of a logical expression the left value is dead.
+// Split there first, then join the stores that reach the right operand.
+// A short-circuit exit still carries the original value, including its
+// identity, nullability and sign of zero. Exceptions bypass both edges.
+const logical = (host: ExprHost, node: import("typescript").BinaryExpression, op: string, state: FlowState, frame?: Frame): ExprFlow[] => {
+  const paths = evaluate(host, node.left, state, frame)
+  const stop: ExprFlow[] = []
+  const next: ExprFlow[] = []
+  for (const path of paths) {
+    if (path.thrown) {
+      stop.push(path)
+      continue
+    }
+    const { state: s, value: left } = path
+    observe(left)
+    const guard = op === "??" ? nullish(left) : op === "||" ? not(truthOf(left)) : truthOf(left)
+    const take = knownGuard(s.facts, guard)
+    if (take !== false) next.push({ state: take === true ? s : fork(s, guard), value: UNDEF })
+    if (take !== true) stop.push({ state: take === false ? s : fork(s, not(guard)), value: left })
+  }
+  const m = host.model
+  const live = next.length > 3 ? joinPaths(next) : next
+  const inputs =
+    m.compactPaths && live.length > m.pathLimit
+      ? compress(
+          m,
+          live.map((p) => ({ state: p.state, completion: "next" as const }))
+        )
+      : live
+  const right = inputs.flatMap((p) => evaluate(host, node.right, p.state, frame))
+  return [...right, ...stop]
+}
+
 const evalBinary = (host: ExprHost, node: import("typescript").BinaryExpression, s: FlowState, frame?: Frame): ExprFlow[] => {
   const m = host.model
   const { ts } = m
@@ -212,18 +246,9 @@ const evalBinary = (host: ExprHost, node: import("typescript").BinaryExpression,
       return when === undefined ? write(r.state) : choosePath(r.state, when, write, (st) => one(st, r.target))
     })
   }
+  if (op === "&&" || op === "||" || op === "??") return logical(host, node, op, s, frame)
   return step(evaluate(host, node.left, s, frame), (st, l) => {
     if (op === ",") return evaluate(host, node.right, st, frame)
-    if (op === "&&" || op === "||" || op === "??") {
-      observe(l)
-      const condition = op === "??" ? nullish(l) : op === "||" ? not(truthOf(l)) : truthOf(l)
-      return choosePath(
-        st,
-        condition,
-        (next) => evaluate(host, node.right, next, frame),
-        (next) => one(next, l)
-      )
-    }
     return step(evaluate(host, node.right, st, frame), (end, r) =>
       op === "in" ? membership(m, end, l, r) : rejectsSymbolOperands(op, l, r) ? conversionError(end, l, r) : one(end, applyBinary(m, end, node, op, l, r, frame))
     )
