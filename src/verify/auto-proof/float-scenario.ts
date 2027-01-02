@@ -6,7 +6,7 @@ import { createHash } from "node:crypto"
 import type { ReceiptClaim, TrustBoundaryItem } from "../../receipt"
 import type { DataflowProgram } from "../ts-dataflow"
 import { getOrCreateDataflowProgram } from "../ts-dataflow"
-import { replayBranchInputs, type BranchCase, type BranchTrace } from "./float-replay"
+import { captureCases, replayCapturedInputs, type BranchCase, type BranchTrace } from "./float-replay"
 import type { AutoProofFile, AutoProofOptions, BranchEvidence } from "./types"
 
 export interface BranchImport {
@@ -20,6 +20,13 @@ export interface BranchScenario {
   readonly calls: readonly BranchCase[]
   readonly modules?: readonly BranchImport[]
 }
+
+export const captureScenario = ({ label, calls, modules }: BranchScenario) => ({
+  label,
+  calls: captureCases(calls),
+  modules: modules?.map(({ specifier, code, importers }) => ({ specifier, code, importers: [...importers] })),
+})
+type PreparedScenario = ReturnType<typeof captureScenario>
 
 type Binding = Omit<BranchImport, "code"> & { readonly digest: string }
 
@@ -58,7 +65,7 @@ const validateBindings = async (linked: DataflowProgram, sources: readonly AutoP
   }
 }
 
-const linkedScenario = async (prog: DataflowProgram, files: readonly AutoProofFile[], scenario: BranchScenario) => {
+const linkedScenario = async (prog: DataflowProgram, files: readonly AutoProofFile[], scenario: PreparedScenario) => {
   const { ts } = prog
   if (!scenario.label.trim()) throw new TypeError("A branch scenario needs a name")
   const paths = new Map(files.map((f) => [f.path, f]))
@@ -117,11 +124,11 @@ export const runScenario = async (
   prog: DataflowProgram,
   files: readonly AutoProofFile[],
   selected: ReadonlySet<string>,
-  scenario: BranchScenario,
+  scenario: PreparedScenario,
   options: AutoProofOptions
 ): Promise<BranchScenarioResult> => {
   const { bindings, sources, graphDigest } = await linkedScenario(prog, files, scenario)
-  const traces = await replayBranchInputs(sources, scenario.calls, options)
+  const traces = await replayCapturedInputs(sources, scenario.calls, options)
   const pairs = new Map<string, Map<Reached["arm"], Reached>>()
   for (const t of traces)
     for (const arm of t.reached) {

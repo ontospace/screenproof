@@ -85,12 +85,16 @@ const classifyCompletion = async (model: FloatModel, exits: readonly Flow[]): Pr
 
 const arrayIndex = (key: string) => String(Number(key)) === key && Number.isInteger(Number(key)) && Number(key) >= 0 && Number(key) < 0xffff_ffff
 
-const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) => {
-  const allocated = new Map<object, Value>()
+// Capture caller-owned inputs before any compiler or solver await. References
+// use graph-local numbers, never object names or structural equality. Each
+// startup path later receives fresh heap objects with exactly these edges.
+type InputRef = Value | number
+type ArgumentObject = { length?: number; present?: ReadonlySet<number>; entries: [string, InputRef][] }
+const capture = (args: readonly BranchInput[]) => {
+  const objects: ArgumentObject[] = []
   const encoding: unknown[] = []
-  let slot = 0
   const ids = new Map<object, number>()
-  const lower = (item: BranchInput): Value => {
+  const lower = (item: BranchInput): InputRef => {
     // Preserve aliases, cycles, negative zero, non-finite numbers and
     // undefined without ever inspecting a user-defined serialization hook.
     if (item === null || item === undefined || typeof item === "number" || typeof item === "string" || typeof item === "boolean") {
@@ -112,33 +116,58 @@ const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) 
     if (array && !Object.getOwnPropertyDescriptor(item, "length")?.writable) throw new TypeError("Branch inputs require writable array lengths")
     if (typeof item !== "object" || Object.getPrototypeOf(item) !== (array ? Array.prototype : Object.prototype))
       throw new TypeError("Branch inputs require plain objects, arrays or scalar values")
-    const old = allocated.get(item)
-    if (old) {
-      encoding.push(["alias", ids.get(item)])
+    const old = ids.get(item)
+    if (old !== undefined) {
+      encoding.push(["alias", old])
       return old
     }
-    ids.set(item, slot++)
+    const index = objects.length
+    ids.set(item, index)
     encoding.push([array ? "array" : "record", array ? item.length : null])
     const keys = Reflect.ownKeys(item)
     const present = array ? new Set(keys.flatMap((key) => (typeof key === "string" && arrayIndex(key) ? [Number(key)] : []))) : undefined
-    const sparse = array && present && present.size !== item.length ? { dense: FALSE, slots: { end: item.length, present } } : {}
-    const target = array ? m.allocate(s, "array", "replay array", { length: literal(item.length), ...sparse }) : m.allocate(s, "record", "replay object")
-    allocated.set(item, target)
-    if (target.kind !== "ref") throw new Error("Missing replay store")
-    const fields = s.heap.edit(target.id).fields
+    const entries: [string, InputRef][] = []
+    objects.push(array ? { length: item.length, present, entries } : { entries })
     for (const key of keys) {
       if (array && key === "length") continue
       const prop = Object.getOwnPropertyDescriptor(item, key)
       if (typeof key !== "string" || !prop?.enumerable || !("value" in prop) || !prop.writable || !prop.configurable)
         throw new TypeError("Branch inputs require ordinary enumerable data properties")
       encoding.push(["key", key])
-      fields.set(key, lower(prop.value))
+      entries.push([key, lower(prop.value)])
     }
     encoding.push(["end"])
-    return target
+    return index
   }
-  const values = args.map(lower)
-  return { values, digest: createHash("sha256").update(JSON.stringify(encoding)).digest("hex") }
+  const roots: InputRef[] = []
+  for (let i = 0; i < args.length; i++) {
+    const p = Object.getOwnPropertyDescriptor(args, String(i))
+    if (p && !("value" in p)) throw new TypeError("Branch arguments require data properties")
+    if (!p && i in args) throw new TypeError("Branch arguments require own positions")
+    roots.push(lower(p?.value))
+  }
+  const digest = createHash("sha256").update(JSON.stringify(encoding)).digest("hex")
+  return { digest, roots, objects }
+}
+type PreparedCase = Pick<BranchCase, "file" | "exportName"> & ReturnType<typeof capture>
+export const captureCases = (cases: readonly BranchCase[]): PreparedCase[] => cases.map(({ file, exportName, args }) => ({ file, exportName, ...capture(args) }))
+export const captureSources = (files: readonly AutoProofFile[]): AutoProofFile[] =>
+  files.map(({ path, code, imports }) => ({ path, code, ...(imports ? { imports: new Map(imports) } : {}) }))
+
+const materialize = (m: FloatModel, s: FlowState, input: PreparedCase): Value[] => {
+  const objects = input.objects.map(({ length, present }) => {
+    if (length === undefined) return m.allocate(s, "record", "replay object")
+    const sparse = present && present.size !== length ? { dense: FALSE, slots: { end: length, present } } : {}
+    return m.allocate(s, "array", "replay array", { length: literal(length), ...sparse })
+  })
+  const read = (ref: InputRef) => (typeof ref === "number" ? objects[ref]! : ref)
+  for (const [i, node] of input.objects.entries()) {
+    const obj = objects[i]!
+    if (obj.kind !== "ref") throw new Error("Missing replay store")
+    const fields = s.heap.edit(obj.id).fields
+    for (const [key, item] of node.entries) fields.set(key, read(item))
+  }
+  return input.roots.map(read)
 }
 
 const resolveEntry = async (prog: DataflowProgram, file: TsSourceFile, name: string): Promise<Fn> => {
@@ -162,6 +191,15 @@ export const replayBranchInputs = async (
   files: readonly AutoProofFile[],
   cases: readonly BranchCase[],
   opts: Pick<AutoProofOptions, "signal" | "cache" | "smtTimeoutMs" | "explainBranches"> = {}
+): Promise<BranchTrace[]> => {
+  opts.signal?.throwIfAborted()
+  return await replayCapturedInputs(captureSources(files), captureCases(cases), opts)
+}
+
+export const replayCapturedInputs = async (
+  files: readonly AutoProofFile[],
+  cases: readonly PreparedCase[],
+  opts: Pick<AutoProofOptions, "signal" | "cache" | "smtTimeoutMs" | "explainBranches">
 ): Promise<BranchTrace[]> => {
   const ts = await loadTypeScript()
   if (!ts) throw new Error("TypeScript is required for branch replay")
@@ -187,8 +225,8 @@ export const replayBranchInputs = async (
       fn,
       async prepare(m, s) {
         if (!directEntry(ts, await namespaceField(m, s, module, input.exportName), fn)) return
-        const { values, digest } = materialize(m, s, input.args)
-        invocation = JSON.stringify(input.file) + " export " + JSON.stringify(input.exportName) + " case " + caseIndex + " arguments " + digest
+        const values = materialize(m, s, input)
+        invocation = JSON.stringify(input.file) + " export " + JSON.stringify(input.exportName) + " case " + caseIndex + " arguments " + input.digest
         s.notes.push(invocation)
         return values
       },

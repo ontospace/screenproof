@@ -31,6 +31,16 @@ const scenario = (body: string, inputs: readonly BranchCase[] = calls) => ({
   modules: [{ specifier: "sheet", importers: [path], code: body }],
 })
 
+// Let the compiler finish its asynchronous reads before entering a matcher.
+const rejectsImport = async (result: Promise<unknown>, message: string) => {
+  const error: unknown = await result.then(
+    () => undefined,
+    (cause: unknown) => cause
+  )
+  expect(error).toBeInstanceOf(TypeError)
+  expect((error as TypeError).message).toContain(message)
+}
+
 test("replay binds external code only to the named unresolved import and preserves local calls", async () => {
   const plain = await runAutoProofs(sources, options)
   const result = await runAutoProofs(sources, { ...options, branchScenario: scenario(model) })
@@ -82,7 +92,7 @@ test("a changed effect, a thrown adapter, or missing inputs cannot certify both 
 test("a scenario cannot overwrite a real module or substitute it twice", async () => {
   const spec = scenario(model)
   for (const modules of [[{ ...spec.modules[0]!, specifier: "./append" }], [...spec.modules, ...spec.modules]]) {
-    await expect(runAutoProofs(sources, { ...options, branchScenario: { ...spec, modules } })).rejects.toThrow("unresolved import")
+    await rejectsImport(runAutoProofs(sources, { ...options, branchScenario: { ...spec, modules } }), "unresolved import")
   }
 })
 
@@ -122,7 +132,7 @@ test("an import model grants access per source file, including siblings in the s
 test("a direct import of a generated model path is outside the listed bindings", async () => {
   const hash = createHash("sha256").update(model).digest("hex")
   const leak = { path: "src/sibling.ts", code: `import {extract} from "../__branch_replay__/0-${hash}"; export const extra=extract` }
-  await expect(runAutoProofs([...sources, leak], { ...options, branchScenario: scenario(model) })).rejects.toThrow("outside its declared binding")
+  await rejectsImport(runAutoProofs([...sources, leak], { ...options, branchScenario: scenario(model) }), "outside its declared binding")
 })
 
 test("the invocation digest distinguishes aliases, unread fields and numeric edge values", async () => {

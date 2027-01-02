@@ -6,7 +6,8 @@ import { getOrCreateDataflowProgram } from "../ts-dataflow"
 import { beginQueries } from "./float-solver"
 import { entryGraphs } from "./float-scope"
 import { lowerProgram } from "./float-program"
-import { runScenario } from "./float-scenario"
+import { captureSources } from "./float-replay"
+import { captureScenario, runScenario } from "./float-scenario"
 import { reportFloatProgram } from "./float-report"
 import { AUTO_PROOF_RULE_IDS, type AutoProofFile, type AutoProofOptions, type AutoProofResult } from "./types"
 
@@ -19,10 +20,12 @@ export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId,
 export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoProofOptions = {}): Promise<AutoProofResult> => {
   const none: AutoProofResult = { findings: [], proved: [], trustBoundary: [], coveredRuleIds: new Set() }
   if (opts.enabledRuleIds !== undefined && AUTO_PROOF_RULE_IDS.every((id) => !opts.enabledRuleIds?.has(id))) return none
-  const chosen = opts.includeTests || files.every((f) => isCodeRel(f.path)) ? files : files.filter((f) => isCodeRel(f.path))
-  if (chosen.length === 0) return none
+  const eligible = opts.includeTests || files.every((f) => isCodeRel(f.path)) ? files : files.filter((f) => isCodeRel(f.path))
+  if (eligible.length === 0) return none
   if (opts.signal?.aborted)
     return { ...none, trustBoundary: [{ surface: "auto-proof:cancelled", reason: "Auto-proof was cancelled before lowering.", mitigation: "Run auto-proof again." }] }
+  const scenario = opts.branchScenario && (!opts.enabledRuleIds || opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail")) ? captureScenario(opts.branchScenario) : undefined
+  const chosen = scenario ? captureSources(eligible) : eligible
   const ts = await loadTypeScript()
   if (ts === undefined)
     return {
@@ -80,10 +83,7 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
     trustBoundary.push(...report.trustBoundary)
     for (const id of report.coveredRuleIds) coveredRuleIds.add(id)
   }
-  const branchScenario =
-    opts.branchScenario && !opts.signal?.aborted && (!opts.enabledRuleIds || opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail"))
-      ? await runScenario(program, chosen, new Set(paths.values()), opts.branchScenario, shared)
-      : undefined
+  const branchScenario = scenario && !opts.signal?.aborted ? await runScenario(program, chosen, new Set(paths.values()), scenario, shared) : undefined
   return {
     findings,
     proved,
