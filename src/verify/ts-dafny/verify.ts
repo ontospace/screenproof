@@ -150,6 +150,7 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
   const sourceFailures: ContractFinding[] = []
   const identityFailures = new Map<string, ContractFinding>()
   for (const { fn, notes } of plan) {
+    if (notes.some((n) => n.check === "call-completion")) continue
     const returnsArray = fn.returnType.kind === "seq"
     const iterative = fn.body.some((stmt) => stmt.kind === "while")
     // A closed array expression has one source invocation. Its return
@@ -299,7 +300,7 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
   const fp = await filterAsync(attempts, async (attempt) => {
     if (attempt.verdict !== "inconclusive" || opts.signal?.aborted) return true
     const fn = floatFns.find((candidate) => rootId(candidate) === rootId(attempt))
-    if (!fn || plan.some((entry) => entry.fn === fn && entry.notes.some((note) => note.check === "array-presence"))) return true
+    if (!fn || plan.some((entry) => entry.fn === fn && entry.notes.some((note) => note.check === "array-presence" || note.check === "call-completion"))) return true
     const ordered = await order.lower(fn)
     if (ordered) orderedFns.push(ordered)
     else {

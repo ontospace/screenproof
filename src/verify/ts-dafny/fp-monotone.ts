@@ -1,4 +1,5 @@
 import { encodeFloat64Smt as fp } from "./fp-numeric"
+import { CeilingCoverage } from "./fp-ceiling"
 import type { FpNum } from "./fp-terms"
 
 type Image = {
@@ -36,11 +37,13 @@ const monotone = (op: string, x: string, c: number | undefined): Image | undefin
   if (op === "MathFloor") return { key: op, input: x, evaluate: Math.floor }
   if (op === "MathTrunc") return { key: op, input: x, evaluate: Math.trunc }
   if (c === undefined || !Number.isFinite(c)) return undefined
+  if (op === "MathMax") return { key: op + c, input: x, evaluate: (value) => Math.max(value, c) }
   if (op === "+" || op === "-" || ((op === "*" || op === "/") && c > 0)) return { key: op + c, input: x, evaluate: (value) => literalArithmetic(op, value, c)! }
   return undefined
 }
 
 export class FpMonotone {
+  private readonly coverage = new CeilingCoverage()
   private readonly constants = new Map<string, number>()
   private readonly images = new Map<string, Image>()
   private readonly cuts = new Map<string, Map<string, Cut>>()
@@ -50,6 +53,7 @@ export class FpMonotone {
   }
 
   compare(op: "<" | "<=" | ">" | ">=", a: FpNum, b: FpNum): void {
+    this.coverage.compare(a.text, b.text)
     const left = this.constant(a)
     const c = left ?? this.constant(b)
     if (c === undefined || !Number.isFinite(c)) return
@@ -60,12 +64,18 @@ export class FpMonotone {
     const guard = `(fp.${lower ? "geq" : "leq"} ${input} ${fp(endpoint)})`
     const cuts = this.cuts.get(input) ?? new Map<string, Cut>()
     cuts.set(guard, { lower, endpoint, guard })
+    // An early return or a throw leaves the opposite side of a threshold.
+    // Keep its own ordered guard: NaN satisfies neither side.
+    const other = strict ? c : lower ? -successor(-c) : successor(c)
+    const complement = `(fp.${lower ? "leq" : "geq"} ${input} ${fp(other)})`
+    cuts.set(complement, { lower: !lower, endpoint: other, guard: complement })
     this.cuts.set(input, cuts)
   }
 
   track(op: string, x: FpNum, y: FpNum | undefined, z: string): string[] {
     const a = this.constant(x),
       b = y && this.constant(y)
+    this.coverage.track(op, z, x.text, a, y?.text, b)
     if (a !== undefined && b !== undefined) {
       const n = literalArithmetic(op, a, b)
       if (n !== undefined) {
@@ -73,16 +83,17 @@ export class FpMonotone {
         return [`(assert (= ${z} ${fp(n)}))`]
       }
     }
-    const image = y && (op === "+" || op === "*") && a !== undefined ? monotone(op, y.text, a) : monotone(op, x.text, b)
+    const image = y && (op === "+" || op === "*" || op === "MathMax") && a !== undefined ? monotone(op, y.text, a) : monotone(op, x.text, b)
     if (!image) return []
     this.images.set(z, image)
+    if (op === "MathMax") return [] // Retain the exact extremum equation.
     return [`(assert (= (fp.isNaN ${image.input}) (fp.isNaN ${z})))`]
   }
 
   // Relate applications of the same transform only after def-use slicing.
   // A comparison must not pull unrelated arithmetic into the live query.
   relations(live: ReadonlySet<string>): string[] {
-    const clauses: string[] = []
+    const clauses = this.coverage.relations(live)
     const groups = new Map<string, Map<string, string>>()
     for (const [z, image] of this.images) {
       if (!live.has(z)) continue

@@ -434,6 +434,7 @@ export const createReplay = (mod: IrModule) => {
       return call(root, inputs, 0).failure
     } catch (error) {
       if (error instanceof FailedCall) return error.refutation
+      if (error instanceof AbruptCompletion && domainEstablished && !feasibilityOnly) return { kind: "definedness", detail: "contract expression threw in " + error.callee }
       throw error
     }
   }

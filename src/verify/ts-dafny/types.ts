@@ -55,7 +55,7 @@ export interface ContractFinding {
 export interface TrustBoundaryNote {
   readonly name: string
   readonly dafnyName?: string
-  readonly check?: "number-truthiness" | "array-presence"
+  readonly check?: "number-truthiness" | "array-presence" | "call-completion"
   readonly reason: string
   readonly line: number
   readonly filePath: string

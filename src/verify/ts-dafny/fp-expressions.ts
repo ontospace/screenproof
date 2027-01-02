@@ -311,7 +311,11 @@ export class FpExpressions {
     if (args.length === 2 && a !== undefined && b !== undefined) {
       if (name === "JsSameValue") return this.equality(a, b, under, "same-value")
       if (name === "SpUtf16StringEq") return this.equality(a, b, under, "strict")
-      if (name === "MathMin" || name === "MathMax") return this.terms.num(emitExtremum(name === "MathMax", this.numeric(a, under).text, this.numeric(b, under).text))
+      if (name === "MathMin" || name === "MathMax") {
+        const x = this.numeric(a, under),
+          y = this.numeric(b, under)
+        return this.terms.numericOperation(emitExtremum(name === "MathMax", x.text, y.text), name, x, y)
+      }
       if (name === "MapGet") {
         return this.branch(a, under, (map, when) =>
           map.kind === "input" && b.kind === "string" ? (this.inputs.mapGet(map, b.value) ?? this.fail(when, "unmodeled map key")) : this.fail(when, "unmodeled map access")

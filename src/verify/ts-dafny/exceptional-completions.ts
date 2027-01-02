@@ -109,15 +109,16 @@ export const lowerCompletions = async (
   const byName = new Map(functions.map((f) => [f.dafnyName, f]))
   return await mapAsync(functions, async (fn): Promise<IrFunction> => {
     if (!names.has(fn.dafnyName)) return fn
-    const reject = (reason: string): IrFunction => {
-      const note: TrustBoundaryNote = { kind: "unsupported-stmt", line: fn.line, name: fn.name, dafnyName: fn.dafnyName, filePath: fn.filePath, reason }
+    const defer = (reason: string, scalar = false): IrFunction => {
+      const diagnostic = scalar ? ({ kind: "float-semantics", check: "call-completion" } as const) : ({ kind: "unsupported-stmt" } as const)
+      const note: TrustBoundaryNote = { ...diagnostic, line: fn.line, name: fn.name, dafnyName: fn.dafnyName, filePath: fn.filePath, reason }
       notes.push(note)
       return { ...fn, trustNotes: [...fn.trustNotes, note] }
     }
     if (!["named", "prim", "seq", "option"].includes(fn.returnType.kind) || fn.typeParams.length || (fn.unresolvedCallParameters && !fn.inertDefaultBindings) || fn.isRecursive) {
-      return reject("The exceptional completion has an unsupported result type or call boundary.")
+      return defer("The exceptional completion has an unsupported result type or call boundary.")
     }
-    if (deferredCleanup.has(fn.dafnyName)) return reject("Abrupt completion through a handler or cleanup needs exception propagation through that block.")
+    if (deferredCleanup.has(fn.dafnyName)) return defer("Abrupt completion through a handler or cleanup needs exception propagation through that block.")
     const returnType: IrType = { kind: "option", inner: fn.returnType }
     if (fn.abruptOnly) return { ...fn, returnType, ensures: [{ kind: "isVariant", target: result, ctorName: "None" }] }
     const direct = new Set<IrExpr>()
@@ -184,7 +185,13 @@ export const lowerCompletions = async (
         if (e.kind === "call" && names.has(e.name) && !direct.has(e)) escapes = true
       })
     }
-    if (escapes) return reject("A value-consuming call needs a proof of normal completion before its result can be used.")
+    if (escapes) {
+      // A scalar source proof can inline an exceptional function at the
+      // point of use. Require a normal result on every path reaching the
+      // call. Never expose the unwrapped call to a pure Dafny translation.
+      const scalar = fn.returnType.kind === "prim" && !fn.bigintArithmetic && fn.params.every((p) => p.type.kind === "prim")
+      return defer("A value-consuming call needs a proof of normal completion before its result can be used.", scalar)
+    }
     const { bodyExpr: _expression, ...base } = fn
     const restriction: IrExpr = fn.exceptional?.exact
       ? { kind: "binop", op: "==", left: normal, right: fn.exceptional.normal }

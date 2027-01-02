@@ -213,7 +213,7 @@ export class FpProgram {
     const bind = (name: string, expression: FpValue): readonly Flow[] => [{ ...path, scope: { ...path.scope, vars: new Map(path.scope.vars).set(name, expression) } }]
     switch (stmt.kind) {
       case "throw":
-        if (path.scope.inCall) this.check("unsupported", path.under, FALSE, "a throwing call needs exceptional control flow")
+        if (path.scope.inCall) this.check("definedness", path.under, FALSE, "a value-consuming call must return normally")
         else this.check("definedness", path.under, this.permittedThrow, "throw outside the permitted domain")
         return []
       case "return":
