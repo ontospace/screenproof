@@ -1,3 +1,5 @@
+import { utf16Term } from "./fp-utf16"
+import { type FpBool, numberLiteral } from "./fp-terms"
 import { readFloatBindings } from "../float-bindings"
 import { readSmtModel, smtInteger } from "../smt-output"
 import { childrenOf } from "./ir-children"
@@ -284,4 +286,23 @@ export const sampleFloatBindings = <T>(
     if (result !== undefined) return result
   }
   return undefined
+}
+
+export const pinInputs = (program: FpProgram, exact: FpProgram, values: ReadonlyMap<string, Scalar>) => {
+  const pins: FpBool[] = []
+  for (const [key, { term }] of exact.inputs.slots) {
+    const source = program.inputs.slots.get(key)
+    if (!source) continue
+    const value = values.get(source.term.text)
+    const literal =
+      term.kind === "utf16" && typeof value === "string"
+        ? utf16Term(value)
+        : term.kind === "num" && typeof value === "number"
+          ? numberLiteral(value).text
+          : term.kind === "bool" && typeof value === "boolean"
+            ? String(value)
+            : undefined
+    if (literal !== undefined) pins.push({ kind: "bool", text: `(= ${term.text} ${literal})` })
+  }
+  return pins
 }

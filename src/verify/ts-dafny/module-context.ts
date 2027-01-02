@@ -1,6 +1,6 @@
 import { forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { JS_VALUE_SYMBOLS } from "./js-value-model"
-import { abruptHelper } from "./abrupt-helpers"
+import { abruptHelper, simpleThrow } from "./abrupt-helpers"
 import { unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
 import { isExportTarget } from "./commonjs-exports"
 import { parseContracts } from "./contracts"
@@ -168,12 +168,13 @@ export const createModuleContext = async (
     }
     // A try/finally still needs to know about every possible throw. The
     // mixed-I/O exclusion alone can defer pure terminal throws to lowering.
-    if (scope.abrupt.size)
-      scope.unresolvedThrows = await collectThrowingFunctions(
-        ts,
-        scope.entries.filter((e) => !scope.abrupt.has(e.fn)).map((e) => ({ name: e.name, body: e.fn.body })),
-        intrinsics.resolve
-      )
+    const pending = scope.entries
+      .filter((e) => !scope.abrupt.has(e.fn))
+      .map(({ name, fn, directives }) => {
+        const exact = directives.some((d) => d.kind === "throws-iff") && !directives.some((d) => d.kind === "skip" || d.kind === "extern")
+        return { name, body: fn.body, ...(exact ? { lowerThrow: (operand: import("../../lang/ts").Expression) => simpleThrow(ts, operand, intrinsics) } : {}) }
+      })
+    if (scope.abrupt.size || pending.some((e) => e.lowerThrow)) scope.unresolvedThrows = await collectThrowingFunctions(ts, pending, intrinsics.resolve)
   }
   await resolveTypeDecls(env)
   const mutableEnums = env.enums.size > 0 ? await mutableEnumObjects(ts, sources, symbols.enumObject) : new Set<string>()

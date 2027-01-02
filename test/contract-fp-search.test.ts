@@ -87,3 +87,15 @@ it("preserves ordered and structural IEEE comparisons over zeros, subnormals, in
   expect(result.status, result.reason).toBe("unsat")
   expect(orderEnclosure("(set-logic QF_FP)(assert (fp.isPositive (_ +zero 11 53)))(check-sat)")).toBeUndefined()
 })
+
+it("forwards exceptional as well as normal returns through a tail call", async () => {
+  const header = credit.slice(0, credit.indexOf("  if (")).replace("function credit", "function delegated")
+  const delegated = header + "  return credit(value, rate)\n}"
+  const outer = header.replace("function delegated", "function wrapped") + "  return delegated(value, rate)\n}"
+  const r = await check([credit, delegated, outer].join("\n"))
+  expect(r.status, r.reason).toBe("verified")
+  expect(r.verifiedFunctions).toEqual(["credit", "delegated", "wrapped"])
+  const wrong = await check([credit, delegated, outer.replace("delegated(value, rate)", "delegated(value, 0)")].join("\n"))
+  expect(wrong.status, wrong.reason).toBe("sat")
+  expect(wrong.findings.some((f) => f.functionName === "wrapped" && f.counterexample)).toBe(true)
+})

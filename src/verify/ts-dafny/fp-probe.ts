@@ -4,12 +4,10 @@ import type { VcCache } from "../cache"
 import { readFloatBindings } from "../float-bindings"
 import { runZ3Smt2, type SmtRunResult } from "../smt"
 import { orderEnclosure } from "./fp-order-enclosure"
-import type { Scalar } from "./fp-inputs"
 import type { FpObligation } from "./fp-induction"
 import { FpProgram, FpProgramLimit } from "./fp-program"
-import { utf16Term } from "./fp-utf16"
-import { type FpBool, numberLiteral } from "./fp-terms"
-import { floatModel, sampleFloatBindings, witnessReplay, type FpWitness } from "./fp-witness"
+import type { FpBool } from "./fp-terms"
+import { floatModel, pinInputs, sampleFloatBindings, witnessReplay, type FpWitness } from "./fp-witness"
 import { childrenOf } from "./ir-children"
 import { collectExprsFromStmts } from "./lower-soundness"
 import type { ContractFinding, IrExpr, IrFunction, IrModule, IrStmt } from "./types"
@@ -126,25 +124,6 @@ const limitsOf = (opts: FpProbeOptions) => {
     stop: () => opts.signal?.aborted === true || Date.now() >= end,
     reason: () => (opts.signal?.aborted ? "Z3 proof aborted by caller signal." : "Z3 Float64 proof deadline exceeded."),
   }
-}
-
-const pinInputs = (program: FpProgram, exact: FpProgram, values: ReadonlyMap<string, Scalar>) => {
-  const pins: FpBool[] = []
-  for (const [key, { term }] of exact.inputs.slots) {
-    const source = program.inputs.slots.get(key)
-    if (!source) continue
-    const value = values.get(source.term.text)
-    const literal =
-      term.kind === "utf16" && typeof value === "string"
-        ? utf16Term(value)
-        : term.kind === "num" && typeof value === "number"
-          ? numberLiteral(value).text
-          : term.kind === "bool" && typeof value === "boolean"
-            ? String(value)
-            : undefined
-    if (literal !== undefined) pins.push({ kind: "bool", text: `(= ${term.text} ${literal})` })
-  }
-  return pins
 }
 
 const makeQuery =
@@ -358,6 +337,25 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
   }
   evidence.push(feasibility)
 
+  // Explicit loop invariants can suffice even without strengthening.
+  // Try all safety obligations and one complete rank per loop together
+  // before searching for optional facts. A failed attempt cannot settle
+  // a verdict, and no inferred hypothesis is enabled here.
+  if (program.terms.enclosures.grid.hasSplit && program.loops.length && !opts.isolateAssertions && limits.remaining() > 250) {
+    const { terms } = program
+    const ranks = program.loops.map((loop) => loop.alternatives[0])
+    if (ranks.every((rank) => rank !== undefined)) {
+      const violation = terms.or(...program.obligations.slice(program.preObligations).map((o) => o.violation), ...ranks.flatMap((rank) => rank!.failures))
+      const direct = await query(
+        program,
+        [...program.candidates.map(({ enabled }) => terms.not(enabled)), violation],
+        false,
+        Math.min(1500, Math.floor(limits.remaining() / 4)),
+        true
+      )
+      if (direct.result.status === "unsat") return proved(fn, [...evidence, direct])
+    }
+  }
   const settings = await candidateSettings(program, query, limits)
   if (settings.evidence !== undefined) evidence.push(settings.evidence)
   const proof = obligationQuery(program, program.obligations.slice(program.preObligations), settings.assumptions, query, opts.isolateAssertions ? evidence : undefined)
@@ -428,6 +426,10 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
     evidence.push(proved)
   }
 
+  return proved(fn, evidence)
+}
+
+const proved = (fn: IrFunction, evidence: readonly QueryEvidence[]): FpProbeOutcome => {
   return {
     ...subject(fn),
     verdict: "proved",

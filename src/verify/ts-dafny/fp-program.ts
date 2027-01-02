@@ -129,29 +129,10 @@ export class FpProgram {
 
   private call(name: string, values: readonly FpValue[], under: FpBool, stack: readonly string[]): FpValue | undefined {
     const fn = this.callees.get(name)
-    if (fn) this.inlinedCalls++
     if (fn === undefined) return undefined
-    if (fn.abruptOnly) {
-      this.check("unsupported", under, FALSE, "a throwing call needs exceptional control flow")
-      return UNKNOWN
-    }
-    if (
-      stack.includes(name) ||
-      stack.length >= 48 ||
-      fn.isExtern ||
-      fn.unresolvedCallParameters ||
-      fn.bigintArithmetic ||
-      fn.params.length !== values.length ||
-      fn.trustNotes.some((note) => note.kind !== "float-semantics")
-    ) {
-      this.check("unsupported", under, FALSE, `the body of helper ${fn.name} cannot be composed under Float64 semantics`)
-      return UNKNOWN
-    }
-    const vars = new Map(fn.params.map((p, index) => [p.name, values[index]!]))
-    const scope: FpScope = { vars, initial: vars, stack: [...stack, name], inCall: true }
-    const path = this.requires(fn, scope, under, true)
-    const entry: Flow = { scope, under: path, flow: "normal" }
-    const exits = this.exits(fn, entry)
+    const expansion = this.inline(fn, values, under, stack, false)
+    if (!expansion) return UNKNOWN
+    const { exits, path } = expansion
     // Acyclic helper paths are mutually exclusive. Each path contributes its
     // actual return value. The default is unreachable on a supported call.
     const returned = exits.filter((exit) => exit.flow === "return" && exit.value !== undefined)
@@ -163,9 +144,51 @@ export class FpProgram {
     return value
   }
 
+  private inline(fn: IrFunction, values: readonly FpValue[], under: FpBool, stack: readonly string[], tail: boolean) {
+    this.inlinedCalls++
+    const name = fn.dafnyName
+    if (fn.abruptOnly) {
+      this.check("unsupported", under, FALSE, "a throwing call needs exceptional control flow")
+      return undefined
+    }
+    if (
+      stack.includes(name) ||
+      stack.length >= 48 ||
+      fn.isExtern ||
+      fn.unresolvedCallParameters ||
+      fn.bigintArithmetic ||
+      fn.params.length !== values.length ||
+      fn.trustNotes.some((note) => note.kind !== "float-semantics")
+    ) {
+      this.check("unsupported", under, FALSE, `the body of helper ${fn.name} cannot be composed under Float64 semantics`)
+      return undefined
+    }
+    const vars = new Map(fn.params.map((p, index) => [p.name, values[index]!]))
+    const scope: FpScope = { vars, initial: vars, stack: [...stack, name], ...(tail ? {} : { inCall: true as const }) }
+    const path = this.requires(fn, scope, under, true)
+    const entry: Flow = { scope, under: path, flow: "normal" }
+    return { exits: this.exits(fn, entry), path }
+  }
+
+  private returning(expr: IrExpr, path: Flow): readonly Flow[] {
+    const evaluate = (e: IrExpr) => this.expressions.evaluate(e, path.scope, path.under)
+    // A tail call returns its completion to the outermost caller. Route
+    // each normal result to its postconditions and each throw to its
+    // exception predicate. Neither arguments nor postcondition expressions
+    // are tail calls: they must still produce values on the path of use.
+    if (!path.scope.inCall && expr.kind === "call" && !expr.arrayEdit && !expr.pendingMethod && !expr.sourceMethod) {
+      const target = this.callees.get(expr.name)
+      if (target?.exceptional) {
+        const expansion = this.inline(target, expr.args.map(evaluate), path.under, path.scope.stack, true)
+        return expansion?.exits ?? []
+      }
+    }
+    return [{ ...path, flow: "return", value: evaluate(expr) }]
+  }
+
   private exits(fn: IrFunction, entry: Flow): readonly Flow[] {
     if (fn.body.length === 0 && fn.bodyExpr !== undefined) {
-      return [{ ...entry, flow: "return", value: this.expressions.evaluate(fn.bodyExpr, entry.scope, entry.under) }]
+      return this.returning(fn.bodyExpr, entry)
     }
     const exits = this.block(fn.body, entry)
     if (fn.returnType.kind === "prim" && fn.returnType.name === "unit") {
@@ -217,7 +240,7 @@ export class FpProgram {
         else this.check("definedness", path.under, this.permittedThrow, "throw outside the permitted domain")
         return []
       case "return":
-        return [{ ...path, flow: "return", value: stmt.value === undefined ? UNDEFINED : value(stmt.value) }]
+        return stmt.value === undefined ? [{ ...path, flow: "return", value: UNDEFINED }] : this.returning(stmt.value, path)
       case "break":
       case "continue":
         return [{ ...path, flow: stmt.kind }]

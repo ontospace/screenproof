@@ -163,7 +163,7 @@ export const detectMixedIo = async (
 /** Collect names of functions in a module that may throw (directly or transitively via calls). */
 export const collectThrowingFunctions = async (
   ts: TsModule,
-  entries: readonly { readonly name: string; readonly body: TsNode | undefined }[],
+  entries: readonly { readonly name: string; readonly body: TsNode | undefined; readonly lowerThrow?: (operand: TsExpression) => Promise<boolean> }[],
   resolve?: ResolveIntrinsic
 ): Promise<ReadonlySet<string>> => {
   const throwing = new Set<string>()
@@ -175,7 +175,7 @@ export const collectThrowingFunctions = async (
     const visit = async (n: TsNode): Promise<void> => {
       const member = await enumeratedMember(ts, n, resolve)
       if (member) return await visit(member)
-      if (ts.isThrowStatement(n)) directThrow = true
+      if (ts.isThrowStatement(n) && !(await e.lowerThrow?.(n.expression))) directThrow = true
       if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) calls.add(n.expression.text)
       await forEachChildAsync(n, visit)
     }
