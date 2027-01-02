@@ -2,6 +2,7 @@ import type { SourceBatch } from "../../../standard/define"
 import type { RuleCatalogEntry } from "../../../standard/metadata"
 import { decide, type Decision } from "./decision"
 import { JSON_RULE, LIFECYCLE, Model, NAN, REGEXP, SORT, TEXT, type Result, type Rule, type Site } from "./model"
+import { all, and, any, constant, isNaN, not, or } from "./numeric"
 import { exploreSources } from "./source"
 
 const boundary =
@@ -75,6 +76,36 @@ const orderedEvidence = (rows: readonly Result[]): Result[] =>
     return complexity(a) - complexity(b)
   })
 
+const refineGuardCandidates = (model: Model, candidates: readonly Result[]): readonly Result[] =>
+  candidates.map((row) => {
+    if (row.rule !== NAN || row.kind !== "symbolic" || row.guardMeta === undefined) return row
+    const { branches, valueTerm } = row.guardMeta
+    if (branches.length === 0) return row
+    const violations = branches.map((b) => {
+      const opposite = b.side === "then" ? "else" : "then"
+      const siblings = candidates.filter((other) => other !== row && other.guardMeta?.pathAtoms.some((a) => a.branchId === b.branchId && a.side === opposite) === true)
+      const siblingAvoids =
+        siblings.length === 0 || model.opaqueBranches.has(`${b.branchId}:${opposite}`)
+          ? constant<boolean>(true)
+          : (() => {
+              const projected = siblings.map((sib) => ({
+                resPath: all(sib.guardMeta!.pathAtoms.filter((a) => a.branchId !== b.branchId).map((a) => a.term)),
+                value: sib.guardMeta!.valueTerm,
+              }))
+              const covered = any(projected.map((p) => p.resPath))
+              const avoided = any(projected.map((p) => and(p.resPath, not(isNaN(p.value)))))
+              return or(not(covered), avoided)
+            })()
+      return and(and(any(b.sources.map(isNaN)), isNaN(valueTerm)), siblingAvoids)
+    })
+    const condition = not(any(violations))
+    return {
+      ...row,
+      condition,
+      replay: async (w) => (Number.isNaN(valueTerm.eval(w)) && violations.some((v) => v.eval(w)) ? { value: "NaN", path: row.reach.smt } : undefined),
+    }
+  })
+
 export const runJs = async (ctx: SourceBatch): Promise<void> => {
   const enabled = new Set(jsRules.filter((entry) => ctx.opts.enabledRuleIds.has(entry.id)).map((entry) => entry.id as Rule))
   if (enabled.size === 0) return
@@ -88,7 +119,8 @@ export const runJs = async (ctx: SourceBatch): Promise<void> => {
     bySubject.set(key, list)
   }
   const pendingClaims: { readonly row: Result; readonly decisions: readonly Extract<Decision, { status: "holds" | "violated" }>[] }[] = []
-  for (const candidates of bySubject.values()) {
+  for (const rawCandidates of bySubject.values()) {
+    const candidates = refineGuardCandidates(model, rawCandidates)
     const row = candidates[0]!
     const seen = new Set<string>()
     const holds: Extract<Decision, { status: "holds" | "violated" }>[] = []

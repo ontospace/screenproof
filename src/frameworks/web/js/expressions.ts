@@ -3,6 +3,7 @@ import type { BinaryExpression, Expression, Identifier, Node, ObjectLiteralEleme
 import { SYNTHETIC_LIB_PATH } from "../../../verify/ts-dataflow/lib-source"
 import {
   bool,
+  globalNames,
   intrinsic,
   isKind,
   noProperties,
@@ -21,40 +22,11 @@ import {
   type Steps,
   type Value,
 } from "./model"
+import { assignArrayTarget, writeIdentOrMember } from "./control"
 import { inputTerm } from "./numeric"
 import { getKey, numericLiteral, resourceAccess, weakAccess } from "./obligations"
 import { binary, runtimeType, toText, truth, unaryOperator } from "./operators"
 
-const globalNames = new Set([
-  "JSON",
-  "Date",
-  "Number",
-  "BigInt",
-  "Boolean",
-  "Array",
-  "RegExp",
-  "String",
-  "Map",
-  "Set",
-  "WeakRef",
-  "Promise",
-  "Symbol",
-  "Math",
-  "Object",
-  "Error",
-  "SuppressedError",
-  "TypeError",
-  "RangeError",
-  "parseInt",
-  "parseFloat",
-  "isNaN",
-  "isFinite",
-  "globalThis",
-  "console",
-  "setTimeout",
-  "clearTimeout",
-  "queueMicrotask",
-])
 const namespaced = new Set(["JSON", "Date", "Number", "String", "Array", "BigInt", "Promise", "Math", "Object", "RegExp", "console"])
 export const symbolDispose = Symbol.dispose
 export const symbolAsyncDispose = Symbol.asyncDispose
@@ -235,29 +207,30 @@ export const writeMember = (model: Model, s: State, base: Value, key: ObjectKey,
 
 const assign = async (engine: Engine, node: BinaryExpression, s: State, f: Frame, op?: import("../../../lang/ts").SyntaxKind): Promise<Steps> => {
   const { ts } = engine.model
-  const left = node.left
+  const { left, right } = node
+  const writeMem = async (target: Expression, rhs: Value, st: State): Promise<Steps> =>
+    await flatMapAsync(await member(engine, target, st, f), async ({ state, value: loc }) =>
+      !isMember(loc)
+        ? step(isKind(loc, "exception") ? state : widen(state, "An assignment target could not be resolved."), loc)
+        : step(isKind(rhs, "exception") ? state : writeMember(engine.model, state, loc.base, loc.key, rhs), rhs)
+    )
+  if (op === undefined && ts.isArrayLiteralExpression(left))
+    return await assignArrayTarget(engine, left, right, s, f, async (t, v, st) => await writeIdentOrMember(engine, t, v, st, f, writeMem))
   if (ts.isIdentifier(left)) {
-    const key = await engine.model.cell(left, f.env)
-    const previous = op === undefined ? undefined : await readIdentifier(engine.model, left, s, f)
-    return await then(await engine.eval(node.right, s, f), async (rhs, after) => {
-      const value = op === undefined ? rhs : binary(engine.model, after, op, previous, rhs)
-      if (key === undefined) return step(widen(after, `Assignment to '${left.text}' is outside this lexical scope.`), value)
-      const decl = (await engine.model.program.symbolOf(left))?.valueDeclaration
-      if (decl !== undefined && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
-        return step(after, { kind: "exception", value: "TypeError: assignment to constant" })
-      }
-      if (!isKind(value, "exception")) after.cells.set(key, value)
-      return step(after, value)
-    })
+    const prev = op === undefined ? undefined : await readIdentifier(engine.model, left, s, f)
+    return await then(
+      await engine.eval(right, s, f),
+      async (rhs, after) => await writeIdentOrMember(engine, left, op === undefined ? rhs : binary(engine.model, after, op, prev, rhs), after, f, writeMem)
+    )
   }
-  return await flatMapAsync(await member(engine, left, s, f), async ({ state, value: location }) => {
-    if (!isMember(location)) return step(isKind(location, "exception") ? state : widen(state, "An assignment target could not be resolved."), location)
-    const old = op === undefined ? undefined : readMember(engine.model, state, left, location.base, location.key)
-    return await then(await engine.eval(node.right, state, f), async (newValue, after) => {
-      const result = op === undefined ? newValue : binary(engine.model, after, op, old, newValue)
-      return step(isKind(result, "exception") ? after : writeMember(engine.model, after, location.base, location.key, result), result)
-    })
-  })
+  return await flatMapAsync(await member(engine, left, s, f), async ({ state, value: loc }) =>
+    !isMember(loc)
+      ? step(isKind(loc, "exception") ? state : widen(state, "An assignment target could not be resolved."), loc)
+      : await then(await engine.eval(right, state, f), async (val, after) => {
+          const res = op === undefined ? val : binary(engine.model, after, op, op === undefined ? undefined : readMember(engine.model, state, left, loc.base, loc.key), val)
+          return step(isKind(res, "exception") ? after : writeMember(engine.model, after, loc.base, loc.key, res), res)
+        })
+  )
 }
 
 const update = async (engine: Engine, operand: Expression, increment: boolean, prefix: boolean, state: State, frame: Frame): Promise<Steps> => {
@@ -368,11 +341,14 @@ const logical = async (engine: Engine, node: BinaryExpression, s: State, f: Fram
       return nullish(left) ? await engine.eval(node.right, state, f) : step(state, left)
     }
     const condition = truth(engine.model, state, left)
-    if (condition === undefined) return step(widen(state, "Short-circuit control depends on an unresolved value."), unknown("Short-circuit result is unresolved."))
+    if (condition === undefined)
+      return step(widen(state, isKind(left, "unknown") ? left.reason : "Short-circuit control depends on an unresolved value."), unknown("Short-circuit result is unresolved."))
     const [onTrue, onFalse] = engine.model.split(state, condition, node.left)
     const right = op === k.AmpersandAmpersandToken ? onTrue : onFalse
     const skipped = op === k.AmpersandAmpersandToken ? onFalse : onTrue
-    return [...(skipped === undefined ? [] : step(skipped, left)), ...(right === undefined ? [] : await engine.eval(node.right, right, f))]
+    const rightOut = right === undefined ? [] : await engine.eval(node.right, right, f)
+    for (const item of rightOut) engine.model.noteOpaque(item.state)
+    return [...(skipped === undefined ? [] : step(skipped, left)), ...rightOut]
   })
 
 const evalCall = async (engine: Engine, node: import("../../../lang/ts").CallExpression | import("../../../lang/ts").NewExpression, s: State, f: Frame): Promise<Steps> => {

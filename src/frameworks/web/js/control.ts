@@ -1,5 +1,7 @@
 import { flatMapAsync, mapAsync } from "../../../lang/ts/async"
-import type { BindingName, Block, Expression, Node, Statement, VariableDeclarationList } from "../../../lang/ts"
+import { heritageExpression } from "../../../lang/ts"
+import { getDecorators, getModifiers } from "../../../lang/ts/compat"
+import type { ArrayLiteralExpression, BindingName, Block, ClassDeclaration, Expression, Node, Statement, VariableDeclarationList } from "../../../lang/ts"
 import { cleanup, register } from "./lifecycle"
 import { isKind, step, unknown, widen, type Completion, type Engine, type Frame, type Resource, type State, type Step, type Steps, type Value } from "./model"
 import { observePrecision } from "./obligations"
@@ -82,8 +84,16 @@ const branch = async (
       continue
     }
     const [onTrue, onFalse] = e.model.split(state, test, expr)
-    if (onTrue !== undefined) out.push(...(await yes(onTrue)))
-    if (onFalse !== undefined) out.push(...(await no(onFalse)))
+    if (onTrue !== undefined) {
+      const yesOut = await yes(onTrue)
+      for (const item of yesOut) e.model.noteOpaque(item.state)
+      out.push(...yesOut)
+    }
+    if (onFalse !== undefined) {
+      const noOut = await no(onFalse)
+      for (const item of noOut) e.model.noteOpaque(item.state)
+      out.push(...noOut)
+    }
   }
   return out
 }
@@ -172,6 +182,110 @@ const executeTry = async (e: Engine, node: import("../../../lang/ts").TryStateme
 const settle = async (e: Engine, resources: readonly Resource[], s: State, f: Frame, prior: Flow, node: Node): Promise<Steps<Flow>> =>
   (await cleanup(e, resources, s, f, prior, node)).map(({ state, value }) => ({ state, value: value === prior ? prior : { ...value, origin: prior.origin ?? node } }))
 
+const lowerClass = async (e: Engine, node: ClassDeclaration, s: State, f: Frame): Promise<Steps<Flow>> => {
+  const { ts } = e.model
+  if ((getDecorators(node)?.length ?? 0) > 0) return step(widen(s, "Class decorators have unmodeled evaluation effects."), next)
+  let lanes: Steps<undefined> = step(s, undefined)
+  const evalPart = async (expr: Expression): Promise<void> => {
+    lanes = await flatMapAsync(lanes, async ({ state }) =>
+      (await e.eval(expr, state, f)).map(({ state: after, value }) => ({
+        state: isKind(value, "unknown") ? widen(after, value.reason) : after,
+        value: undefined,
+      }))
+    )
+  }
+  for (const heritage of node.heritageClauses ?? []) {
+    if (heritage.token !== ts.SyntaxKind.ExtendsKeyword) continue
+    for (const base of heritage.types) await evalPart(heritageExpression(base) as Expression)
+  }
+  for (const member of node.members) {
+    if (member.kind === ts.SyntaxKind.ClassStaticBlockDeclaration) {
+      const staticBody = (member as Node & { readonly body?: Block }).body
+      if (staticBody === undefined) {
+        lanes = lanes.map(({ state }) => ({ state: widen(state, "A class static block lacks a modeled body."), value: undefined }))
+        continue
+      }
+      lanes = await flatMapAsync(lanes, async ({ state }) =>
+        (await block(e, staticBody, state, f)).map(({ state: after, value }) => ({
+          state: value.kind === "throw" ? widen(after, "A class static block throws during initialization.") : after,
+          value: undefined,
+        }))
+      )
+      continue
+    }
+    if ((getDecorators(member)?.length ?? 0) > 0) {
+      lanes = lanes.map(({ state }) => ({ state: widen(state, "Class member decorators have unmodeled evaluation effects."), value: undefined }))
+      continue
+    }
+    if (member.name !== undefined && ts.isComputedPropertyName(member.name)) await evalPart(member.name.expression)
+    const isStatic = getModifiers(member)?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) ?? false
+    if (isStatic && ts.isPropertyDeclaration(member) && member.initializer !== undefined) await evalPart(member.initializer)
+  }
+  return await mapAsync(lanes, async ({ state }) => ({
+    state: node.name === undefined ? state : await bind(e, state, f, node.name, unknown(`Class '${node.name.text}' constructor is outside the runtime model.`)),
+    value: next,
+  }))
+}
+
+export const assignArrayValue = async (
+  e: Engine,
+  left: ArrayLiteralExpression,
+  value: Value,
+  state: State,
+  f: Frame,
+  assignOne: (target: Expression, value: Value, state: State) => Promise<Steps>
+): Promise<Steps> => {
+  if (isKind(value, "exception")) return step(state, value)
+  const elements = isKind(value, "ref") ? state.heap.get(value.id)?.elements : undefined
+  if (elements === undefined) return step(widen(state, "A destructuring assignment needs a resolved array or iterator."), value)
+  let lanes: Steps = step(state, value)
+  for (const [i, target] of left.elements.entries()) {
+    if (e.model.ts.isOmittedExpression(target)) continue
+    if (e.model.ts.isSpreadElement(target) || (e.model.ts.isBinaryExpression(target) && target.operatorToken.kind === e.model.ts.SyntaxKind.EqualsToken)) {
+      return step(widen(state, "Rest and default destructuring assignments need additional semantics."), value)
+    }
+    const elem = elements[i]
+    lanes = await flatMapAsync(lanes, async ({ state: cur }) =>
+      (await assignOne(target, elem, cur)).map(({ state: after, value: assigned }) => ({
+        state: after,
+        value: isKind(assigned, "exception") ? assigned : value,
+      }))
+    )
+  }
+  return lanes
+}
+
+export const assignArrayTarget = async (
+  e: Engine,
+  left: ArrayLiteralExpression,
+  rhs: Expression,
+  s: State,
+  f: Frame,
+  assignOne: (target: Expression, value: Value, state: State) => Promise<Steps>
+): Promise<Steps> => await flatMapAsync(await e.eval(rhs, s, f), async ({ state, value }) => await assignArrayValue(e, left, value, state, f, assignOne))
+
+export const writeIdentOrMember = async (
+  engine: Engine,
+  left: Expression,
+  rhs: Value,
+  s: State,
+  f: Frame,
+  writeMem: (target: Expression, val: Value, state: State) => Promise<Steps>
+): Promise<Steps> => {
+  const { ts } = engine.model
+  if (ts.isArrayLiteralExpression(left)) return await assignArrayValue(engine, left, rhs, s, f, async (t, v, st) => await writeIdentOrMember(engine, t, v, st, f, writeMem))
+  if (ts.isIdentifier(left)) {
+    const key = await engine.model.cell(left, f.env)
+    if (key === undefined) return step(widen(s, `Assignment to '${left.text}' is outside this lexical scope.`), rhs)
+    const decl = (await engine.model.program.symbolOf(left))?.valueDeclaration
+    if (decl !== undefined && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0)
+      return step(s, { kind: "exception", value: "TypeError: assignment to constant" })
+    if (!isKind(rhs, "exception")) s.cells.set(key, rhs)
+    return step(s, rhs)
+  }
+  return await writeMem(left, rhs, s)
+}
+
 export const execute = async (e: Engine, node: Statement, s: State, f: Frame): Promise<Steps<Flow>> => {
   const { model } = e
   const { ts } = model
@@ -218,6 +332,7 @@ export const execute = async (e: Engine, node: Statement, s: State, f: Frame): P
     if (node.label !== undefined) return step(widen(s, "A labeled jump needs an explicit outer control target."), next)
     return step(s, { kind: ts.isBreakStatement(node) ? "break" : "continue", origin: node })
   }
+  if (ts.isClassDeclaration(node)) return await lowerClass(e, node, s, f)
   if (
     ts.isEmptyStatement(node) ||
     ts.isFunctionDeclaration(node) ||

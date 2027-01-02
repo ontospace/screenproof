@@ -21,6 +21,28 @@ export interface Site {
 export interface Evidence extends Record<string, unknown> {
   readonly model: string
 }
+export interface PathAtom {
+  readonly branchId: number
+  readonly side: "then" | "else"
+  readonly term: Bool
+}
+export interface GuardRecord {
+  readonly site: Site
+  readonly branchId: number
+  readonly side: "then" | "else"
+  readonly condition: Bool
+}
+export interface GuardBranchMeta {
+  readonly branchId: number
+  readonly side: "then" | "else"
+  readonly sources: readonly Num[]
+}
+export interface GuardMeta {
+  readonly sources: readonly Num[]
+  readonly branches: readonly GuardBranchMeta[]
+  readonly pathAtoms: readonly PathAtom[]
+  readonly valueTerm: Num
+}
 interface Observation {
   readonly rule: Rule
   readonly site: Site
@@ -30,6 +52,7 @@ interface Observation {
   readonly evidence: Evidence
   readonly reach: Bool
   readonly approximation?: "sample" | "overapproximation"
+  readonly guardMeta?: GuardMeta
 }
 export interface GroundObservation extends Observation {
   readonly kind: "ground"
@@ -136,7 +159,8 @@ export interface Job {
 export interface State {
   readonly cells: Map<string, Value>
   readonly heap: Map<number, HeapObject>
-  readonly guards: Map<Num, Site>
+  readonly guards: Map<Num, readonly GuardRecord[]>
+  readonly pathAtoms: readonly PathAtom[]
   readonly precision: Set<Num>
   readonly pins: Map<number, number>
   readonly collected: Set<number>
@@ -205,6 +229,7 @@ export const newState = (): State => ({
   cells: new Map(),
   heap: new Map(),
   guards: new Map(),
+  pathAtoms: [],
   precision: new Set(),
   pins: new Map(),
   collected: new Set(),
@@ -223,6 +248,7 @@ export const fork = (s: State, path = s.path): State => ({
   cells: new Map(s.cells),
   heap: new Map(s.heap),
   guards: new Map(s.guards),
+  pathAtoms: [...s.pathAtoms],
   precision: new Set(s.precision),
   pins: new Map(s.pins),
   collected: new Set(s.collected),
@@ -238,6 +264,7 @@ export class Model {
   readonly modules = new Map<SourceFile, Env>()
   readonly rows: Result[] = []
   readonly issues: Issue[] = []
+  readonly opaqueBranches = new Set<string>()
   readonly enabled: ReadonlySet<Rule>
   readonly selected: ReadonlySet<string> | undefined
   readonly rootFiles: ReadonlyMap<SourceFile, string>
@@ -290,14 +317,31 @@ export class Model {
     s.heap.set(id, object)
     return { kind: "ref", id }
   }
+  noteOpaque(state: State): void {
+    if (state.opaque === undefined) return
+    for (const atom of state.pathAtoms) this.opaqueBranches.add(`${atom.branchId}:${atom.side}`)
+  }
   split(state: State, condition: Bool, at: Node): readonly [State | undefined, State | undefined] {
-    if (condition.relational) for (const n of condition.dependencies) state.guards.set(n, this.location(at))
     if (condition.literal !== undefined) return condition.literal ? [state, undefined] : [undefined, state]
-    return [fork(state, and(state.path, condition)), fork(state, and(state.path, not(condition)))]
+    const branchId = this.id()
+    const site = this.location(at)
+    const onTrue = fork(state, and(state.path, condition))
+    const onFalse = fork(state, and(state.path, not(condition)))
+    ;(onTrue.pathAtoms as PathAtom[]).push({ branchId, side: "then", term: condition })
+    ;(onFalse.pathAtoms as PathAtom[]).push({ branchId, side: "else", term: not(condition) })
+    if (condition.relational) {
+      for (const n of condition.dependencies) {
+        const prev = state.guards.get(n) ?? []
+        onTrue.guards.set(n, [...prev, { site, branchId, side: "then", condition }])
+        onFalse.guards.set(n, [...prev, { site, branchId, side: "else", condition }])
+      }
+    }
+    return [onTrue, onFalse]
   }
   emit(state: State, result: Omit<GroundObservation, "reach"> | Omit<SymbolicObservation, "reach"> | Omit<BoundedObservation, "reach">): void {
     if (!this.enabled.has(result.rule) || (this.selected !== undefined && !this.selected.has(result.site.file))) return
     if (state.opaque !== undefined) {
+      this.noteOpaque(state)
       this.issue(result.rule, result.site, state.opaque)
       return
     }
@@ -338,6 +382,37 @@ export class Model {
     return { id: this.id(), owner, parent, ...(thisValue === undefined ? {} : { thisValue }) }
   }
 }
+
+export const globalNames = new Set([
+  "JSON",
+  "Date",
+  "Number",
+  "BigInt",
+  "Boolean",
+  "Array",
+  "RegExp",
+  "String",
+  "Map",
+  "Set",
+  "WeakRef",
+  "Promise",
+  "Symbol",
+  "Math",
+  "Object",
+  "Error",
+  "SuppressedError",
+  "TypeError",
+  "RangeError",
+  "parseInt",
+  "parseFloat",
+  "isNaN",
+  "isFinite",
+  "globalThis",
+  "console",
+  "setTimeout",
+  "clearTimeout",
+  "queueMicrotask",
+])
 
 export const fromScalar = (value: unknown): Value =>
   value === null ||

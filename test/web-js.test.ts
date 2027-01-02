@@ -208,3 +208,70 @@ test("preserves named exec captures and matched indices in a cursor-reset branch
   proof(await run(REGEXP, fixture), REGEXP)
   expect(violation(await run(REGEXP, fixture.replace("=== 0", "=== 1")), REGEXP).witness).toMatchObject({ before: 1, input: "a" })
 }, 60_000)
+
+test("distinguishes bound-swap input-NaN propagation from real NaN guard bypasses", async () => {
+  const valToP = `
+export const flipVal = (val: number, min: number, max: number): number =>
+  Math.abs(val * (Math.sign(val) || 1) - max) + min;
+export function valToP(value: number, min: number, max: number): number {
+  if (min > max) {
+    [min, max] = [max, min];
+    value = flipVal(value, min, max);
+  }
+  return (value - min) / (max - min);
+}
+`
+  const swapReport = await run(NAN, valToP)
+  expect(swapReport.findings).toEqual([])
+  expect(proof(swapReport, NAN, "smt").detail).toContain("fp.isNaN")
+
+  const clampBug = await run(NAN, `export function clampPos(x: number) { if (x < 0) { x = 0; } return x; }`)
+  expect(violation(clampBug, NAN, "smt")).toMatchObject({ inputs: { x: "NaN" }, witness: { value: "NaN" } })
+
+  const clampSafe = await run(NAN, `export function clampPosSafe(x: number) { if (!(x >= 0)) { x = 0; } return x; }`)
+  expect(proof(clampSafe, NAN, "smt").detail).toContain("fp.isNaN")
+
+  const multiSub = await run(NAN, `export function clampBranch(x: number, flag: boolean) { if (x < 0) { x = flag ? 0 : 1; } return x; }`)
+  expect(violation(multiSub, NAN, "smt")).toMatchObject({ inputs: { x: "NaN" }, witness: { value: "NaN" } })
+
+  const unguardedSecond = await run(NAN, `export function addAfter(x: number, y: number) { if (x < 0) return 0; return x + y; }`)
+  expect(violation(unguardedSecond, NAN, "smt")).toMatchObject({ inputs: { x: "NaN" }, witness: { value: "NaN" } })
+
+  const badTrueBranch = await run(NAN, `export function badGuard(x: number) { if (!(x >= 0)) return x; return 0; }`)
+  expect(violation(badTrueBranch, NAN, "smt")).toMatchObject({ inputs: { x: "NaN" }, witness: { value: "NaN" } })
+
+  const opaqueSibling = await run(NAN, `declare function unknownFn(): void; export function check(x: number) { if (x < 0) { unknownFn(); } return x; }`)
+  expect(opaqueSibling.proved).toEqual([])
+  expect(opaqueSibling.findings.some((f) => f.severity === "inconclusive")).toBe(true)
+}, 60_000)
+
+test("lowers pure ClassDeclaration without poisoning unrelated functions, and preserves class/short-circuit reasons", async () => {
+  const withUnusedClass = `
+export class Helper {
+  run() { return 1; }
+}
+export function admit(input: string) {
+  const n = Number(input);
+  if (n < 0 || n > 10) return;
+  return n;
+}
+`
+  expect(violation(await run(NAN, withUnusedClass), NAN, "smt")).toMatchObject({ inputs: { input: "NaN" }, witness: { value: "NaN" } })
+  const safeWithClass = withUnusedClass.replace("if (n < 0", "if (Number.isNaN(n)) return; if (n < 0")
+  expect(proof(await run(NAN, safeWithClass), NAN, "smt").detail).toContain("fp.isNaN")
+
+  const usesClass = `export class Box { value = 1; } export function f(x: number) { const b = new Box(); if (x < 0) return 0; return x + b.value; }`
+  const usedReport = await run(NAN, usesClass)
+  expect(usedReport.proved).toEqual([])
+  expect(usedReport.findings.some((f) => f.severity === "inconclusive" && f.message.includes("Box"))).toBe(true)
+
+  const staticSideEffect = `declare function ext(): number; export class Config { static v = ext(); } export function g(x: number) { if (x < 0) return; return x; }`
+  const staticReport = await run(NAN, staticSideEffect)
+  expect(staticReport.proved).toEqual([])
+  expect(staticReport.findings.some((f) => f.severity === "inconclusive")).toBe(true)
+
+  const shortCircuit = `declare const extFlag: boolean; export function h(x: number) { if (extFlag && x < 0) return; return x; }`
+  const scReport = await run(NAN, shortCircuit)
+  expect(scReport.proved).toEqual([])
+  expect(scReport.findings.some((f) => f.severity === "inconclusive" && !f.message.startsWith("Short-circuit control depends on"))).toBe(true)
+}, 60_000)

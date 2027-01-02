@@ -5,7 +5,18 @@ import { createDataflowProgram } from "../../verify/ts-dataflow"
 import { createEffectBindings, type EffectBindings } from "./bindings"
 import { extractOperator, extractStreamOperator, simpleValue, snapshotPrimitiveExpression } from "./extract-operators"
 import { lowerLayer } from "./extract-layer"
-import { isRunPath, literalGuard, opaqueStep, opPosition, receiverAndMethod, refIdentity, type ExtractCtx, type ExtractRecurse } from "./extract-helpers"
+import {
+  clearVoidBoolean,
+  declaredEffectErrorTag,
+  isRunPath,
+  literalGuard,
+  opaqueStep,
+  opPosition,
+  receiverAndMethod,
+  refIdentity,
+  type ExtractCtx,
+  type ExtractRecurse,
+} from "./extract-helpers"
 import { collectUnsupportedOperators, visitEffectSteps, type EffectPipeline, type EffectStep } from "./ir"
 
 export { collectUnsupportedOperators, type EffectBindingKind, type EffectPipeline, type EffectStep } from "./ir"
@@ -106,6 +117,7 @@ const runPipeOperator = async (ctx: ExtractCtx, acc: readonly EffectStep[], step
   if (ts.isCallExpression(u)) return await lowerCall(ctx, u, undefined, acc)
   const path = await ctx.bindings.path(u)
   if (path === "Effect.scoped") return [{ kind: "scoped", inner: acc, ...opPosition(u, path) }]
+  if (path === "Effect.asVoid") return clearVoidBoolean(acc)
   if (path === "Effect.fork" || path === "Effect.forkChild" || path === "Effect.forkScoped" || path === "Effect.forkDaemon" || path === "Effect.forkDetach") {
     return [{ kind: "fork", scoped: path === "Effect.forkScoped", daemon: path === "Effect.forkDaemon" || path === "Effect.forkDetach", inner: acc, ...opPosition(u, path) }]
   }
@@ -128,6 +140,13 @@ const lowerCall = async (ctx: ExtractCtx, call: CallExpression, target?: string,
   if (p === "Effect.gen") {
     const body = call.arguments.length === 1 ? call.arguments[0] : undefined
     return [{ kind: "gen", inner: await lowerCallback(ctx, body, "gen"), ...pos }]
+  }
+  if (p === "Effect.fnUntraced") {
+    const [bodyArg, ...operators] = call.arguments
+    const fn = bodyArg === undefined ? undefined : await ctx.bindings.functionOf(bodyArg)
+    if (fn?.body === undefined) return [opaqueStep(call, "Effect.fnUntraced(unresolved body)")]
+    const base = await lowerEffectCallback(ctx, fn, fn.asteriskToken !== undefined ? "gen" : "effect")
+    return await reduceAsync(operators, async (acc, op) => await runPipeOperator(ctx, acc, op), base)
   }
   if (piped === undefined && PIPE_MODULES.has(p ?? "")) {
     const [base, ...operators] = call.arguments
@@ -355,14 +374,15 @@ export const lowerEffectCallback = async (ctx: ExtractCtx, expression: Expressio
       return name === undefined ? [] : [name]
     })
   )
-  return await lowerCallback({ ...ctx, guardInputs }, expression, mode)
+  const returnErrorTag = fn !== undefined ? await declaredEffectErrorTag(ctx, fn) : undefined
+  return await lowerCallback({ ...ctx, guardInputs, ...(returnErrorTag !== undefined ? { returnErrorTag } : {}) }, expression, mode)
 }
 
 /** Inspect only real Effect values or runners resolved through TypeScript's binding table. */
 export const extractFilePipelines = async (bindings: EffectBindings, sf: SourceFile, path: string): Promise<readonly EffectPipeline[]> => {
   const { ts } = bindings.program
   const pipelines: EffectPipeline[] = []
-  const push = (id: string, node: Node, steps: readonly EffectStep[]): void => {
+  const push = (id: string, node: Node, steps: readonly EffectStep[], isErrorHelper = false): void => {
     if (steps.length === 0) return
     let stream = false
     let hasRunBoundary = false
@@ -376,6 +396,7 @@ export const extractFilePipelines = async (bindings: EffectBindings, sf: SourceF
       file: path,
       line: opPosition(node, "").line,
       hasRunBoundary,
+      ...(isErrorHelper ? { isErrorHelper: true } : {}),
       steps,
       unsupportedOperators: collectUnsupportedOperators(steps),
     })
@@ -387,11 +408,11 @@ export const extractFilePipelines = async (bindings: EffectBindings, sf: SourceF
         if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue
         const e = unwrapExpr(ts, d.initializer)
         if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) {
-          if (await hasEffectBody(ctx, e.body)) push(d.name.text, d, await lowerEffectCallback(ctx, e, "effect"))
+          if (await hasEffectBody(ctx, e.body)) push(d.name.text, d, await lowerEffectCallback(ctx, e, "effect"), e.parameters.length > 0)
         } else if (await isEffectInput(ctx, e)) push(d.name.text, d, await lowerExpression(ctx, e))
       }
     } else if (ts.isFunctionDeclaration(stmt) && stmt.body !== undefined && (await hasEffectBody(ctx, stmt.body))) {
-      push(stmt.name?.text ?? `function:${opPosition(stmt, "").line}`, stmt, await lowerEffectCallback(ctx, stmt, "effect"))
+      push(stmt.name?.text ?? `function:${opPosition(stmt, "").line}`, stmt, await lowerEffectCallback(ctx, stmt, "effect"), stmt.parameters.length > 0)
     } else if (ts.isExpressionStatement(stmt) && (await isEffectInput(ctx, stmt.expression))) {
       const steps = await lowerExpression(ctx, stmt.expression)
       if (steps.some(isRun)) push(`run:${opPosition(stmt, "").line}`, stmt, steps)

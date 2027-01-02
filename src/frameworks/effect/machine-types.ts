@@ -1,6 +1,6 @@
 import type { EffectConcurrency, EffectStep } from "./ir"
 
-export type Exit = { readonly kind: "succeeded" | "interrupted" | "returned" } | { readonly kind: "failed"; readonly tag: string }
+export type Exit = { readonly kind: "succeeded" | "interrupted" | "returned" } | { readonly kind: "failed"; readonly tag: string; readonly unresolvedExternalError?: string }
 export const SUCCESS: Exit = { kind: "succeeded" }
 export const INTERRUPTED: Exit = { kind: "interrupted" }
 export const RETURNED: Exit = { kind: "returned" }

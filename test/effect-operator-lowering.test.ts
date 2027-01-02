@@ -304,6 +304,117 @@ const unpulled = Stream.make(1, 2).pipe(Stream.take(0), Stream.runForEach(() => 
     const out = await verify(`import { Effect, Stream } from "effect"; export const work = Stream.make(0).pipe(Stream.runForEach(() => Effect.promise(() => callExternal())))`)
     expect(out.findings.some((f) => f.code === streamRule && f.severity === "inconclusive")).toBe(true)
   })
+
+  test("resolves typed error-constructor helpers without misreporting them as untagged failures", async () => {
+    const out = await verify(`
+import { Data, Effect } from "effect"
+import * as ExternalErr from "effect/crypto/CryptoError"
+
+class NotFound extends Data.TaggedError("NotFound")<{ readonly id: string }> {}
+class SubNotFound extends NotFound {}
+class FieldTagged extends Error {
+  readonly _tag = "FieldTagged" as const
+}
+class TaggedCls extends Data.TaggedClass("TaggedCls")<{ readonly code: number }> {}
+class PlainError extends Error {}
+
+const makeNotFound = (id: string) => Effect.fail(new NotFound({ id }))
+const makeSub = (id: string) => Effect.fail(new SubNotFound({ id }))
+const makeField = (msg: string) => Effect.fail(new FieldTagged(msg))
+const makeCls = (code: number) => Effect.fail(new TaggedCls({ code }))
+const makeExternal = (reason: string) => Effect.fail(new ExternalErr.CryptoError({ reason }))
+
+const runTyped = Effect.runPromise(Effect.fail(new NotFound({ id: "1" })))
+const wrongCatch = Effect.catchTag(Effect.fail(new NotFound({ id: "1" })), "Other", () => Effect.void)
+const badString = (msg: string) => Effect.fail(msg)
+const badNative = (msg: string) => Effect.fail(new Error(msg))
+const badObj = (msg: string) => Effect.fail({ message: msg })
+const badPlain = (msg: string) => Effect.fail(new PlainError(msg))
+`)
+    for (const helper of ["makeNotFound", "makeSub", "makeField", "makeCls"]) {
+      expect(out.findings.some((f) => f.meta?.subject === helper)).toBe(false)
+      expect(out.proved.some((p) => p.subject.endsWith(` ${helper}`) && p.property.includes("errors-handled"))).toBe(false)
+    }
+    const extInc = out.findings.find((f) => f.severity === "inconclusive" && f.message.includes("CryptoError"))
+    expect(extInc).toBeDefined()
+    expect(out.findings.some((f) => f.severity === "error" && f.message.includes("CryptoError"))).toBe(false)
+    expect(out.proved.some((p) => p.subject.endsWith(" makeExternal"))).toBe(false)
+    const errors = out.findings.filter((f) => f.code === effectRule && f.severity === "error")
+    expect(errors.map((f) => [f.meta?.subject, f.message])).toEqual([
+      ["runTyped", "Typed failure NotFound escapes the Effect."],
+      ["wrongCatch", "Typed failure NotFound escapes the Effect."],
+      ["badString", "Typed failure (untagged failure) escapes the Effect."],
+      ["badNative", "Typed failure (untagged failure) escapes the Effect."],
+      ["badObj", "Typed failure (untagged failure) escapes the Effect."],
+      ["badPlain", "Typed failure (untagged failure) escapes the Effect."],
+    ])
+  })
+
+  test("resolves typed error tags across local imports and Effect.Effect return annotations", async () => {
+    const files = [
+      {
+        path: "src/errors.ts",
+        code: `import { Data } from "effect"
+export class ApiError extends Data.TaggedError("ApiError")<{ readonly status: number }> {}`,
+      },
+      {
+        path: "src/helpers.ts",
+        code: `import { Effect } from "effect"
+import { ApiError } from "./errors"
+export const apiFail = (status: number): Effect.Effect<never, ApiError> => Effect.fail(new ApiError({ status }))
+export const apiRun = Effect.runPromise(Effect.fail(new ApiError({ status: 500 })))`,
+      },
+    ]
+    const out = await effectFrameworkPlugin.verify({ codeFiles: files, tsxFiles: [], allProjectPaths: files.map((f) => f.path), onlyFiles: new Set(["src/helpers.ts"]) })
+    expect(out.findings.some((f) => f.meta?.subject === "apiFail")).toBe(false)
+    expect(out.findings.find((f) => f.meta?.subject === "apiRun")?.message).toBe("Typed failure ApiError escapes the Effect.")
+  })
+
+  test("lowers Effect.asVoid, Effect.fnUntraced, and Stream.pipeThroughChannel", async () => {
+    const out = await verify(`
+import { Channel, Effect, Stream } from "effect"
+
+const asVoidSafe = Effect.catchAll(Effect.fail({ _tag: "E" }), () => Effect.void).pipe(Effect.asVoid)
+const asVoidCall = Effect.runPromise(Effect.asVoid(Effect.succeed(1)))
+const asVoidDropsBool = Effect.succeed(true).pipe(
+  Effect.asVoid,
+  Effect.flatMap((v: boolean) => (v ? Effect.void : Effect.fail({ _tag: "AfterVoid" })))
+)
+const asVoidBug = Effect.fail({ _tag: "VoidLeak" }).pipe(Effect.asVoid)
+
+const fnSafe = Effect.fnUntraced(function* () {
+  yield* Effect.catchAll(Effect.fail({ _tag: "Handled" }), () => Effect.void)
+})
+const fnBug = Effect.fnUntraced(function* () {
+  yield* Effect.fail({ _tag: "FnErr" })
+})
+const fnTrailing = Effect.fnUntraced(
+  function* () {
+    yield* Effect.void
+  },
+  Effect.mapError((err: unknown) => err)
+)
+
+const chSafe = Stream.make(1).pipe(Stream.pipeThroughChannel(Channel.identity()), Stream.runDrain)
+const chFail = Stream.make(1).pipe(Stream.pipeThroughChannel(Channel.fail({ _tag: "ChErr" })), Stream.runDrain)
+const chOpaque = (ch: unknown) => Stream.make(1).pipe(Stream.pipeThroughChannel(ch as never), Stream.runDrain)
+const chOpaqueFail = (ch: unknown) => Stream.fail({ _tag: "UpErr" }).pipe(Stream.pipeThroughChannel(ch as never), Stream.runDrain)
+`)
+    expect(claim(out, effectRule, "asVoidSafe")).toBe(true)
+    expect(claim(out, effectRule, "fnSafe")).toBe(true)
+    expect(claim(out, streamRule, "chSafe")).toBe(true)
+    expect(out.proved.some((p) => p.subject.endsWith(" asVoidDropsBool"))).toBe(false)
+    expect(out.findings.some((f) => f.severity === "inconclusive" && f.message.includes("Effect.mapError"))).toBe(true)
+    expect(out.findings.some((f) => f.severity === "inconclusive" && f.message.includes("Effect.fnUntraced"))).toBe(false)
+    expect(out.findings.some((f) => f.severity === "inconclusive" && f.message.includes("unresolved channel"))).toBe(true)
+    const errors = out.findings.filter((f) => (f.code === effectRule || f.code === streamRule) && f.severity === "error")
+    expect(errors.map((f) => [f.meta?.subject, f.message])).toEqual([
+      ["asVoidBug", "Typed failure VoidLeak escapes the Effect."],
+      ["fnBug", "Typed failure FnErr escapes the Effect."],
+      ["chFail", "Typed failure ChErr escapes the Effect."],
+      ["chOpaqueFail", "Typed failure UpErr escapes the Effect."],
+    ])
+  })
 })
 
 const solver = findBayleafBinary() !== undefined ? describe : describe.skip

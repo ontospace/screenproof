@@ -1,7 +1,7 @@
 import { exactIntegerText } from "./exact-integer"
 import type { Node } from "../../../lang/ts"
-import { concrete, isKind, LIFECYCLE, NAN, scalar, type Model, type State, type Value } from "./model"
-import { constant, isNaN, not, printNumber, type Num } from "./numeric"
+import { concrete, isKind, LIFECYCLE, NAN, scalar, type GuardBranchMeta, type Model, type State, type Value } from "./model"
+import { and, any, constant, isNaN, not, printNumber, type Num } from "./numeric"
 
 const bits = new DataView(new ArrayBuffer(8))
 export const jsnum = (value: number): string => {
@@ -44,29 +44,43 @@ export const observeNumber = (model: Model, state: State, node: Node, value: Val
   if (!model.enabled.has(NAN) || !isKind(value, "number")) return
   const n = value.term
   observePrecision(model, state, node, n)
-  const sources = [n, ...n.dependencies].filter((term) => state.guards.has(term))
+  const sources = [...new Set([n, ...n.dependencies])].filter((term) => (state.guards.get(term)?.length ?? 0) > 0)
   if (sources.length === 0) return
+  const byBranch = new Map<string, { readonly branchId: number; readonly side: "then" | "else"; readonly sources: Set<Num> }>()
+  const sites = []
+  for (const term of sources) {
+    for (const rec of state.guards.get(term) ?? []) {
+      sites.push(rec.site)
+      const key = `${rec.branchId}:${rec.side}`
+      const entry = byBranch.get(key) ?? { branchId: rec.branchId, side: rec.side, sources: new Set<Num>() }
+      entry.sources.add(term)
+      byBranch.set(key, entry)
+    }
+  }
+  const branches: GuardBranchMeta[] = [...byBranch.values()].map((b) => ({ branchId: b.branchId, side: b.side, sources: [...b.sources] }))
+  const guardMeta = { sources, branches, pathAtoms: state.pathAtoms, valueTerm: n }
   const subject = {
     rule: NAN as typeof NAN,
     site: model.location(node),
     subject: "guarded numeric use",
-    property: "NaN cannot reach this numeric use after the relational guard.",
-    violation: "A NaN value can pass the relational guard and reach this use.",
-    evidence: { model: "IEEE-754 guard and continuation", guards: sources.map((term) => state.guards.get(term)), continuation: state.path.smt, value: n.smt },
+    property: "No NaN in a guarded operand bypasses the relational guard to reach a NaN outcome avoided by the sibling branch.",
+    violation: "A NaN value in a guarded operand can pass the relational guard and reach this use.",
+    evidence: { model: "IEEE-754 guard and continuation", guards: sites, continuation: state.path.smt, value: n.smt },
+    guardMeta,
   }
   if (n.literal !== undefined)
     model.emit(state, {
       ...subject,
       kind: "ground",
       proposition: `GuardRejectsNaN(${jsnum(n.literal)})`,
-      replay: async () => (Number.isNaN(n.literal) ? { value: "NaN", path: state.path.smt } : undefined),
+      replay: async () => (Number.isNaN(n.literal) && sources.some((s) => Number.isNaN(s.literal)) ? { value: "NaN", path: state.path.smt } : undefined),
     })
   else
     model.emit(state, {
       ...subject,
       kind: "symbolic",
-      condition: not(isNaN(n)),
-      replay: async (w) => (Number.isNaN(n.eval(w)) ? { value: "NaN", path: state.path.smt } : undefined),
+      condition: not(and(any(sources.map(isNaN)), isNaN(n))),
+      replay: async (w) => (Number.isNaN(n.eval(w)) && sources.some((s) => Number.isNaN(s.eval(w))) ? { value: "NaN", path: state.path.smt } : undefined),
     })
 }
 

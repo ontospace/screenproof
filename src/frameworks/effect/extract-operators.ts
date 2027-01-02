@@ -3,6 +3,7 @@ import type { CallExpression, Expression } from "../../lang/ts"
 import { expressionProp } from "./bindings"
 import {
   arrayElements,
+  clearVoidBoolean,
   concurrency,
   integer,
   itemError,
@@ -11,6 +12,7 @@ import {
   opPosition,
   receiverAndMethod,
   refIdentity,
+  resolveErrorTag,
   type ExtractCtx,
   type ExtractRecurse,
 } from "./extract-helpers"
@@ -184,8 +186,9 @@ export const extractOperator = async (
       },
     ]
   }
-  if (p === "Effect.flatMap" || p === "Effect.andThen" || p === "Effect.tap" || p === "Effect.map" || p === "Effect.as") {
+  if (p === "Effect.flatMap" || p === "Effect.andThen" || p === "Effect.tap" || p === "Effect.map" || p === "Effect.as" || p === "Effect.asVoid") {
     if (p === "Effect.as") return await base()
+    if (p === "Effect.asVoid") return clearVoidBoolean(await base())
     if (p === "Effect.map") {
       const callback = data(0)
       const fn = callback === undefined ? undefined : await ctx.bindings.functionOf(callback)
@@ -208,8 +211,8 @@ export const extractOperator = async (
     return await handler(ctx, call, await base(), piped !== undefined, p, recurse)
   }
   if (p === "Effect.fail") {
-    const tag = await itemError(ctx, arg(0))
-    return [{ kind: "fail", ...(tag !== undefined ? { tag } : {}), ...pos }]
+    const { tag, unresolvedExternalError } = await resolveErrorTag(ctx, arg(0))
+    return [{ kind: "fail", ...(tag !== undefined ? { tag } : {}), ...(unresolvedExternalError !== undefined ? { unresolvedExternalError } : {}), ...pos }]
   }
   if (p === "Effect.service" || p === "Effect.contextWithService") {
     const tag = await ctx.bindings.tag(arg(0))
@@ -451,8 +454,21 @@ export const extractStreamOperator = async (
   if (method === "catchAll" || method === "catch" || method === "catchTag" || method === "catchTags")
     return await handler(ctx, call, await source(), piped !== undefined, p, recurse)
   if (method === "fail") {
-    const tag = await itemError(ctx, call.arguments[0])
-    return [{ kind: "fail", ...(tag !== undefined ? { tag } : {}), ...pos }]
+    const { tag, unresolvedExternalError } = await resolveErrorTag(ctx, call.arguments[0])
+    return [{ kind: "fail", ...(tag !== undefined ? { tag } : {}), ...(unresolvedExternalError !== undefined ? { unresolvedExternalError } : {}), ...pos }]
+  }
+  if (method === "pipeThroughChannel") {
+    const upstream = await source()
+    const ch = data(0)
+    const chExpr = ch === undefined ? undefined : await ctx.bindings.constValue(ch)
+    const chCall = chExpr !== undefined && ts.isCallExpression(chExpr) ? chExpr : undefined
+    const chPath = chCall !== undefined ? await ctx.bindings.path(chCall.expression) : chExpr !== undefined ? await ctx.bindings.path(chExpr) : undefined
+    if (chPath === "Channel.identity") return upstream
+    if (chPath === "Channel.fail" && chCall !== undefined) {
+      const { tag, unresolvedExternalError } = await resolveErrorTag(ctx, chCall.arguments[0])
+      return [...upstream, { kind: "fail", ...(tag !== undefined ? { tag } : {}), ...(unresolvedExternalError !== undefined ? { unresolvedExternalError } : {}), ...pos }]
+    }
+    return [...upstream, ...unknown("unresolved channel")]
   }
   return unknown("unsupported Stream operator")
 }

@@ -83,7 +83,7 @@ export type EffectStep = Position &
     | { readonly kind: "resource"; readonly action: "open" | "close"; readonly resource: string }
     | { readonly kind: "catchTag"; readonly tags: readonly string[] }
     | { readonly kind: "catchAll" }
-    | { readonly kind: "fail"; readonly tag?: string }
+    | { readonly kind: "fail"; readonly tag?: string; readonly unresolvedExternalError?: string }
     | { readonly kind: "serviceRequire" | "serviceProvide"; readonly service: string }
     | { readonly kind: "effectValue"; readonly booleanResult?: EffectGuard }
     | { readonly kind: "return" | "never" | "selfInterrupt" | "streamAwait" }
@@ -97,6 +97,7 @@ export interface EffectPipeline {
   readonly line: number
   readonly concurrency?: EffectCommandConcurrency
   readonly hasRunBoundary: boolean
+  readonly isErrorHelper?: boolean
   readonly steps: readonly EffectStep[]
   readonly unsupportedOperators: readonly string[]
 }

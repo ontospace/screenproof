@@ -83,7 +83,11 @@ export const evaluateStep = (state: MachineState, task: Task, step: EffectStep):
       task.exit = RETURNED
       return next()
     case "fail":
-      task.exit = { kind: "failed", tag: step.tag ?? UNTAGGED }
+      task.exit = {
+        kind: "failed",
+        tag: step.tag ?? UNTAGGED,
+        ...(step.unresolvedExternalError !== undefined ? { unresolvedExternalError: step.unresolvedExternalError } : {}),
+      }
       return next()
     case "selfInterrupt":
       task.exit = INTERRUPTED

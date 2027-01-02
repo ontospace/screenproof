@@ -172,6 +172,14 @@ const blockedCheck = (task: Task): Problem | undefined => {
 const stateKey = ({ tasks, handles, finalizers, resources, guards, next, previous, yielded, hypothetical, streamInterruptionObserved }: MachineState): string =>
   JSON.stringify({ tasks, handles, finalizers, resources, guards, next, previous, yielded, hypothetical, streamInterruptionObserved })
 
+const singleFailBody = (steps: readonly EffectStep[]): Extract<EffectStep, { kind: "fail" }> | undefined => {
+  const live = steps.filter((step) => step.kind !== "return")
+  if (live.length !== 1) return undefined
+  const only = live[0]!
+  if (only.kind === "fail") return only
+  return only.kind === "gen" ? singleFailBody(only.inner) : undefined
+}
+
 export const runEffectModel = (pipeline: EffectPipeline, options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): EffectModelReport => {
   const started = Date.now()
   const entry = modeledEntry(pipeline)
@@ -188,6 +196,7 @@ export const runEffectModel = (pipeline: EffectPipeline, options: { readonly tim
   })
   const problems = new Map<EffectCheck, EffectWitness>()
   const incomplete = new Set<string>()
+  const errorHelperFail = pipeline.isErrorHelper === true && !pipeline.hasRunBoundary ? singleFailBody(entry) : undefined
   if (guardSets === undefined) incomplete.add(`Branch analysis exceeds ${MAX_INPUTS} independent Boolean inputs.`)
   const record = (state: MachineState, problem: Problem): void => {
     if (state.hypothetical) {
@@ -216,8 +225,16 @@ export const runEffectModel = (pipeline: EffectPipeline, options: { readonly tim
     const root = state.tasks[0]!
     if (root.done) {
       if (root.exit?.kind === "failed") {
-        checks.add("errors-handled")
-        record(state, { check: "errors-handled", line: pipeline.line, message: `Typed failure ${root.exit.tag} escapes the Effect.` })
+        if (errorHelperFail?.tag !== undefined) {
+          checks.delete("errors-handled")
+        } else if (errorHelperFail?.unresolvedExternalError !== undefined) {
+          checks.delete("errors-handled")
+          incomplete.add(`Error class definition for ${errorHelperFail.unresolvedExternalError} is unavailable to resolve _tag.`)
+        } else {
+          checks.add("errors-handled")
+          const displayTag = root.exit.unresolvedExternalError ?? root.exit.tag
+          record(state, { check: "errors-handled", line: pipeline.line, message: `Typed failure ${displayTag} escapes the Effect.` })
+        }
       }
       for (const [resource, count] of Object.entries(state.resources)) {
         if (count > 0) record(state, { check: "resource-release", line: pipeline.line, message: `Resource "${resource}" remains open after the Effect exits.` })
