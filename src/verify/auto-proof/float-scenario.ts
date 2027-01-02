@@ -35,6 +35,29 @@ export interface BranchScenarioResult {
 const digest = (data: string) => createHash("sha256").update(data).digest("hex")
 const ruleId = "ts/unreachable-or-assertion-fail"
 
+// Check the graph the compiler actually bound. A resolver that indexes
+// requests by directory may also bind a sibling's otherwise missing import.
+// The trust boundary names source files, so such a replay would be invalid.
+const validateBindings = async (linked: DataflowProgram, sources: readonly AutoProofFile[], models: readonly AutoProofFile[], bindings: readonly Binding[]) => {
+  const { ts } = linked
+  const affected = new Set(bindings.map((binding) => binding.specifier))
+  const grants = new Map(models.map((model, i) => [linked.getSourceFile(model.path), bindings[i]!]))
+  for (const file of sources) {
+    const source = linked.getSourceFile(file.path)
+    if (!source) throw new TypeError("Missing branch source " + file.path)
+    for (const ref of source.imports) {
+      if (!ts.isStringLiteralLike(ref)) continue
+      const expected = linked.resolveSourceFile(file.path, ref.text)
+      const grant = expected && grants.get(expected)
+      if (!grant && !affected.has(ref.text)) continue
+      const sym = await linked.symbolOf(ref)
+      const actual = (sym?.valueDeclaration ?? sym?.declarations?.[0])?.getSourceFile()
+      if (expected !== actual || (grant && (grant.specifier !== ref.text || !grant.importers.includes(file.path))))
+        throw new TypeError("Branch import " + ref.text + " resolved outside its declared binding in " + file.path)
+    }
+  }
+}
+
 const linkedScenario = async (prog: DataflowProgram, files: readonly AutoProofFile[], scenario: BranchScenario) => {
   const { ts } = prog
   if (!scenario.label.trim()) throw new TypeError("A branch scenario needs a name")
@@ -59,21 +82,10 @@ const linkedScenario = async (prog: DataflowProgram, files: readonly AutoProofFi
       // Supplying an explicit map replaces the project's automatic module
       // resolution. Keep the original edges, including literal dynamic imports.
       if (!f.imports) {
-        const specs = new Set<string>()
-        const collect = (node: import("../ast-utils").TsNode): void => {
-          if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier))
-            specs.add(node.moduleSpecifier.text)
-          else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0]))
-            specs.add(node.arguments[0].text)
-          else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression))
-            specs.add(node.moduleReference.expression.text)
-          else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) specs.add(node.argument.literal.text)
-          ts.forEachChild(node, collect)
-        }
-        collect(source)
-        for (const fileName of specs) {
-          const target = prog.resolveSourceFile(importer, fileName)
-          if (target) edges.set(fileName, target.fileName)
+        for (const ref of source.imports) {
+          if (!ts.isStringLiteralLike(ref)) continue
+          const target = prog.resolveSourceFile(importer, ref.text)
+          if (target) edges.set(ref.text, target.fileName)
         }
       }
       if (!found || edges.has(specifier)) throw new TypeError("Scenario binding requires an unresolved import of " + specifier + " in " + importer)
@@ -87,6 +99,7 @@ const linkedScenario = async (prog: DataflowProgram, files: readonly AutoProofFi
   for (const call of scenario.calls) if (!paths.has(call.file)) throw new TypeError("A scenario call must enter original source")
   if (modules.length) {
     const linked = await getOrCreateDataflowProgram(ts, sources)
+    await validateBindings(linked, sources, modules, bindings)
     for (const model of modules) {
       const source = linked.getSourceFile(model.path)
       if (!source || !ts.isExternalModule(source) || linked.program.getSyntacticDiagnostics(source).length)

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { runAutoProofs, type BranchCase } from "../src/verify/auto-proof"
+import type { BranchImport } from "../src/verify"
 import { replayBranchInputs } from "../src/verify/auto-proof/float-replay"
 import { createHash } from "node:crypto"
 
@@ -83,6 +84,45 @@ test("a scenario cannot overwrite a real module or substitute it twice", async (
   for (const modules of [[{ ...spec.modules[0]!, specifier: "./append" }], [...spec.modules, ...spec.modules]]) {
     await expect(runAutoProofs(sources, { ...options, branchScenario: { ...spec, modules } })).rejects.toThrow("unresolved import")
   }
+})
+
+test("an import model grants access per source file, including siblings in the same directory", async () => {
+  const other = "src/other.ts"
+  const files = [
+    { path, code: 'import {other} from "./other"\nimport {score} from "pkg"\nexport function load(x:number){ if(other(score(x)))return 1; return 2 }' },
+    { path: other, code: 'import {score as transform} from "pkg"; export function other(v:number){ return transform(v)>0 }' },
+  ]
+  const binding = { specifier: "pkg", importers: [path], code: "export const score=(x:number)=>x" }
+  const run = (modules: readonly BranchImport[]) =>
+    runAutoProofs(files, {
+      ...options,
+      explainBranches: new Set([path + ":3"]),
+      branchScenario: { label: "scoped", modules, calls: [1, -1].map((x) => ({ file: path, exportName: "load", args: [x] })) },
+    })
+  const single = await run([binding])
+  expect(single.branchScenario?.proved).toEqual([])
+  for (const trace of single.branchScenario!.traces) {
+    expect(trace.completion).toBe("inconclusive")
+    expect(trace.incomplete.map((site) => site.arm)).toEqual(["then", "else"])
+    expect(trace.incomplete[0]!.reason).toContain(other)
+  }
+  const shared = await run([{ ...binding, importers: [path, other] }])
+  const split = await run([binding, { ...binding, importers: [other], code: "export const score=(x:number)=>-x" }])
+  for (const result of [shared, split]) {
+    expect(result.branchScenario?.proved).toEqual([expect.objectContaining({ ruleId: rule, subject: path + ":3", level: "static-ir-proved" })])
+    expect(result.proved).toEqual(single.proved)
+    expect(result.findings).toEqual(single.findings)
+    expect(result.branches).toEqual(single.branches)
+  }
+  expect(shared.branchScenario?.traces.map((trace) => trace.reached.map((site) => site.arm))).toEqual([["then"], ["else"]])
+  expect(split.branchScenario?.traces.map((trace) => trace.reached.map((site) => site.arm))).toEqual([["else"], ["then"]])
+  expect(shared.branchScenario?.graphDigest).not.toBe(split.branchScenario?.graphDigest)
+})
+
+test("a direct import of a generated model path is outside the listed bindings", async () => {
+  const hash = createHash("sha256").update(model).digest("hex")
+  const leak = { path: "src/sibling.ts", code: `import {extract} from "../__branch_replay__/0-${hash}"; export const extra=extract` }
+  await expect(runAutoProofs([...sources, leak], { ...options, branchScenario: scenario(model) })).rejects.toThrow("outside its declared binding")
 })
 
 test("the invocation digest distinguishes aliases, unread fields and numeric edge values", async () => {
