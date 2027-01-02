@@ -1,3 +1,4 @@
+import { intrinsic } from "./float-object-intrinsics"
 import { demand, observe } from "./float-demand"
 // Lower primitive operations and their safety obligations without erasing JavaScript coercions.
 import { snapshotArray } from "./float-array"
@@ -473,7 +474,8 @@ export const bindKnownGlobals = async (m: FloatModel, e: import("../../lang/ts")
   if (e.text === "NaN") return num(NaN)
   if (e.text === "Infinity") return num(Infinity)
   if (m.replayingInput && (await liveBuiltin(m, e, "Date"))) return value({ kind: "known-object", callable: true })
-  if (["Number", "Object", "Reflect", "Array", "Promise", "Map", "Set", "String", "Boolean", "Function"].includes(e.text)) return value({ kind: "known-object", callable: true })
+  if (e.text === "Object" && (await liveBuiltin(m, e, "Object"))) return intrinsic("Object")
+  if (["Number", "Reflect", "Array", "Promise", "Map", "Set", "String", "Boolean", "Function"].includes(e.text)) return value({ kind: "known-object", callable: true })
   if (["Math", "console", "JSON", "Reflect"].includes(e.text)) return OBJECT
   return undefined
 }

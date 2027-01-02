@@ -17,6 +17,7 @@ import { slotCases } from "./float-slots"
 // Expression evaluation is ordered. Each branch carries its store and short-circuit guard.
 import type { TsExpression } from "../ast-utils"
 import { spreadLiteral } from "./float-spread"
+import { objectProperty } from "./float-object-intrinsics"
 import { readObjectField } from "./float-alias"
 import { assertNonNull, readElement, readIndexed } from "./float-collections"
 import { commonJsBinding, importedCommonJs } from "./float-commonjs"
@@ -117,6 +118,8 @@ export const argumentsOf = async (host: ExprHost, args: readonly TsExpression[],
 const isCast = (ts: FloatModel["ts"], n: TsExpression): boolean => ts.isAsExpression(n) || ts.isTypeAssertionExpression(n) || ts.isSatisfiesExpression(n)
 
 export const getProperty = async (m: FloatModel, s: FlowState, v: Value, name: JsPropertyKey): Promise<Value> => {
+  const native = objectProperty(s, v, name)
+  if (native) return native
   if (v.kind === "string" && name === "length") return num(v.length)
   if (v.kind === "string" && name === Symbol.iterator) return value({ kind: "known-object", callable: true })
   if (v.kind === "ref") {

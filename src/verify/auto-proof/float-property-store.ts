@@ -43,6 +43,7 @@ export const modelField = async (m: FloatModel, s: FlowState, id: number, field:
   } else if (object.external || object.openFields || object.epoch > 0) {
     result = m.unknown(`property ${object.label}.${String(field)}`)
   }
-  s.heap.edit(id).fields.set(field, result)
+  // Reading an absent property must not create a present undefined slot.
+  if (result !== UNDEF) s.heap.edit(id).fields.set(field, result)
   return result
 }

@@ -25,7 +25,7 @@ type Payload =
   | { readonly kind: "promise"; readonly id: number }
   | { readonly kind: "regex"; readonly source: string; readonly flags: string }
   | { readonly kind: "iterator"; readonly length: Term; readonly sample: Value; readonly snapshot?: Value }
-  | { readonly kind: "known-object"; readonly callable?: boolean; readonly symbolMethod?: "for" | "keyFor"; readonly defaultHasInstance?: true; readonly dateTime?: true }
+  | import("./float-object-intrinsics").KnownObject
   | { readonly kind: "opaque"; readonly truth: Term; readonly reason: string }
   | { readonly kind: "nil" }
 
@@ -239,6 +239,7 @@ export const toNumber = (v: Value): Term | undefined => {
 const payloadEq = (a: Value, b: Value, sameValue: boolean): Term | undefined => {
   if (a.kind === "opaque" || b.kind === "opaque") return a === b ? (sameValue ? TRUE : undefined) : undefined
   if (a.kind !== b.kind) return FALSE
+  if (a.kind === "known-object" && b.kind === "known-object" && a.intrinsic && b.intrinsic) return literal(a.intrinsic === b.intrinsic)
   if (a.kind === "number" && b.kind === "number") return term(sameValue ? "same" : "eq", a.scalar, b.scalar)
   if (a.kind === "bool" && b.kind === "bool") return term("same", a.scalar, b.scalar)
   if (a.kind === "string" && b.kind === "string") {
