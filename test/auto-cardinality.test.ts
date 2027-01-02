@@ -74,3 +74,21 @@ test("optional Map keys retain value types, membership and the undefined partiti
   ])
   expect(r.proved).toEqual(["size.ts:1"])
 })
+
+test("a deletion replays on a small aliased map without inventing a rounded post-state", async () => {
+  const code = [
+    'export function erase(a:Map<string,string>,b:Map<string,string>){if(a.has("x")){b.delete("x");return a.get("x")!.trim()}}',
+    'export function keep(a:Map<string,string>,b:Map<string,string>){if(a.has("x")){b.delete("y");return a.get("x")!.trim()}}',
+  ].join("\n")
+  const rule = "ts/unsafe-non-null-assertion"
+  const result = await runAutoProofs([{ path: "delete.ts", code }], { enabledRuleIds: new Set([rule]) })
+  expect(result.findings).toHaveLength(1)
+  expect(result.findings[0]?.counterexample).toContain("b === a")
+  expect(result.findings[0]).toMatchObject({ code: rule, location: "delete.ts:1", level: "smt-proved", severity: "error" })
+  expect(result.findings[0]?.counterexample).not.toContain("after mutation")
+  expect(result.proved).toContainEqual(expect.objectContaining({ ruleId: rule, subject: "delete.ts:2" }))
+  const functions = Function(new Bun.Transpiler({ loader: "ts" }).transformSync(code.replaceAll("export ", "")) + ";return {erase,keep}")()
+  const map = new Map([["x", " saved "]])
+  expect(functions.keep(map, map)).toBe("saved")
+  expect(() => functions.erase(map, map)).toThrow(TypeError)
+})

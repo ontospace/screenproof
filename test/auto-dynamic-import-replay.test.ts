@@ -48,8 +48,27 @@ test("an unloaded or thenable module does not inherit the loaded module's branch
     }
   }
 })
-test("unsupported iterator traversal still records the exact branch guard", async () => {
+test("dense arrays witness both arms of an open iterator without assuming all iterators are arrays", async () => {
   const code = "export function inspect(input:any){for(const key of input){if(key===0)return true}return false}"
+  const result = await runAutoProofs([{ path: file, code }], { explainBranches: true, enabledRuleIds: new Set(["ts/unreachable-or-assertion-fail"]) })
+  expect(result.branches).toEqual(
+    ["then", "else"].map((arm, i) =>
+      expect.objectContaining({
+        location: file + ":1",
+        condition: "key===0",
+        arm,
+        status: "reachable",
+        level: "static-ir-proved",
+        witness: ["inspect([" + i + "])"],
+      })
+    )
+  )
+  const inspect = Function(new Bun.Transpiler({ loader: "ts" }).transformSync(code.replace("export ", "")) + ";return inspect")()
+  expect(inspect([0])).toBe(true)
+  expect(inspect([1])).toBe(false)
+})
+test("unsupported iterator traversal still records the exact branch guard", async () => {
+  const code = "export function inspect(input:any){for(const key of input.items()){if(key===0)return true}return false}"
   const result = await runAutoProofs([{ path: file, code }], { explainBranches: true, enabledRuleIds: new Set(["ts/unreachable-or-assertion-fail"]) })
   expect(result.branches?.map((b) => [b.location, b.condition, b.arm, b.status, b.status === "inconclusive" && b.reason])).toEqual([
     [file + ":1", "key===0", "then", "inconclusive", "iterator protocol is unmodelled"],

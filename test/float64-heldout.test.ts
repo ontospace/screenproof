@@ -186,11 +186,19 @@ describe("Round 1 C soundness and accurate proof levels", () => {
     }
   }, 45_000)
 
-  it("reports concrete pre-search refutations as property-checked, never smt-proved", async () => {
-    const res = await verify(`export function f(x: number): number {\n  //@ ensures \\result == x\n  return x / 49 * 49\n}`, "division.ts")
-    expect(res.status).toBe("sat")
-    const finding = res.findings.find((f) => f.ruleId === "ts/contract-violation")
-    expect(finding?.level).toBe("property-checked")
-    expect(finding?.counterexample).toContain("x = 1")
+  it("credits a sampled refutation to SMT only when the solver confirms the source violation", async () => {
+    const code = `export function f(x: number): number {\n  //@ ensures \\result == x\n  return x / 49 * 49\n}`
+    for (const [z3Path, level] of [
+      [resolve(ROOT, "test", "unavailable-z3"), "property-checked"],
+      [undefined, "smt-proved"],
+    ] as const) {
+      const result = await verifyTsModuleWithBayleaf(code, { filePath: "division.ts", resolveImports: false, timeoutMs: 15_000, ...(z3Path ? { z3Path } : {}) })
+      expect(result.status).toBe("sat")
+      const finding = result.findings.find((f) => f.ruleId === "ts/contract-violation")
+      expect(finding?.level).toBe(level)
+      expect(finding?.counterexample).toBe("x = 1, result = " + String((1 / 49) * 49))
+      expect(result.counterexamples[0]).toMatchObject({ functionName: "f", replayed: true, confirmedObligation: true })
+      expect(result.verifiedFunctions).toEqual([])
+    }
   })
 })

@@ -16,13 +16,19 @@ export interface InputTrial {
 // Try the boundary in each executed numeric comparison, including the
 // nearest integer on either side. The candidate is only a proposal for
 // the next fresh replay. No interval or integrality assumption is made.
-const numbers = function* (name: string): Generator<InputTrial> {
+const numbers = function* (name: string, singleton = false): Generator<InputTrial> {
   const seeds = new Set([0])
   const seen = new Map<TsNode, Set<TsNode>>()
   for (const seed of seeds) {
     yield {
-      call: name + "(" + JSON.stringify(seed) + ")",
-      prepare: async () => [num(seed)],
+      call: name + "(" + JSON.stringify(singleton ? [seed] : seed) + ")",
+      async prepare(m, s) {
+        if (!singleton) return [num(seed)]
+        const vector = m.allocate(s, "array", "input array", { length: literal(1) })
+        if (vector.kind !== "ref") return
+        s.heap.edit(vector.id).fields.set("0", num(seed))
+        return [vector]
+      },
       observe(node, _op, a, b, _result, invocation) {
         const caller = invocation ?? node
         const x = concreteValue(a),
@@ -113,6 +119,13 @@ export const inputTrials = async function* (m: FloatModel, fn: Fn, name: string)
   const required = (p: Parameter) => !p.initializer && !p.questionToken && !p.dotDotDotToken
   const cursor = rest[0] && required(rest[0]) && (await checker.getTypeAtLocation(rest[0])).flags === ts.TypeFlags.Number
   if (rest.slice(cursor ? 1 : 0).some(required)) return
+  // For unknown iterables, a real array can witness a concrete arm even
+  // when no summary exists for a user-defined iteration protocol. Use
+  // the element's comparisons to generate new values in later trials.
+  const open =
+    (!head.type || head.type.kind === ts.SyntaxKind.AnyKeyword || head.type.kind === ts.SyntaxKind.UnknownKeyword) && body.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+  const element = (await checker.isArrayType(body)) ? await checker.getIndexTypeOfType(body, ts.IndexKind.Number) : undefined
+  if (!cursor && (open || (element && (await checker.isTypeAssignableTo(await checker.getNumberType(), element))))) yield* numbers(name, true)
   if (await checker.isTypeAssignableTo(await checker.getStringType(), body)) {
     const search = new TextInputs()
     for (const text of search.cases) {

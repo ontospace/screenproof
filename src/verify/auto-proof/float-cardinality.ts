@@ -43,8 +43,12 @@ export const updateCount = (m: FloatModel, s: FlowState, o: ObjectState, present
   const safe = term("safe", n)
   let next = delta
   if (constOf(safe) !== true) {
-    const large = count(m, s, o.label + " after mutation", false)
-    s.domains.push(any([safe, all([term(insert ? "ge" : "le", large, n), term("ge", large, literal(Number.MAX_SAFE_INTEGER))])]))
+    // The rounded count exists only on the inexact branch. Keep its
+    // whole domain there. A small concrete Map needs no invented heap
+    // value to replay a deletion through an alias.
+    const large = m.fresh(o.label + " after mutation.size", "Float64", false)
+    const rounded = all([term("integer", large), term("ge", large, literal(Number.MAX_SAFE_INTEGER)), term(insert ? "ge" : "le", large, n)])
+    s.domains.push(any([not(changes), safe, rounded]))
     next = choose(safe, delta, large)
   }
   o.cardinality = choose(changes, next, n)
