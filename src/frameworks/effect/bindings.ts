@@ -47,23 +47,40 @@ export const createEffectBindings = (program: DataflowProgram): EffectBindings =
     const d = await declaration(node)
     return d === undefined || d.getSourceFile() !== node.getSourceFile() || !ts.isVariableDeclaration(d) || d.end <= node.pos
   }
+  const importPathOf = (d: Node | undefined): string | undefined => {
+    if (d === undefined) return undefined
+    if (ts.isImportSpecifier(d) && !d.isTypeOnly && !isTypeOnlyImport(d.parent.parent)) {
+      const module = moduleName(d)
+      return module !== undefined ? baseOfImport(module, (d.propertyName ?? d.name).text) : undefined
+    }
+    if (ts.isNamespaceImport(d) || (ts.isImportClause(d) && !isTypeOnlyImport(d))) {
+      if (ts.isNamespaceImport(d) && isTypeOnlyImport(d.parent)) return undefined
+      const module = moduleName(d)
+      return module !== undefined ? baseOfImport(module) : undefined
+    }
+    return undefined
+  }
   const pathOf = async (expression: Expression | undefined, seen: Set<Node>): Promise<string | undefined> => {
     if (expression === undefined) return undefined
     const expr = unwrapExpr(ts, expression)
     if (seen.has(expr)) return undefined
     seen.add(expr)
     if (ts.isIdentifier(expr)) {
+      if (!(await declaredBeforeUse(expr))) return undefined
+      // Inspect the unaliased local symbol before `program.symbolOf` follows
+      // workspace imports into `packages/effect/src/Effect.ts` (SourceFile).
+      const localSym = await checker.getSymbolAtLocation(expr)
+      const localDecl = localSym?.valueDeclaration ?? localSym?.declarations?.[0]
+      const localPath = importPathOf(localDecl)
+      if (localPath !== undefined) return localPath
+      if (localDecl !== undefined && (ts.isImportSpecifier(localDecl) || ts.isNamespaceImport(localDecl) || ts.isImportClause(localDecl))) {
+        const mod = moduleName(localDecl)
+        if (mod !== undefined && isEffectModule(mod)) return undefined
+      }
       const d = await declaration(expr)
-      if (d === undefined || !(await declaredBeforeUse(expr))) return undefined
-      if (ts.isImportSpecifier(d) && !d.isTypeOnly && !isTypeOnlyImport(d.parent.parent)) {
-        const module = moduleName(d)
-        return module !== undefined ? baseOfImport(module, (d.propertyName ?? d.name).text) : undefined
-      }
-      if (ts.isNamespaceImport(d) || (ts.isImportClause(d) && !isTypeOnlyImport(d))) {
-        if (ts.isNamespaceImport(d) && isTypeOnlyImport(d.parent)) return undefined
-        const module = moduleName(d)
-        return module !== undefined ? baseOfImport(module) : undefined
-      }
+      if (d === undefined) return undefined
+      const resolvedPath = importPathOf(d)
+      if (resolvedPath !== undefined) return resolvedPath
       if (ts.isBindingElement(d) && ts.isIdentifier(d.name!) && !d.dotDotDotToken && d.initializer === undefined && ts.isVariableDeclaration(d.parent.parent)) {
         const n = d.propertyName ?? d.name!
         const key = ts.isIdentifier(n) || ts.isStringLiteral(n) ? n.text : undefined

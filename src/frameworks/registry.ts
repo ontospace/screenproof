@@ -171,7 +171,7 @@ const discoverWorkspaceManifests = (
 }
 
 /** Populate `FrameworkSourceFile.imports` once per project run using the unified snapshot + optional `.git`-bounded workspace reader. */
-const attachFrameworkImports = async (
+export const attachFrameworkImports = async (
   ctx: FrameworkVerifyContext,
   ts: TsModule | undefined
 ): Promise<{ readonly ctx: FrameworkVerifyContext; readonly boundaries: readonly TrustBoundaryItem[] }> => {

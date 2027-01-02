@@ -4,8 +4,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createWorkspaceContextReader, detectProjectFeatures } from "../src/bin/fs-scan"
 import { getFrameworkPlugin, registerFrameworkPlugin, runFrameworkPlugins, unregisterFrameworkPlugin } from "../src/frameworks/index"
+import { reactFrameworkPlugin } from "../src/frameworks/react/plugin"
 import type { FrameworkSourceFile } from "../src/frameworks/types"
 import { loadTypeScript } from "../src/verify/ast-utils"
+import { runAutoExtractAudit } from "../src/verify/auto-extract-audit"
+import { runAutoProofs } from "../src/verify/auto-proof"
 import { collectImportedProjectFiles } from "../src/verify/auth-guard-imports"
 import { projectInputs, projectPaths, resolveProjectModules, runtimeImport } from "../src/verify/ts-dataflow"
 
@@ -531,5 +534,252 @@ describe("end-to-end plugin integration with externalWorkspaceFiles and #imports
     })
     expect(out.findings.filter((f) => f.code === "http/ssrf-url-bypass" && f.severity === "error")).toEqual([])
     expect(out.trustBoundary.some((b) => b.surface === "module-resolver:imports:packages/sync-server/src/util/ssrf.ts")).toBe(true)
+  })
+
+  test("runAutoProofs resolves #imports via shared ts-dataflow/project-binding (paired safe vs buggy)", async () => {
+    const files = [
+      {
+        path: "src/math/divisor.ts",
+        code: `export const safeDenom = (x: number) => (x === 0 ? 1 : x)\nexport const badDenom = (x: number) => x\n`,
+      },
+      {
+        path: "src/entry.ts",
+        code: [
+          `import { safeDenom, badDenom } from "#math/divisor"`,
+          `export const safeDiv = (n: number, d: number) => n / safeDenom(d)`,
+          `export const badDiv = (n: number, d: number) => n / badDenom(d)`,
+        ].join("\n"),
+      },
+    ]
+    const meta: Record<string, string> = {
+      "package.json": JSON.stringify({ imports: { "#math/*": "./src/math/*.ts" } }),
+      ...Object.fromEntries(files.map((f) => [f.path, f.code])),
+    }
+    const res = await runAutoProofs(files, {
+      onlyFiles: new Set(["src/entry.ts"]),
+      enabledRuleIds: new Set(["ts/div-by-zero"]),
+      project: { readFile: makeMapReader(meta) },
+    })
+    const errors = res.findings.filter((f) => f.code === "ts/div-by-zero" && f.severity === "error")
+    expect(errors.length).toBe(1)
+    expect(errors[0]!.location).toBe("src/entry.ts:3")
+    expect(errors[0]!.level).toBe("smt-proved")
+    expect(errors[0]!.counterexample).toBe("d = 0, divisor = 0")
+    expect(res.proved.some((p) => p.ruleId === "ts/div-by-zero" && p.subject === "src/entry.ts:2" && p.level === "smt-proved")).toBe(true)
+    expect(res.trustBoundary.some((b) => b.surface === "auto-proof:imports@src/entry.ts")).toBe(true)
+  })
+
+  test("reactFrameworkPlugin reuses pre-populated f.imports without calling project.readFile, and falls back when missing", async () => {
+    let readCalls = 0
+    const files = [
+      {
+        path: "src/App.tsx",
+        code: `import { Child } from "#ui/Child"\nexport const App = () => <Child />\n`,
+        imports: new Map([["#ui/Child", "src/ui/Child.tsx"]]),
+      },
+      {
+        path: "src/ui/Child.tsx",
+        code: `export const Child = () => <div />\n`,
+        imports: new Map<string, string>(),
+      },
+    ]
+    await reactFrameworkPlugin.verify({
+      project: {
+        rootDir: ".",
+        files: files.map((f) => f.path),
+        readFile: () => {
+          readCalls++
+          return undefined
+        },
+      },
+      codeFiles: [],
+      tsxFiles: files,
+      allProjectPaths: files.map((f) => f.path),
+      enabledRuleIds: new Set(["deep/react/hook-order"]),
+    })
+    expect(readCalls).toBe(0)
+
+    let fallbackReadCalls = 0
+    const unpopulated = files.map((f) => ({ path: f.path, code: f.code }))
+    await reactFrameworkPlugin.verify({
+      project: {
+        rootDir: ".",
+        files: unpopulated.map((f) => f.path),
+        readFile: () => {
+          fallbackReadCalls++
+          return undefined
+        },
+      },
+      codeFiles: [],
+      tsxFiles: unpopulated,
+      allProjectPaths: unpopulated.map((f) => f.path),
+      enabledRuleIds: new Set(["deep/react/hook-order"]),
+    })
+    expect(fallbackReadCalls).toBeGreaterThan(0)
+  })
+
+  test("runAutoExtractAudit (CLI path) attaches imports and externalWorkspaceFiles once and omits boundaries when no plugin matches", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "sp-cli-resolver-"))
+    try {
+      const appDir = join(repo, "packages/app")
+      const errDir = join(repo, "packages/errors")
+      mkdirSync(join(repo, ".git"), { recursive: true })
+      mkdirSync(join(appDir, "src"), { recursive: true })
+      mkdirSync(join(errDir, "src"), { recursive: true })
+      writeFileSync(join(repo, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "mono", private: true }))
+      writeFileSync(join(errDir, "package.json"), JSON.stringify({ name: "@acme/errors", version: "1.0.0", exports: { "./*": "./src/*.ts" } }))
+      writeFileSync(join(errDir, "src/ApiError.ts"), `import { Data } from "effect"\nexport class ApiError extends Data.TaggedError("ApiError")<{ readonly status: number }> {}\n`)
+      writeFileSync(join(appDir, "package.json"), JSON.stringify({ name: "@acme/app", version: "1.0.0", dependencies: { "@acme/errors": "workspace:^", effect: "^4.0.0" } }))
+      const entryCode = [
+        `import { Effect } from "effect"`,
+        `import { ApiError } from "@acme/errors/ApiError"`,
+        `export const apiRun = Effect.runPromise(Effect.fail(new ApiError({ status: 500 })))`,
+      ].join("\n")
+      writeFileSync(join(appDir, "src/run.ts"), entryCode)
+      const sharedCache = new Map()
+      const out = await runAutoExtractAudit({
+        project: {
+          rootDir: appDir,
+          files: ["src/run.ts"],
+          frameworks: ["effect"],
+          readFile: (p) => (existsSync(join(appDir, p)) ? readFileSync(join(appDir, p), "utf8") : undefined),
+        },
+        enabledRuleIds: new Set(["screenproof/effect-kernel-pipeline-effect"]),
+        astCache: sharedCache,
+        onlyFiles: new Set(["src/run.ts"]),
+      })
+      const apiErrBoundaries = out.trustBoundary.filter((b) => b.surface === "module-resolver:workspace:packages/errors/src/ApiError.ts")
+      expect(apiErrBoundaries.length).toBe(1)
+      expect(out.trustBoundary.some((b) => b.surface === "module-resolver:workspace:ancestor-metadata")).toBe(true)
+      expect(out.findings.some((f) => f.message === "Typed failure ApiError escapes the Effect.")).toBe(true)
+
+      // Zero matching framework plugins must emit zero module-resolver boundaries.
+      const plainCode = `export const x = 42\n`
+      writeFileSync(join(appDir, "src/plain.ts"), plainCode)
+      const noneOut = await runAutoExtractAudit({
+        project: {
+          rootDir: appDir,
+          files: ["src/plain.ts"],
+          readFile: (p) => (existsSync(join(appDir, p)) ? readFileSync(join(appDir, p), "utf8") : undefined),
+        },
+        enabledRuleIds: new Set(["screenproof/effect-kernel-pipeline-effect"]),
+        astCache: new Map(),
+      })
+      expect(noneOut.trustBoundary.filter((b) => b.surface.startsWith("module-resolver:"))).toEqual([])
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("effectFrameworkPlugin keeps recognizing Effect.fail/runPromise when packages/effect/src/Effect.ts and CryptoError.ts are loaded via externalWorkspaceFiles", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "sp-effect-ext-src-"))
+    try {
+      const appDir = join(repo, "packages/app")
+      const effDir = join(repo, "packages/effect")
+      mkdirSync(join(repo, ".git"), { recursive: true })
+      mkdirSync(join(appDir, "src"), { recursive: true })
+      mkdirSync(join(effDir, "src/crypto"), { recursive: true })
+      writeFileSync(join(repo, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "mono", private: true }))
+      writeFileSync(join(effDir, "package.json"), JSON.stringify({ name: "effect", version: "4.2.3", exports: { "./*": "./src/*.ts" } }))
+      writeFileSync(
+        join(effDir, "src/Effect.ts"),
+        `export const fail = <E>(error: E) => ({ _tag: "Fail" as const, error })\nexport const runPromise = async <A>(effect: A) => effect\n`
+      )
+      writeFileSync(
+        join(effDir, "src/crypto/CryptoError.ts"),
+        `export class CryptoError { readonly _tag = "CryptoError" as const; constructor(readonly init: { readonly reason: string }) {} }\n`
+      )
+      writeFileSync(join(appDir, "package.json"), JSON.stringify({ name: "@acme/app", version: "1.0.0", dependencies: { effect: "workspace:^" } }))
+      const entryCode = [
+        `import * as Eff from "effect/Effect"`,
+        `import * as CryptoError from "effect/crypto/CryptoError"`,
+        `export const taggedRun = Eff.runPromise(Eff.fail(new CryptoError.CryptoError({ reason: "bad" })))`,
+        `export const untaggedFail = (msg: string) => Eff.fail(new Error(msg))`,
+        `export const typeOnlyCheck = async () => {`,
+        `  return 1`,
+        `}`,
+      ].join("\n")
+      writeFileSync(join(appDir, "src/run.ts"), entryCode)
+      const out = await runAutoExtractAudit({
+        project: {
+          rootDir: appDir,
+          files: ["src/run.ts"],
+          frameworks: ["effect"],
+          readFile: (p) => (existsSync(join(appDir, p)) ? readFileSync(join(appDir, p), "utf8") : undefined),
+        },
+        enabledRuleIds: new Set(["screenproof/effect-kernel-pipeline-effect"]),
+        astCache: new Map(),
+        onlyFiles: new Set(["src/run.ts"]),
+      })
+      expect(out.trustBoundary.some((b) => b.surface === "module-resolver:workspace:packages/effect/src/Effect.ts")).toBe(true)
+      expect(out.trustBoundary.some((b) => b.surface === "module-resolver:workspace:packages/effect/src/crypto/CryptoError.ts")).toBe(true)
+      expect(out.findings.some((f) => f.message.includes("CryptoError.CryptoError is unavailable"))).toBe(false)
+      expect(
+        out.findings.some(
+          (f) => f.meta?.subject === "taggedRun" && f.severity === "error" && f.level === "bounded-model-checked" && f.message === "Typed failure CryptoError escapes the Effect."
+        )
+      ).toBe(true)
+      expect(
+        out.findings.some(
+          (f) =>
+            f.meta?.subject === "untaggedFail" &&
+            f.severity === "error" &&
+            f.level === "bounded-model-checked" &&
+            f.message === "Typed failure (untagged failure) escapes the Effect."
+        )
+      ).toBe(true)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("sibling workspace class extending an unresolved relative import reports inconclusive instead of false (untagged failure)", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "sp-effect-rel-base-"))
+    try {
+      const appDir = join(repo, "packages/app")
+      const effDir = join(repo, "packages/effect")
+      mkdirSync(join(repo, ".git"), { recursive: true })
+      mkdirSync(join(appDir, "src"), { recursive: true })
+      mkdirSync(join(effDir, "src/crypto"), { recursive: true })
+      writeFileSync(join(repo, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "mono", private: true }))
+      writeFileSync(join(effDir, "package.json"), JSON.stringify({ name: "effect", version: "4.2.3", exports: { "./*": "./src/*.ts" } }))
+      writeFileSync(
+        join(effDir, "src/Effect.ts"),
+        `export const fail = <E>(error: E) => ({ _tag: "Fail" as const, error })\nexport const runPromise = async <A>(effect: A) => effect\n`
+      )
+      writeFileSync(
+        join(effDir, "src/crypto/CryptoError.ts"),
+        [`import * as Data from "../Data.ts"`, `export class RelTagged extends Data.TaggedError("RelTagged")<{}> {}`, `export class PlainErr extends Error {}`].join("\n")
+      )
+      writeFileSync(join(appDir, "package.json"), JSON.stringify({ name: "@acme/app", version: "1.0.0", dependencies: { effect: "workspace:^" } }))
+      const entryCode = [
+        `import * as Eff from "effect/Effect"`,
+        `import * as CryptoError from "effect/crypto/CryptoError"`,
+        `export const relHelper = (_x: string) => Eff.fail(new CryptoError.RelTagged({}))`,
+        `export const plainHelper = (_x: string) => Eff.fail(new CryptoError.PlainErr("boom"))`,
+      ].join("\n")
+      writeFileSync(join(appDir, "src/run.ts"), entryCode)
+      const out = await runAutoExtractAudit({
+        project: {
+          rootDir: appDir,
+          files: ["src/run.ts"],
+          frameworks: ["effect"],
+          readFile: (p) => (existsSync(join(appDir, p)) ? readFileSync(join(appDir, p), "utf8") : undefined),
+        },
+        enabledRuleIds: new Set(["screenproof/effect-kernel-pipeline-effect"]),
+        astCache: new Map(),
+        onlyFiles: new Set(["src/run.ts"]),
+      })
+      expect(out.findings.some((f) => f.meta?.subject === "relHelper" && f.severity === "error")).toBe(false)
+      expect(out.findings.some((f) => f.severity === "inconclusive" && f.message.includes("is unavailable to resolve _tag"))).toBe(true)
+      expect(out.findings.some((f) => f.meta?.subject === "plainHelper" && f.severity === "error" && f.message === "Typed failure (untagged failure) escapes the Effect.")).toBe(
+        true
+      )
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   })
 })

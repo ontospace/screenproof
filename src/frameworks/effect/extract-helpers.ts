@@ -185,6 +185,32 @@ export const declaredEffectErrorTag = async (ctx: ExtractCtx, fn: FunctionLikeDe
   return await tagFromType(ctx, errorType)
 }
 
+const hasUnresolvedImportedBase = async (ctx: ExtractCtx, decl: Node | undefined): Promise<boolean> => {
+  const { ts } = ctx.bindings.program
+  if (decl === undefined || (!ts.isClassDeclaration(decl) && !ts.isClassExpression(decl))) return false
+  for (const heritage of decl.heritageClauses ?? []) {
+    if (heritage.token !== ts.SyntaxKind.ExtendsKeyword) continue
+    for (const typeNode of heritage.types) {
+      let cur: Node = heritageExpression(typeNode)
+      while (
+        ts.isCallExpression(cur) ||
+        ts.isPropertyAccessExpression(cur) ||
+        ts.isElementAccessExpression(cur) ||
+        ts.isParenthesizedExpression(cur) ||
+        ts.isNonNullExpression(cur) ||
+        ts.isAsExpression(cur)
+      ) {
+        cur = cur.expression
+      }
+      if (!ts.isIdentifier(cur)) continue
+      const baseSym = await ctx.bindings.program.symbolOf(cur)
+      const baseDecl = baseSym?.valueDeclaration ?? baseSym?.declarations?.[0]
+      if (baseDecl !== undefined && (ts.isImportSpecifier(baseDecl) || ts.isNamespaceImport(baseDecl) || ts.isImportClause(baseDecl))) return true
+    }
+  }
+  return false
+}
+
 export const resolveErrorTag = async (ctx: ExtractCtx, expression: Expression | undefined): Promise<ErrorTagInfo> => {
   const value = (await ctx.bindings.props(expression))?.get("_tag")
   if (value !== undefined && !ctx.bindings.program.ts.isMethodDeclaration(value)) {
@@ -207,6 +233,10 @@ export const resolveErrorTag = async (ctx: ExtractCtx, expression: Expression | 
     if (ctorPath !== undefined) {
       return ctx.returnErrorTag !== undefined ? { tag: ctx.returnErrorTag } : { unresolvedExternalError: ctorPath }
     }
+  }
+  if (await hasUnresolvedImportedBase(ctx, decl)) {
+    const ctorName = (await ctx.bindings.path(expr.expression)) ?? expr.expression.getText()
+    return ctx.returnErrorTag !== undefined ? { tag: ctx.returnErrorTag } : { unresolvedExternalError: ctorName }
   }
   return {}
 }

@@ -5,6 +5,7 @@ import { parseSource } from "../src/lang/ts/client"
 import { extractHttpAstObligations } from "../src/frameworks/http/extract"
 import { extractHttpGuardObligations } from "../src/frameworks/http/guards"
 import { buildSsrfSmt, extractSmtModelVar } from "../src/frameworks/http/guards-smt"
+import { verifyUrlIpGuardHelper } from "../src/frameworks/http/ssrf-ip-guard"
 import { httpFrameworkPlugin } from "../src/frameworks/http/plugin"
 import { collectRegisteredRoutes } from "../src/frameworks/http/registrations"
 import { validateSsrfWitness } from "../src/frameworks/http/witness-replay"
@@ -239,6 +240,67 @@ app.post("/claim", async (req, res) => {
       expect(obs.length, label).toBe(1)
       expect(obs[0]!.safe, label).toBe(false)
     }
+  })
+
+  test("1D. verifyUrlIpGuardHelper stays sound (returns false) for dynamic config-derived allowedNetworks", async () => {
+    const ssrfLib = `
+import dns from "dns"
+import { promisify } from "util"
+import ipaddr from "ipaddr.js"
+const dnsLookup = promisify(dns.lookup)
+const NAT64_PREFIX = ipaddr.IPv6.parseCIDR("64:ff9b::/96")
+const PRIVATE_IP_RANGES = ["private", "loopback", "uniqueLocal", "carrierGradeNat"]
+export function isBlockedIp(address: string, { allowPrivateNetwork = false, allowedNetworks = [] }: { allowPrivateNetwork?: boolean; allowedNetworks?: string[] } = {}): boolean {
+  if (!ipaddr.isValid(address)) return false
+  const parsed = ipaddr.process(address)
+  if (parsed instanceof ipaddr.IPv6 && parsed.match(NAT64_PREFIX)) {
+    return ipaddr.fromByteArray(parsed.toByteArray().slice(12)).range() !== "unicast"
+  }
+  const range = parsed.range()
+  return range !== "unicast" && !(PRIVATE_IP_RANGES.includes(range) && (allowPrivateNetwork || allowedNetworks.some((n) => n === address)))
+}
+export async function assertUrlAllowed(targetUrl: string, options: { allowPrivateNetwork?: boolean; allowedNetworks?: string[] } = {}): Promise<void> {
+  let url: URL
+  try { url = new URL(targetUrl) } catch { throw new Error("Invalid URL") }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Blocked protocol")
+  const hostname = url.hostname.replace(/^\\[|\\]$/g, "")
+  if (ipaddr.isValid(hostname)) {
+    if (isBlockedIp(hostname, options)) throw new Error("Blocked IP")
+    return
+  }
+  let addresses: { address: string }[]
+  try { addresses = await dnsLookup(hostname, { all: true }) } catch { throw new Error("DNS failed") }
+  if (addresses.length === 0) throw new Error("Empty DNS")
+  for (const { address } of addresses) {
+    if (isBlockedIp(address, options)) throw new Error("Blocked DNS IP")
+  }
+}
+`
+    const caller = `
+import { assertUrlAllowed } from "./ssrf"
+declare const config: { get(key: string): string[] }
+const networkOptions = { allowedNetworks: config.get("simplefinAllowedNetworks") }
+export async function claim(u: string) {
+  await assertUrlAllowed(u, networkOptions)
+}
+`
+    const prog = await getOrCreateDataflowProgram(ts, [
+      { path: "src/util/ssrf.ts", code: ssrfLib },
+      { path: "src/app-simplefin.ts", code: caller },
+    ])
+    const ssrfSf = prog.getSourceFile("src/util/ssrf.ts")!
+    const fn = ssrfSf.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === "assertUrlAllowed")!
+    const paramId = (await prog.symbolId(fn.parameters[0]!.name as ts.Identifier))!
+    const callerSf = prog.getSourceFile("src/app-simplefin.ts")!
+    let optArg: ts.Expression | undefined
+    const visit = (n: ts.Node) => {
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "assertUrlAllowed") optArg = n.arguments[1]
+      ts.forEachChild(n, visit)
+    }
+    visit(callerSf)
+    expect(optArg).toBeDefined()
+    expect(await verifyUrlIpGuardHelper(prog, fn, paramId, optArg)).toBe(false)
+    expect(await verifyUrlIpGuardHelper(prog, fn, paramId, undefined)).toBe(false)
   })
 })
 

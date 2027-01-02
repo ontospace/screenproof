@@ -17,9 +17,14 @@ const readCachedAst = (astCache: import("../../verify/ast-utils").SharedAstCache
 const attachCachedSourceFile = (
   f: FrameworkSourceFile,
   astCache: import("../../verify/ast-utils").SharedAstCache | undefined
-): { readonly path: string; readonly code: string; readonly sourceFile?: import("../../lang/ts").SourceFile } => {
+): { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string>; readonly sourceFile?: import("../../lang/ts").SourceFile } => {
   const cached = f.sourceFile ?? readCachedAst(astCache, f.path)
-  return cached !== undefined ? { path: f.path, code: f.code, sourceFile: cached } : { path: f.path, code: f.code }
+  return {
+    path: f.path,
+    code: f.code,
+    ...(f.imports !== undefined ? { imports: f.imports } : {}),
+    ...(cached !== undefined ? { sourceFile: cached } : {}),
+  }
 }
 
 const makeReactDeepOpts = (ctx: InternalFrameworkVerifyContext) => ({
@@ -39,7 +44,8 @@ const verifyReact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
   const modules = new Map([...ctx.codeFiles, ...ctx.tsxFiles].map((f) => [f.path, f]))
   const parsed = [...modules.values()].map((f) => attachCachedSourceFile(f, ctx.astCache))
   const ts = await loadTypeScript()
-  const files = ctx.project && ts ? await projectPaths(ts, parsed, ctx.project.readFile, ctx.astCache) : parsed
+  const needsPaths = ctx.project !== undefined && ts !== undefined && parsed.some((f) => f.imports === undefined)
+  const files = needsPaths ? await projectPaths(ts, parsed, ctx.project!.readFile, ctx.astCache) : parsed
   const rep = await verifyReactTreeDeep(files, makeReactDeepOpts(ctx))
   const findings: ReceiptFinding[] = rep.findings
     .filter((f) => selected(ctx, "deep/react/" + f.code) && inScope(f.file, ctx.onlyFiles))
