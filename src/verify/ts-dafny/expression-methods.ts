@@ -2,6 +2,7 @@ import { resolveTypeAlias } from "./lower-type-aliases"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import { pureBody } from "./reference-calls"
 import type { IrExpr, IrFunction, IrStmt, IrType, IrTypeDecl } from "./types"
+import { UTF16_RETURN_TYPES } from "./utf16-model"
 
 /** A total, unconditional result equality supplies a candidate function
  * definition for a scalar loop or switch. Dafny must prove the function
@@ -131,7 +132,15 @@ export const lowerExpressionMethods = (functions: readonly IrFunction[], fresh: 
     if (e.kind === "unop" && e.op === "!") return { ...e, expr: nested(e.expr, out) }
     if (e.kind !== "call") return e
     const fn = byName.get(e.name)
-    if (!fn || fn.hasReferenceModel || fn.resultIdentity || fn.postStateOutputs?.length || !scalar(fn.returnType) || fn.params.some((p) => !scalar(p.type))) return e
+    // UTF-16 operations consume their operands eagerly. A method used to
+    // compute an endpoint can sit inside an index conversion as well as
+    // inside the string operation itself.
+    if (
+      fn
+        ? fn.hasReferenceModel || fn.resultIdentity || fn.postStateOutputs?.length || !scalar(fn.returnType) || fn.params.some((p) => !scalar(p.type))
+        : !Object.hasOwn(UTF16_RETURN_TYPES, e.name)
+    )
+      return e
     // Only scalar inputs cross this boundary. Bind earlier expressions
     // before later calls so that preconditions are checked in source order.
     const inputs = e.args.map((arg) => {
@@ -146,7 +155,7 @@ export const lowerExpressionMethods = (functions: readonly IrFunction[], fresh: 
       return { kind: "var" as const, name }
     })
     const call = { ...e, args }
-    if (standalone || !fn.isMethod || fn.byMethod) return call
+    if (standalone || !fn?.isMethod || fn.byMethod) return call
     const type = resolveTypeAlias(fn.returnType, decls)
     const name = fresh(type.kind === "prim" && type.name === "bool" ? "spPredicate" : "spValue")
     out.push({ kind: "varDecl", name, type, mutable: false, init: call })

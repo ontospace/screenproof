@@ -1,6 +1,19 @@
 import { childrenOf } from "./ir-children"
 import type { IrExpr } from "./types"
 
+// The right operand of an implication can already be under a positive
+// presence test for exactly this immutable sequence and binder. Preserve
+// that test in the original clause. Its separate VC, P && Q ==> P,
+// would repeat once per short-circuit branch of an element refinement.
+const guardedSlot = (guard: IrExpr, slot: Extract<IrExpr, { kind: "index" }>): boolean => {
+  if (guard.kind === "binop" && guard.op === "&&") return guardedSlot(guard.left, slot) || guardedSlot(guard.right, slot)
+  if (guard.kind !== "isVariant" || guard.ctorName !== "Some" || guard.target.kind !== "index") return false
+  const sameVariable = (a: IrExpr, b: IrExpr) => a.kind === "var" && b.kind === "var" && a.name === b.name
+  const sequence = guard.target.target
+  const sameSequence = sameVariable(sequence, slot.target) || (sequence.kind === "result" && slot.target.kind === "result")
+  return sameSequence && sameVariable(guard.target.index, slot.index)
+}
+
 /** A quantified dereference needs a presence proof even when the array is a
  * local accumulator. Emit that proof before the property that uses it, under
  * the same domain and short-circuit guards. The verifier checks each new
@@ -14,6 +27,7 @@ export const withSlotObligations = (clauses: readonly IrExpr[]): IrExpr[] =>
     const inspect = (expr: IrExpr, guard: IrExpr) => {
       if (expr.kind === "field" && expr.unwrapOption && expr.target.kind === "index") {
         const slot = expr.target
+        if (guardedSlot(guard, slot)) return
         const key = JSON.stringify([slot, guard])
         if (!seen.has(key)) {
           seen.add(key)
