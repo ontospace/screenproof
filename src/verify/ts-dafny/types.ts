@@ -330,7 +330,7 @@ export interface IrModule {
 
 export interface EmitDafnyResult {
   readonly dfySource: string
-  readonly frameDependency?: { readonly root: string; readonly source: string }
+  readonly frameDependency?: { readonly checks: readonly string[]; readonly source: string }
   readonly frameMembers?: ReadonlySet<string>
   readonly memberMap: ReadonlyMap<
     string,

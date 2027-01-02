@@ -128,7 +128,7 @@ const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, 
   return [...Array.from(requires, (r) => `    requires ${r}`), ...Array.from(ensures, (e) => `    ensures ${e}`)]
 }
 
-export const extractFrames = (mod: IrModule, reserved: Set<string>, declarations: string[], members: Set<string>) => {
+export const extractFrames = (mod: IrModule, reserved: Set<string>, methods: Map<string, string>) => {
   let serial = 0
   const checked = new Map<string, string>()
   return (block: Block, ctx: EmitCtx, render: Render, statements: Statements): string | undefined => {
@@ -166,23 +166,30 @@ export const extractFrames = (mod: IrModule, reserved: Set<string>, declarations
     if (!name) {
       name = fresh("SpCheckedFrame" + ++serial)
       checked.set(signature, name)
-      members.add(name)
       reserved.add(name)
-      declarations.push(`  method ${name}${signature}`)
+      methods.set(name, `  method ${name}${signature}`)
     }
     if (ctx.varTypes.has(name)) return undefined
     return `${bound.lhs} := ${name}(${bound.args});`
   }
 }
 
-// A single caller may depend on several checked method bodies. The first
-// program contains every emitted declaration except that caller. The second
-// checks the caller against those same declarations in the original program.
-// Keep the whole-program path for any other layout.
-export const frameProofParts = (prefix: readonly string[], body: readonly string[], roots: ReadonlyMap<string, readonly [number, number]>, members?: ReadonlySet<string>) => {
-  if (!members?.size) return {}
-  if (roots.size !== 1) return { frameMembers: members }
+// The generated methods form the suffix of the program. Check every
+// ordinary dependency together, then each method and the original caller
+// in the complete program. Only the caller can use these fresh methods.
+export const frameProofParts = (
+  prefix: readonly string[],
+  body: readonly string[],
+  roots: ReadonlyMap<string, readonly [number, number]>,
+  methods?: ReadonlyMap<string, string>
+) => {
+  if (!methods?.size) return {}
+  const frameMembers = new Set(methods.keys())
+  const startMethods = body.length - methods.size
+  if (roots.size !== 1 || ![...methods.values()].every((code, i) => code === body[startMethods + i])) return { frameMembers }
   const [root, [start, end]] = [...roots][0]!
-  const source = [...prefix, ...body.slice(0, start), ...body.slice(end), "}", ""].join("\n")
-  return { frameMembers: members, frameDependency: { root, source } }
+  const source = [...prefix, ...body.slice(0, start), ...body.slice(end, startMethods), "}", ""].join("\n")
+  const scope = root.slice(0, root.lastIndexOf(".") + 1)
+  const checks = [...Array.from(frameMembers, (name) => scope + name), root]
+  return { frameMembers, frameDependency: { checks, source } }
 }

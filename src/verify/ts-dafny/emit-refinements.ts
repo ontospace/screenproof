@@ -28,7 +28,7 @@ export const refinementPredicates = (mod: IrModule) => {
   const reserved = new Set([...mod.types, ...mod.consts].map((t) => t.name))
   for (const fn of [...mod.functions, ...(mod.helperFunctions ?? [])]) reserved.add(fn.dafnyName)
   const declarations: string[] = []
-  const members = new Set<string>()
+  const methods = new Map<string, string>()
   const known = new Map<string, string>()
   let next = 0
   const factor = (quant: Quantifier, ctx: EmitCtx, infer: Infer, render: Render): string | undefined => {
@@ -71,5 +71,5 @@ export const refinementPredicates = (mod: IrModule) => {
     if (ctx.varTypes.has(name)) return undefined
     return `${name}(${render(target, ctx)})`
   }
-  return { factor, declarations, members, extract: extractFrames(mod, reserved, declarations, members) }
+  return { factor, declarations, methods, extract: extractFrames(mod, reserved, methods) }
 }
