@@ -116,6 +116,7 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
   for (const expr of fn.requires) collect(expr)
   const lengthGuard = [...seen].some((e) => e.kind === "len")
   for (const expr of [...fn.ensures, ...collectExprsFromStmts(fn.body)]) collect(expr)
+  const signedZero = [...seen].some((e) => e.kind === "call" && e.name === "JsSameValue")
   const numbers = new Set<number>([0, 1, -1, 2])
   for (const x of [NaN, Infinity, -Infinity, -0.5, 0.5, -0, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Number.MIN_VALUE]) numbers.add(x)
   const bigints = new Set<bigint>([0n, 1n, -1n, 2n])
@@ -178,7 +179,9 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
         else if (type.name === "bool") values = [false, true]
         else if (type.name === "string") values = [...strings]
         else if (type.name === "nat") values = [...numbers].filter((n) => Number.isSafeInteger(n) && n >= 0)
-        else if (type.name !== "unit") values = [...numbers]
+        // Set uses SameValueZero. Keep the distinct -0 input available
+        // for source clauses that observe the sign with Object.is.
+        else if (type.name !== "unit") values = signedZero ? [...numbers, -0] : [...numbers]
         break
       case "option":
         if (type.absence !== "null") values.push(undefined)

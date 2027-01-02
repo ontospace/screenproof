@@ -184,7 +184,7 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
     case "IntPow":
       return numberOperand(a) ** numberOperand(b)
     case "IntToString":
-      return String(numeric(a))
+      return typeof a === "bigint" ? String(a) : String(numeric(a))
     case "BoolToString":
       return String(truth(a))
     case "JsIntDiv":

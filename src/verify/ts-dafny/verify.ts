@@ -141,6 +141,8 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
   const slotMisses = new Map<string, (typeof slotAttempts)[number]>()
   const nativeFns: typeof contractFns = []
   const orderedFns: typeof contractFns = []
+  const signedTextFns: typeof contractFns = []
+  let signedText: ReturnType<typeof createOrderCompiler> | undefined
   const loweredOrders = new Set<string>()
   const uncoveredNumbers = new Set<string>()
   const sourceFailures: ContractFinding[] = []
@@ -233,13 +235,26 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
     }
     const needsTypedDomain = (n: (typeof notes)[number]) => n.kind === "utf16-index" || n.kind === "mixed-numeric"
     const indexOnly =
-      !notes.some((note) => note.check === "array-presence") && notes.some(needsTypedDomain) && notes.every((n) => needsTypedDomain(n) || n.kind === "float-semantics")
+      !notes.some((note) => note.check === "array-presence") &&
+      (notes.some(needsTypedDomain) || (order.needsNumberText(fn) && !notes.some((n) => n.check))) &&
+      notes.every((n) => needsTypedDomain(n) || n.kind === "float-semantics")
     if (notes.length && !indexOnly) continue
     const ordered = await order.lower(fn)
     if (ordered) {
       orderedFns.push(ordered)
       loweredOrders.add(fn.dafnyName)
     } else if (indexOnly) {
+      // String(-0) and String(+0) coincide, but surrounding Object.is
+      // calls can still inspect the zero sign on either operand.
+      if (order.needsNumberText(fn)) {
+        signedText ??= createOrderCompiler(mod, false, false, true)
+        const signed = await signedText.lower(fn)
+        if (signed) {
+          signedTextFns.push(signed)
+          loweredOrders.add(fn.dafnyName)
+          continue
+        }
+      }
       const failure = notes.some((n) => n.kind === "utf16-index") ? await replaySourceFailure(mod, fn) : undefined
       if (failure) {
         sourceFailures.push(failure)
@@ -268,7 +283,9 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
     }
   const candidates = plan
     .filter(({ fn }) => !slotProbed.has(fn.dafnyName))
-    .filter(({ fn, notes }) => uncoveredNumbers.has(fn.dafnyName) || (notes.length > 0 && notes.every((note) => note.kind === "float-semantics")))
+    .filter(
+      ({ fn, notes }) => !loweredOrders.has(fn.dafnyName) && (uncoveredNumbers.has(fn.dafnyName) || (notes.length > 0 && notes.every((note) => note.kind === "float-semantics")))
+    )
   const guarded = await verifyGuardedIntegers(
     mod,
     candidates.filter(({ notes }) => notes.every((n) => n.kind === "float-semantics" && !n.check)).map(({ fn }) => fn),
@@ -325,6 +342,7 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
     ...guarded.batches,
     ...(await verifyNativeBatches(mod, nativeFns, opts)),
     ...(await verifyNativeBatches(orderedMod, orderedFns, opts)),
+    ...(signedText ? await verifyNativeBatches(signedText.compiledModule(), signedTextFns, opts) : []),
     ...(await verifyFloatBatches(mod, ieee.compiledModule(), ieeeFns, opts)),
   ]
   if (sparse && sparseOrder) {

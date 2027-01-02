@@ -10,6 +10,7 @@ import { allowUndefined, resolveTypeAlias } from "./lower-types"
 import {
   isUtf16ClampedMethod,
   isUtf16Method,
+  isUtf16Number,
   isUtf16SearchMethod,
   lowerUtf16ClampedMethod,
   lowerUtf16Method,
@@ -442,13 +443,15 @@ export const lowerNumberStaticCall = async (method: string, args: readonly IrExp
 
 export const lowerSameValueCall = (args: readonly IrExpr[]): IrExpr | undefined => (args.length === 2 ? { kind: "call", name: "JsSameValue", args } : undefined)
 
-/** Lower `String(x)` and template literal interpolations for `string`, `int`/`nat`, and `bool`. */
+/** Primitive calls and interpolation both use ECMAScript ToString. */
 export const lowerStringConversion = (arg: IrExpr, ctx: ExprLowerCtx): IrExpr | undefined => {
   if (isStringExpr(arg, ctx)) return arg
-  const t = inferExprType(arg, ctx)
-  if (t.kind === "prim" && (t.name === "int" || t.name === "nat")) {
+  const t = resolveTypeAlias(inferExprType(arg, ctx), ctx.typeDecls)
+  if (arg.kind === "real" || (arg.kind === "int" && arg.raw === undefined)) return { kind: "string", value: String(arg.value) }
+  if ((t.kind === "prim" && ["int", "real", "nat"].includes(t.name)) || (t.kind === "literal" && typeof t.value === "number") || isUtf16Number(arg, ctx)) {
     ctx.usePrelude("IntToString")
-    return { kind: "call", name: "IntToString", args: [arg] }
+    const exact = t.kind === "prim" && t.runtime === "bigint"
+    return { kind: "call", name: "IntToString", args: [arg], ...(exact ? {} : { numberToString: true }) }
   }
   if (t.kind === "prim" && t.name === "bool") {
     ctx.usePrelude("BoolToString")

@@ -1,6 +1,6 @@
 import { mapAsync } from "../../lang/ts/async"
 import { orderQuantifier } from "./order-quantifiers"
-import { JS_VALUE_PRELUDE } from "./js-value-model"
+import { builtinResult, floorQuotient } from "./order-builtins"
 import { safeIntegerInput, scalarConversion } from "./order-bigint"
 import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
 import { withSlotObligations } from "./slot-invariants"
@@ -16,7 +16,7 @@ import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from 
 import { cannotEncode, term, type Form, type Term, orderedUtf16Arguments } from "./number-order"
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
 import { floatUtf16Arguments, numericUtf16Comparison } from "./utf16-fp"
-import { UTF16_RETURN_TYPES } from "./utf16-model"
+import { numberText, numberTextInputs } from "./order-number-text"
 type Binding = { readonly form: Form; readonly type?: IrType }
 interface Signature {
   readonly paramForms: readonly Form[]
@@ -42,6 +42,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     return cannotEncode()
   }
   const guard = createNumberDomainGuard(mod)
+  const textInputs = numberTextInputs(mod)
   const decls = new Map(mod.types.map((d) => [d.name, d]))
   const base = (t?: IrType) => (t ? resolveTypeAlias(t, decls) : undefined)
   const constants = new Map(mod.consts.map((c) => [c.name, c.value]))
@@ -79,8 +80,9 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     }
   }
   const translate = async (fn: IrFunction): Promise<Compiled> => {
+    const table = textInputs.get(fn.dafnyName)
     const mixed = fn.trustNotes.some((n) => n.kind === "mixed-numeric")
-    let used = fp || mixed || guard.needs(fn)
+    let used = fp || mixed || !!table || guard.needs(fn)
     // Check every inlined helper in the same numeric and collection domains.
     for (const name of fn.expandedCalls ?? []) {
       const helper = available.get(name)
@@ -264,6 +266,11 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return term({ ...e, cond, thenExpr: t.expr, elseExpr: f.expr }, t.form, t.type ?? f.type)
         }
         case "call": {
+          if (e.numberToString && e.args.length === 1) return numberText(await value(e.args[0]!), table, fp, signedZero)
+          if (!fp && !signedZero && e.name === "MathFloor" && !available.has(e.name) && e.args.length === 1) {
+            const quotient = await floorQuotient(e.args[0]!, value)
+            if (quotient) return quotient
+          }
           const floatComparison = await numericUtf16Comparison(e.name, e.args, value, fp, compare)
           if (floatComparison !== undefined) return floatComparison
           const extrema = e.name === "MathMin" || e.name === "MathMax"
@@ -280,7 +287,16 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             if (args.length !== sig.paramForms.length) return cannotEncode()
             used ||= sig.used || sig.paramForms.includes("rank")
             const passed = args.map((v, i) => as(sig.paramForms[i]!, v))
+            if (textInputs.has(callee.dafnyName)) {
+              if (!table) return cannotEncode()
+              passed.push({ kind: "var", name: table.name })
+            }
             return term({ ...e, args: passed }, sig.result.form, sig.result.type)
+          }
+          if (!fp && e.name === "MathFloor" && args.length === 1) {
+            const x = args[0]!
+            if (x.form === "integer") return x
+            if (x.form === "rank") return term({ kind: "call", name: "SpOrderFloor", args: [x.expr, { kind: "bool", value: signedZero }] }, "rank", PRIM_INT)
           }
           if (args.length === 1 && (e.name === "SpBigIntOfNumber" || e.name === "SpNumberOfBigInt")) {
             return scalarConversion(e, signedZero ? numericRank(args[0]!) : args[0]!, base(args[0]!.type), fp)
@@ -318,40 +334,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           }
           if (mixed && args.some((arg) => arg.form === "bigint")) return cannotEncode()
           const call = { ...e, args: utf16Args ?? args.map(raw) }
-          if (Object.hasOwn(JS_VALUE_PRELUDE, e.name)) return bool(call)
-          const utf16Type = UTF16_RETURN_TYPES[e.name]
-          if (utf16Type !== undefined) return utf16Type.kind === "prim" && utf16Type.name === "int" ? num(call) : term(call, "other", utf16Type)
-          if (
-            ["OptionIsSome", "IsSafeInt", "IsFinite", "IsInteger", "IsNaN", "StrIncludes", "StrStartsWith", "StrEndsWith", "SpUtf16StringEq", "SpUtf16MaybeStringEq"].includes(
-              e.name
-            )
-          )
-            return bool(call)
-          if (["MathMin", "MathMax", "MathAbs", "MathSign", "MathClamp"].includes(e.name) && args.every((x) => x.form === "integer")) return num(call)
-          if (e.name === "StrSplit") return term(call, "other", { kind: "seq", elem: PRIM_STRING })
-          if (
-            [
-              "StrTrim",
-              "StrTrimLeft",
-              "StrTrimRight",
-              "StrToLower",
-              "StrToUpper",
-              "StrJoin",
-              "StrCharAt",
-              "StrSlice",
-              "StrSubstring",
-              "StrRepeat",
-              "StrPadStart",
-              "StrPadEnd",
-              "BoolToString",
-              "IntToString",
-            ].includes(e.name)
-          )
-            return term(call, "other", PRIM_STRING)
-          if (["SeqSlice", "SeqCopy", "SeqTake", "SeqDrop", "SeqReverse", "SeqAppendJs", "SeqConcat", "MapCopy", "SetCopy"].includes(e.name))
-            return term(call, "other", args[0]?.type)
-          if (["StrIndexOf", "StrIndexOfClamp", "StrLastIndexOf", "StrLastIndexOfClamp"].includes(e.name)) return num(call)
-          return cannotEncode()
+          return builtinResult(call, args)
         }
         default:
           return cannotEncode()
@@ -460,7 +443,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     const postconditions = signedZero ? signedPostconditions : (clauses: IrExpr[]) => clauses
     const mapped = {
       ...fn,
-      params: fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })),
+      params: [...fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })), ...(table ? [table] : [])],
       returnType: typed(fn.returnType, form),
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
       requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context, context.recordReads)), ...requires],
@@ -493,5 +476,5 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       ...(mod.helperFunctions ? { helperFunctions: mod.helperFunctions.map(compiled) } : {}),
     }
   }
-  return { lower, compiledModule, needsNumberModel: guard.needs }
+  return { lower, compiledModule, needsNumberModel: guard.needs, needsNumberText: (fn: IrFunction) => textInputs.has(fn.dafnyName) }
 }

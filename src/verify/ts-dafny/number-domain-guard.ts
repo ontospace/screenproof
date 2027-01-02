@@ -61,6 +61,7 @@ export const createNumberDomainGuard = (mod: IrModule) => {
           if (seen.has(expr)) return
           seen.add(expr)
           if (expr.kind === "call") calls.add(expr.name)
+          if (expr.kind === "call" && expr.numberToString) sensitive = true
           if (expr.kind === "real" || (expr.kind === "int" && !expr.raw && !Number.isSafeInteger(expr.value))) sensitive = true
           for (const child of childrenOf(expr)) visit(child)
         }

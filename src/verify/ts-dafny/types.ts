@@ -180,6 +180,8 @@ export type IrExpr =
       readonly materializeHoles?: true
       readonly ownSlotTest?: true
       readonly integerToBinary64?: true
+      /** ECMAScript Number spelling, distinct from exact BigInt conversion. */
+      readonly numberToString?: true
       readonly numberTruthiness?: true
     }
   | { readonly kind: "seq"; readonly elems: readonly IrExpr[] }

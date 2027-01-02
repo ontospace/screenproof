@@ -6,6 +6,14 @@ import { NUMBER_ORDER_INFINITY, NUMBER_ORDER_UNIT, NUMBER_ORDER_NAN, numberOrder
 import { NATIVE_FLOAT_PRELUDE } from "./native-float"
 import { INTEGER_FLOAT_PRELUDE } from "./number-rounding"
 import { UTF16_PRELUDE } from "./utf16-model"
+// A safe integer has at most 16 decimal digits. Materialize their
+// positions directly, so proving a concrete spelling does not depend
+// on solver unfolding depth for the unbounded BigInt recursion.
+const additionalDigits = String(Number.MAX_SAFE_INTEGER).length - 1
+const leadingDigits = Array.from({ length: additionalDigits }, (_, i) => {
+  const place = 10 ** (additionalDigits - i)
+  return `(if magnitude >= ${place} then DigitToString(magnitude / ${place} % 10) else "") +`
+}).join("\n    ")
 export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly string[]; readonly code: string }>> = {
   ...JS_VALUE_PRELUDE,
   ...RECORD_KEY_PRELUDE,
@@ -42,6 +50,19 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
     code: `function SpOrderMeasure(n: int): int
   requires n != ${NUMBER_ORDER_NAN} && -${NUMBER_ORDER_INFINITY} < n < ${NUMBER_ORDER_INFINITY}
   { n }`,
+  },
+  // Euclidean division rounds toward minus infinity, including fractions
+  // in the interval (-1,0). The signed order reserves code -1 for -0.
+  SpOrderFloor: {
+    deps: [],
+    code: `function SpOrderFloor(n: int, signedZero: bool): int {
+    if n == ${NUMBER_ORDER_NAN} || n == ${NUMBER_ORDER_INFINITY} || n == -${NUMBER_ORDER_INFINITY} || (signedZero && n == -1) then n
+    else (n / ${NUMBER_ORDER_UNIT}) * ${NUMBER_ORDER_UNIT}
+  }`,
+  },
+  SpFloorQuotient: {
+    deps: ["IsSafeInt"],
+    code: "function SpFloorQuotient(a:int,b:int): int requires IsSafeInt(a) && IsSafeInt(b) && 0 < b { a / b }",
   },
   SpTruncFiniteOrder: {
     deps: ["SpUtf16OrderTrunc"],
@@ -326,7 +347,7 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   DigitToString: {
     deps: [],
-    code: 'function DigitToString(d: nat): string requires d < 10 ensures |DigitToString(d)| == 1 { if d == 0 then "0" else if d == 1 then "1" else if d == 2 then "2" else if d == 3 then "3" else if d == 4 then "4" else if d == 5 then "5" else if d == 6 then "6" else if d == 7 then "7" else if d == 8 then "8" else "9" }',
+    code: "function DigitToString(d: nat): string requires d < 10 ensures |DigitToString(d)| == 1 { [(48 + d) as char] }",
   },
   NatToString: {
     deps: ["DigitToString"],
@@ -335,6 +356,36 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   IntToString: {
     deps: ["NatToString"],
     code: 'function IntToString(n: int): string ensures |IntToString(n)| >= 1 { if n < 0 then "-" + NatToString(-n) else NatToString(n) }',
+  },
+  SpSafeIntegerText: {
+    deps: ["DigitToString", "IsSafeInt"],
+    code: `function SpSafeIntegerText(n:int): (s:string)
+  requires IsSafeInt(n)
+  ensures 1 <= |s| <= 17
+  ensures (|s| == 1) <==> 0 <= n < 10
+  {
+    var magnitude := if n < 0 then -n else n;
+    (if n < 0 then "-" else "") +
+    ${leadingDigits}
+    DigitToString(magnitude % 10)
+  }`,
+  },
+  // ECMAScript spells both zeros "0". Only digits 0..9 take one code
+  // unit. The caller passes an arbitrary table for the other finite
+  // spellings. The fallback totalizes partial or malformed tables.
+  SpNumberText: {
+    deps: ["SpSafeIntegerText"],
+    code: `function SpNumberText(n:int, spellings:map<int,string>): (s:string)
+  ensures |s| >= 1
+  ensures (|s| == 1) <==> 0 <= n < ${10n * NUMBER_ORDER_UNIT} && n % ${NUMBER_ORDER_UNIT} == 0
+  {
+    if n == ${NUMBER_ORDER_NAN} then "NaN"
+    else if n == ${NUMBER_ORDER_INFINITY} then "Infinity"
+    else if n == -${NUMBER_ORDER_INFINITY} then "-Infinity"
+    else if n % ${NUMBER_ORDER_UNIT} == 0 && IsSafeInt(n / ${NUMBER_ORDER_UNIT}) then SpSafeIntegerText(n / ${NUMBER_ORDER_UNIT})
+    else if n in spellings && 2 <= |spellings[n]| <= MAX_SAFE_INT then spellings[n]
+    else ".."
+  }`,
   },
   BoolToString: {
     deps: [],
