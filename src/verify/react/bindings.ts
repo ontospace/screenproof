@@ -135,7 +135,7 @@ const scope = (rt: Runtime, decl: TsNode): Fn | undefined => {
   return cursor as Fn | undefined
 }
 
-const address = async (rt: Runtime, frame: Frame, n: TsNode): Promise<string | undefined> => {
+export const address = async (rt: Runtime, frame: Frame, n: TsNode): Promise<string | undefined> => {
   const id = await rt.program.symbolId(n)
   if (id === undefined) return undefined
   const symbol = await rt.program.symbolOf(n)

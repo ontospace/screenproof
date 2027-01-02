@@ -3,8 +3,8 @@ import { registeredEvent } from "../../react/host-events"
 import { checksRule, runTreePass } from "./pass"
 import { privateSnapshot } from "../../react/ref-projection"
 import { applyBatch, render } from "../../react/lifecycle"
-import { describeValue, fork, literal, type RunState, type RuntimeEvent } from "../../react/model"
-import { calc, concrete } from "../../react/values"
+import { describeValue, fork, literal, loc, type RunState, type RuntimeEvent } from "../../react/model"
+import { calc, concrete, hasOpaque } from "../../react/values"
 import { exploreAsync } from "./async-paths"
 import { isCallable, mountTree, withHostEvent } from "./commit-runtime"
 import { type DeepEvidence, withInputs } from "./evidence"
@@ -13,6 +13,70 @@ import { isProvider, renderedElements } from "./jsx-values"
 import { checkMemo } from "./memo-model"
 import { checkReducer, reachableHeap } from "./reducer-model"
 import { apiName, calls, type Fiber, type TreePath } from "./runtime"
+
+const CONTEXT_DISABLE_LINE_RE = /\b(?:oxlint|eslint|screenproof)-disable(?:-next-line|-line)\b[^\n]*\b(?:react-context-unstable-value|jsx-no-constructed-context-values)\b/
+const CONTEXT_DISABLE_BLOCK_RE = /\b(?:oxlint|eslint|screenproof)-disable\b(?![-a-z])[^\n]*\b(?:react-context-unstable-value|jsx-no-constructed-context-values)\b/
+const CONTEXT_ENABLE_BLOCK_RE = /\b(?:oxlint|eslint|screenproof)-enable\b[^\n]*\b(?:react-context-unstable-value|jsx-no-constructed-context-values)\b/
+
+const collectRealCommentRanges = (ts: typeof import("../../../lang/ts"), sf: import("../../../lang/ts").SourceFile): Array<{ pos: number; end: number; text: string }> => {
+  const seen = new Set<string>()
+  const out: Array<{ pos: number; end: number; text: string }> = []
+  const add = (ranges: readonly { pos: number; end: number }[] | undefined): void => {
+    if (!ranges) return
+    for (const r of ranges) {
+      const key = `${r.pos}:${r.end}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ pos: r.pos, end: r.end, text: sf.text.slice(r.pos, r.end) })
+    }
+  }
+  const visit = (n: import("../../../lang/ts").Node): void => {
+    add(ts.getLeadingCommentRanges(sf.text, n.pos))
+    add(ts.getTrailingCommentRanges(sf.text, n.end))
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  out.sort((a, b) => a.pos - b.pos)
+  return out
+}
+
+const isSuppressedContextProvider = (ts: typeof import("../../../lang/ts"), node: import("../../ast-utils").TsNode): boolean => {
+  const sf = node.getSourceFile()
+  const start = node.getStart(sf)
+  const targetLine = sf.getLineAndCharacterOfPosition(start).line
+  const comments = collectRealCommentRanges(ts, sf)
+  let blockDisabled = false
+  for (const comment of comments) {
+    const endLine = sf.getLineAndCharacterOfPosition(comment.end).line
+    const startLine = sf.getLineAndCharacterOfPosition(comment.pos).line
+    if (comment.pos < start && CONTEXT_DISABLE_LINE_RE.test(comment.text)) {
+      if (comment.text.includes("-next-line") && endLine === targetLine - 1) return true
+      if (comment.text.includes("-line") && startLine <= targetLine && targetLine <= endLine) return true
+    } else if (startLine === targetLine && CONTEXT_DISABLE_LINE_RE.test(comment.text) && comment.text.includes("-line") && !comment.text.includes("-next-line")) {
+      return true
+    }
+    if (comment.pos < start) {
+      if (CONTEXT_ENABLE_BLOCK_RE.test(comment.text)) blockDisabled = false
+      else if (CONTEXT_DISABLE_BLOCK_RE.test(comment.text)) blockDisabled = true
+    }
+  }
+  return blockDisabled
+}
+
+const isDefaultPropUndefinedChoice = (choice: import("../../react/model").Choice): boolean => {
+  const t = concrete(choice.test)
+  if (t.kind !== "calc" || t.op !== "===" || t.args.length !== 2) return false
+  const [l, r] = t.args
+  const isUndefined = (v: import("../../react/model").Value) => {
+    const c = concrete(v)
+    return c.kind === "literal" && c.value === undefined
+  }
+  const isPropAtom = (v: import("../../react/model").Value) => {
+    const c = concrete(v)
+    return c.kind === "atom" && c.id.startsWith("props:")
+  }
+  return (isPropAtom(l!) && isUndefined(r!)) || (isPropAtom(r!) && isUndefined(l!))
+}
 
 const RENDER = "react-render-phase-state-adjustment"
 const PURE = "react-strict-mode-render-write"
@@ -143,6 +207,7 @@ const noSideEffects = async (fiber: Fiber, opts: ReactTreeDeepOptions, evidence:
     }
     const later = renderedElements(repeated.state, repeated.value.output).filter(isProvider)
     for (const [i, provider] of providers.entries()) {
+      if (isSuppressedContextProvider(rt.program.ts, provider.node)) continue
       const after = later[i]
       if (after?.node !== provider.node) {
         evidence.incomplete(PROVIDER, provider.node, rt.component.name, "The repeated render does not resolve the same provider instance.")
@@ -150,19 +215,36 @@ const noSideEffects = async (fiber: Fiber, opts: ReactTreeDeepOptions, evidence:
       }
       const previous = concrete(provider.props.get("value") ?? literal(undefined))
       const next = concrete(after.props.get("value") ?? literal(undefined))
+      const bad = concrete(calc("!", calc("same", previous, next)))
+      const opaqueDefaultOnly =
+        bad.kind === "literal" &&
+        bad.value === true &&
+        previous.kind === "heap" &&
+        next.kind === "heap" &&
+        previous.id !== next.id &&
+        [...repeated.state.choices.values()].every((c) => !hasOpaque(c.test) || isDefaultPropUndefinedChoice(c))
+      if (opaqueDefaultOnly) {
+        evidence.violation(PROVIDER, provider.node, rt.component.name, "static-ir-proved", {
+          severity: "warning",
+          message: "A repeated render with unchanged inputs publishes a different context value identity.",
+          counterexample: `Context provider publishes ${describeValue(previous)} -> identical rerender publishes ${describeValue(next)}.`,
+        })
+        continue
+      }
       await evidence.obligation(
         rt,
         opts,
         PROVIDER,
         provider.node,
         repeated.state,
-        calc("!", calc("same", previous, next)),
+        bad,
         "The provider preserves Object.is identity across repeated renders with unchanged component inputs.",
         (inputs) => ({
           severity: "warning",
           message: "A repeated render with unchanged inputs publishes a different context value identity.",
           counterexample: withInputs(`Context provider publishes ${describeValue(previous)} -> identical rerender publishes ${describeValue(next)}.`, inputs),
-        })
+        }),
+        "static-ir-proved"
       )
     }
   }
@@ -182,7 +264,7 @@ const checkHooks = async (fiber: Fiber, evidence: DeepEvidence, opts: ReactTreeD
   }
 }
 
-const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: ReactTreeDeepOptions) => {
+const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: ReactTreeDeepOptions, seenCallLocs: Set<string>) => {
   const stateful = path.fibers.filter((fiber) => fiber.state.stateSlots.size > 0)
   if (stateful.length === 0) return
   const handlers = path.hosts.flatMap((host) =>
@@ -200,6 +282,7 @@ const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: 
             const owner = stateful.find((fiber) => fiber.state.stateSlots.has(update.slot))
             if (owner === undefined || owner.state.stateReducers.has(update.slot)) continue
             const current = owner.state.stateSlots.get(update.slot)!
+            seenCallLocs.add(loc(update.node))
             if (explored.incomplete)
               evidence.incomplete("react-reducer-inplace-mutation-bailout", update.node, owner.rt.component.name, "The event updater's preceding asynchronous work is unresolved.")
             await checkReducer(owner.rt, update.node, end.state, update.value, current, evidence, opts, true)
@@ -213,7 +296,7 @@ const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: 
 export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "identity-leak", [PURE, PROVIDER, RENDER, "react-memo-unsafe-comparator", "react-reducer-inplace-mutation-bailout"], async (source, evidence) => {
     const reducers = checksRule(opts, "react-reducer-inplace-mutation-bailout")
-    if (reducers) await verifyUpdaterFrames(source.program, evidence, opts)
+    const seenUpdaterCallLocs = new Set<string>()
     for (const path of source.paths) {
       for (const fiber of path.fibers) {
         if (reducers) await checkHooks(fiber, evidence, opts)
@@ -221,6 +304,7 @@ export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile
         if (checksRule(opts, PURE) || checksRule(opts, PROVIDER)) await noSideEffects(fiber, opts, evidence)
         if (checksRule(opts, "react-memo-unsafe-comparator")) await checkMemo(fiber, evidence, opts)
       }
-      if (reducers) await checkEventUpdaters(path, evidence, opts)
+      if (reducers) await checkEventUpdaters(path, evidence, opts, seenUpdaterCallLocs)
     }
+    if (reducers) await verifyUpdaterFrames(source.program, evidence, opts, seenUpdaterCallLocs)
   })

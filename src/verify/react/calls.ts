@@ -22,7 +22,8 @@ import {
 import type { TsNode } from "../ast-utils"
 import { stringMember } from "./strings"
 import { executeArrayCall } from "./arrays"
-import { arrayValue, heapAlloc, HOOKS, isHookName, knownArray, readMember, writeMember } from "./bindings"
+import { forEachChildAsync } from "../../lang/ts/async"
+import { address, arrayValue, heapAlloc, HOOKS, isHookName, knownArray, readMember, writeMember } from "./bindings"
 import { executeFunction, scheduleAwait } from "./execute"
 import { propertyEntries } from "./expressions"
 import { executeHook } from "./hooks"
@@ -94,20 +95,135 @@ export const invoke = async (rt: Runtime, s: RunState, f: Frame, n: TsNode, targ
   if (actual.kind === "resource") return executeResourceCleanup(s, actual)
   if (actual.kind === "api") return await executeApi(rt, s, f, n, actual, args)
   if (actual.kind === "literal") return [{ kind: "throw", state: s, value: literal("Called a non-function") }]
-  return opaqueCall(s, n, actual, args)
+  return await opaqueCall(rt, s, n, actual, args)
 }
 
-const opaqueCall = (s: RunState, n: TsNode, target: Value, args: readonly Value[]): readonly Outcome<Value>[] => {
+const valueHasCapability = (s: RunState, value: Value, seen: Set<string>): boolean => {
+  const v = concrete(value)
+  if (v.kind === "setter" || v.kind === "resource") return true
+  if (v.kind === "api" && v.name.startsWith("react:")) return true
+  if (v.kind === "heap") {
+    if (v.type === "controller" || v.type === "ref") return true
+    if (seen.has(v.id)) return false
+    seen.add(v.id)
+    const prefix = `["${v.id}",`
+    for (const [key, field] of s.heap) {
+      if (key.startsWith(prefix) && valueHasCapability(s, field, seen)) return true
+    }
+    return false
+  }
+  return false
+}
+
+const MUTATING_METHODS = new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin", "add", "delete", "clear", "set"])
+
+const rootIdentifier = (ts: typeof import("../../lang/ts"), node: TsNode): import("../../lang/ts").Identifier | undefined => {
+  let cur: TsNode = node
+  while (ts.isParenthesizedExpression(cur) || ts.isNonNullExpression(cur) || ts.isAsExpression(cur)) cur = cur.expression
+  if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) return rootIdentifier(ts, cur.expression)
+  return ts.isIdentifier(cur) ? cur : undefined
+}
+
+const closureCapturesCapability = async (rt: Runtime, s: RunState, fn: Extract<Value, { kind: "function" }>, seen: Set<string>): Promise<boolean> => {
+  const { ts } = rt.program
+  if (seen.has(fn.id)) return false
+  seen.add(fn.id)
+  const capAddrs = new Set<string>()
+  const outerAddrs = new Set<string>()
+  for (let frame: Frame | undefined = fn.outer; frame !== undefined; frame = frame.outer) {
+    const prefix = `${frame.id}:`
+    for (const [envKey, val] of s.env) {
+      if (!envKey.startsWith(prefix)) continue
+      outerAddrs.add(envKey)
+      if (valueHasCapability(s, val, new Set(seen))) capAddrs.add(envKey)
+    }
+  }
+  const mutatesOuter = async (target: TsNode): Promise<boolean> => {
+    const root = rootIdentifier(ts, target)
+    if (!root) return false
+    const addr = await address(rt, fn.outer, root)
+    return addr !== undefined && outerAddrs.has(addr)
+  }
+  let found = false
+  const visit = async (node: TsNode): Promise<void> => {
+    if (found || ts.isTypeNode(node)) return
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      if (await mutatesOuter(node.left)) {
+        found = true
+        return
+      }
+    }
+    if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      if (await mutatesOuter(node.operand)) {
+        found = true
+        return
+      }
+    }
+    if (ts.isDeleteExpression(node) && (await mutatesOuter(node.expression))) {
+      found = true
+      return
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
+      if (await mutatesOuter(node.expression.expression)) {
+        found = true
+        return
+      }
+    }
+    if (ts.isIdentifier(node)) {
+      if (HOOKS.has(node.text) || isHookName(node.text)) {
+        found = true
+        return
+      }
+      const addr = await address(rt, fn.outer, node)
+      if (addr !== undefined) {
+        if (capAddrs.has(addr)) {
+          found = true
+          return
+        }
+        const val = s.env.get(addr)
+        if (val !== undefined) {
+          const inner = concrete(val)
+          if (inner.kind === "function" && (await closureCapturesCapability(rt, s, inner, seen))) {
+            found = true
+            return
+          }
+        }
+      }
+    }
+    await forEachChildAsync(node, visit)
+  }
+  if (fn.node.body) await visit(fn.node.body)
+  return found
+}
+
+const argEscapesCapability = async (rt: Runtime, s: RunState, raw: Value, seen = new Set<string>()): Promise<boolean> => {
+  const a = concrete(raw)
+  if (a.kind === "function") return await closureCapturesCapability(rt, s, a, seen)
+  if (a.kind === "component") return await closureCapturesCapability(rt, s, a.fn, seen)
+  if (valueHasCapability(s, a, new Set(seen))) return true
+  if (a.kind === "heap" && !seen.has(a.id)) {
+    seen.add(a.id)
+    const prefix = `["${a.id}",`
+    for (const [key, field] of s.heap) {
+      if (key.startsWith(prefix) && (await argEscapesCapability(rt, s, field, seen))) return true
+    }
+  }
+  return false
+}
+
+const opaqueCall = async (rt: Runtime, s: RunState, n: TsNode, target: Value, args: readonly Value[]): Promise<readonly Outcome<Value>[]> => {
   observe(s, n, "call", [target, ...args])
-  if (s.events !== undefined) gap(s, n, "callable implementation is unresolved", undefined, true)
-  const hasCapability = args.some(
-    (a) =>
-      a.kind === "function" ||
-      a.kind === "setter" ||
-      a.kind === "resource" ||
-      (a.kind === "heap" && (a.type === "controller" || a.type === "ref")) ||
-      (a.kind === "api" && a.name.startsWith("react:"))
-  )
+  let hasCapability = false
+  for (const a of args) {
+    if (await argEscapesCapability(rt, s, a)) {
+      hasCapability = true
+      break
+    }
+  }
+  if (s.events !== undefined && hasCapability) gap(s, n, "callable implementation is unresolved", undefined, true)
   if (hasCapability) {
     for (const rule of [
       "react/hook-order",
@@ -250,7 +366,7 @@ const executeApi = async (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Ext
   }
   const modeled = await executeResourceCall(rt, s, f, n, fn, args)
   if (modeled !== undefined) return modeled
-  return opaqueCall(s, n, fn, args)
+  return await opaqueCall(rt, s, n, fn, args)
 }
 
 export const constructValue = async (rt: Runtime, s: RunState, n: TsNode, fn: Value, args: readonly Value[]): Promise<readonly Outcome<Value>[]> => {

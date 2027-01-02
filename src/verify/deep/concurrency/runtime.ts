@@ -7,6 +7,7 @@ import {
   ApiValue,
   concretePrimitive,
   evaluateResult,
+  EXPLICIT_UNDEFINED,
   FunctionValue,
   JsReturn,
   JsThrow,
@@ -44,6 +45,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
   const lookup = async function* (node: Identifier, scope: Scope): Eval {
     const key = await model.key(node)
     const override = hooks.binding?.(node, key, ctx)
+    if (override === (EXPLICIT_UNDEFINED as unknown)) return undefined
     if (override !== undefined && override !== UNMODELED) return override
     const frame = scope.owner(key)
     if (frame) return frame.values.get(key)
@@ -233,11 +235,17 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
       for (const p of e.properties) {
         if (ts.isSpreadAssignment(p)) {
           const spread = yield* evaluate(p.expression, scope, thisValue)
+          if (spread === undefined || spread === null) continue
           if (!(spread instanceof ObjectValue)) return limit(p, "Cannot resolve object spread")
           for (const [key, value] of spread.properties) obj.properties.set(key, value)
           continue
         }
-        const name = propertyName(ts, p.name!)
+        let name = propertyName(ts, p.name!)
+        if (name === undefined && ts.isComputedPropertyName(p.name!)) {
+          const keyVal = yield* evaluate(p.name!.expression, scope, thisValue)
+          if (typeof keyVal === "string" || typeof keyVal === "number" || typeof keyVal === "bigint") name = String(keyVal)
+          else if (keyVal instanceof ApiValue) name = keyVal.name
+        }
         if (name === undefined || name === "__proto__") return limit(p, "Cannot lower object member")
         if (ts.isPropertyAssignment(p)) obj.properties.set(name, yield* evaluate(p.initializer, scope, thisValue))
         else if (ts.isShorthandPropertyAssignment(p)) {

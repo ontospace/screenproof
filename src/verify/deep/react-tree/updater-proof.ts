@@ -15,6 +15,9 @@ const code = "react-reducer-inplace-mutation-bailout"
 // leaves its result heap unconstrained. Every allocation creates a new
 // identity. A read-only path can return any value, including its input.
 const relation = (exit: Exit): string => {
+  if (!exit.fresh && exit.returnsParam === true && exit.mutatedParam !== undefined) {
+    return "(returned == previous && heapOut == EditStep(heapIn, WriteCell(0, Own(1))))"
+  }
   const fields: string[] = []
   if (!exit.changed) fields.push("heapOut == heapIn")
   if (exit.fresh) fields.push("returned.Ref? && (previous.Ref? ==> previous.id != returned.id)")
@@ -40,7 +43,7 @@ const firstStep = (p: DataflowProgram, site: SetterCall) => {
   return p.ts.isBlock(body) ? (body.statements[0] ?? body) : body
 }
 
-export const verifyUpdaterFrames = async (p: DataflowProgram, evidence: DeepEvidence, opts: ReactTreeDeepOptions) => {
+export const verifyUpdaterFrames = async (p: DataflowProgram, evidence: DeepEvidence, opts: ReactTreeDeepOptions, alreadyCheckedCallLocs?: ReadonlySet<string>) => {
   for (const site of await setterCalls(p)) {
     if (opts.signal?.aborted) return
     const { call, closure, name, target } = site
@@ -62,12 +65,23 @@ export const verifyUpdaterFrames = async (p: DataflowProgram, evidence: DeepEvid
       continue
     }
     const frame = await updaterFrame(p, closure)
-    if (frame.open || !frame.exits.length || frame.exits.some((e) => !e.fresh && e.changed)) continue
+    const bailoutMutation = frame.exits.find((e) => !e.fresh && e.returnsParam === true && e.mutatedParam !== undefined)
+    if (bailoutMutation !== undefined && (target.owner === "react-state" || target.owner === "updater-parameter")) {
+      if (alreadyCheckedCallLocs?.has(loc(call))) continue
+    } else if (frame.open || !frame.exits.length || frame.exits.some((e) => !e.fresh && e.changed)) {
+      continue
+    }
+    if (!frame.exits.length) continue
     const subject = name + " updater"
     const result = await decideKernel({
       kernelId: "react/UpdateQueue",
       ruleId: ruleId(code),
-      source: JSON.stringify([loc(call), call.getText(), target.source.getText(), frame.exits.map((e) => [loc(e.node), e.fresh, e.changed])]),
+      source: JSON.stringify([
+        loc(call),
+        call.getText(),
+        target.source.getText(),
+        frame.exits.map((e) => [loc(e.node), e.fresh, e.changed, e.returnsParam === true, e.mutatedParam ?? null]),
+      ]),
       proposition: frameProposition(frame.exits),
       ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
       ...(opts.cache ? { cache: opts.cache } : {}),
@@ -75,10 +89,23 @@ export const verifyUpdaterFrames = async (p: DataflowProgram, evidence: DeepEvid
       ...(opts.signal ? { signal: opts.signal } : {}),
     })
     if (result.status === "inconclusive") {
-      evidence.incomplete(code, node, subject, result.reason)
+      evidence.incomplete(code, bailoutMutation?.node ?? node, subject, result.reason)
       continue
     }
     evidence.receipts.push(result.receipt)
+    if (result.status === "violated" && bailoutMutation !== undefined) {
+      const paramName = p.ts.isIdentifier(closure.parameters[0]!.name) ? closure.parameters[0]!.name.text : "state"
+      evidence.violation(code, bailoutMutation.node, subject, "smt-proved", {
+        message: `The state updater mutates "${paramName}" in place via ${bailoutMutation.mutatedParam} and returns the same reference, making React bail out of rendering.`,
+        counterexample: `${paramName} mutated via ${bailoutMutation.mutatedParam} then returned unchanged; Object.is(${paramName}, nextState) is true.`,
+        witness: [
+          `Enter ${subject}`,
+          `Mutate ${paramName} via ${bailoutMutation.mutatedParam}`,
+          `Return ${paramName} (same object reference) -> React Object.is bailout skips re-render`,
+        ],
+      })
+      continue
+    }
     if (result.status !== "holds") continue
     const receiver = target.owner === "updater-parameter" ? "If this callback is used as a state updater, " : "For any invocation of the state updater, "
     evidence.invariant(

@@ -19,7 +19,8 @@ export class ObjectValue {
 export class ApiValue {
   constructor(
     readonly name: string,
-    readonly receiver?: Value
+    readonly receiver?: Value,
+    readonly knownTruth?: boolean
   ) {}
 }
 export class FunctionValue {
@@ -73,6 +74,7 @@ export interface RuntimeHooks {
 }
 
 export const UNMODELED = Symbol("unmodeled operation")
+export const EXPLICIT_UNDEFINED = Symbol("explicit undefined value")
 
 export interface RuntimeHeap {
   readonly root: Scope
@@ -85,7 +87,10 @@ export const runtimeHeap = (): RuntimeHeap => ({ root: new Scope(), roots: new M
 
 export const truth = function (value: Value): boolean {
   if (value instanceof UnknownValue) throw new ModelLimit(value.reason)
-  if (value instanceof ApiValue) throw new ModelLimit(`Unknown truth value of ${value.name}.`)
+  if (value instanceof ApiValue) {
+    if (value.knownTruth !== undefined) return value.knownTruth
+    throw new ModelLimit(`Unknown truth value of ${value.name}.`)
+  }
   return Boolean(value)
 }
 

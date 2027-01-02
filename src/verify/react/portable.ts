@@ -144,6 +144,8 @@ const componentReport = async (base: Runtime, opts: Options): Promise<ReactVerif
   const checked = mergeChecks([ordinary.checked, [{ ruleId, count: 1, level: "bounded-model-checked" }]])
   const assumptions = describeScenario(scenario)
   const findings = report.findings.filter((f) => f.code === "effect-infinite-loop").map((f) => ({ ...f, counterexample: [f.counterexample, assumptions].join("\n") }))
+  const refutedComponents = new Set(findings.map((f) => f.component))
+  const retained = ordinary.findings.filter((f) => !(f.code === "effect-cycle-unresolved" && f.severity === "inconclusive" && refutedComponents.has(f.component)))
   return {
     ...ordinary,
     ok: false,
@@ -151,7 +153,7 @@ const componentReport = async (base: Runtime, opts: Options): Promise<ReactVerif
     proofLevel: reportLevel(checked),
     termination: report.termination,
     effectScenarios: [scenario],
-    findings: [...ordinary.findings, ...findings],
+    findings: [...retained, ...findings],
     receipts: [...ordinary.receipts, ...report.receipts],
     trustBoundary: [
       ...ordinary.trustBoundary,

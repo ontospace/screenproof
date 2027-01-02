@@ -1,3 +1,4 @@
+import { checkAsyncRetryCycles } from "./feedback-async-retry"
 import { runTreePass } from "./pass"
 import { literal } from "../../react/model"
 import { type DeepEvidence, decide, withInputs } from "./evidence"
@@ -23,9 +24,7 @@ const checkFeedback = async (origin: RootEnvironment, installed: FeedbackState, 
       evidence.incomplete(PING_PONG, subject, rt.component.name, `Feedback exploration reached its ${PATHS}-path budget or was cancelled.`)
       return
     }
-    const gap = [...current.state.gaps.values()].find(
-      (item) => item.rule === undefined || item.rule === "react/effect-termination" || item.rule === "react/provider-key-composition"
-    )
+    const gap = [...current.state.gaps.values()].find((item) => item.rule === undefined || item.rule === "react/effect-termination")
     if (gap !== undefined) {
       evidence.incomplete(PING_PONG, subject, rt.component.name, `Feedback contains unresolved source behavior: ${gap.reason}.`)
       return
@@ -89,6 +88,7 @@ const checkFeedback = async (origin: RootEnvironment, installed: FeedbackState, 
 /** Explore the actual queued updates and effect generations of the composed React tree. */
 export const verifyPingPong = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "ping-pong", [PING_PONG], async (source, evidence) => {
+    await checkAsyncRetryCycles(source, evidence, opts)
     for (const tree of source.paths) {
       const origin = source.roots.find((root) => root.rt === tree.root)
       const effects = tree.fibers.flatMap((fiber) => fiber.hooks.filter((hook) => hook.role === "effect"))
