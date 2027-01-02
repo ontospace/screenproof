@@ -3,6 +3,7 @@ import { isCodeRel, loadTypeScript, type TsSourceFile } from "../ast-utils"
 import { resolvePoolConcurrency } from "../pool"
 import { createVcCache } from "../cache"
 import { getOrCreateDataflowProgram } from "../ts-dataflow"
+import { projectInputs } from "./project-binding"
 import { beginQueries } from "./float-solver"
 import { entryGraphs } from "./float-scope"
 import { lowerProgram } from "./float-program"
@@ -25,13 +26,17 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
   if (opts.signal?.aborted)
     return { ...none, trustBoundary: [{ surface: "auto-proof:cancelled", reason: "Auto-proof was cancelled before lowering.", mitigation: "Run auto-proof again." }] }
   const scenario = opts.branchScenario && (!opts.enabledRuleIds || opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail")) ? captureScenario(opts.branchScenario) : undefined
-  const chosen = scenario ? captureSources(eligible) : eligible
+  const batch = scenario ? captureSources(eligible) : eligible
   const ts = await loadTypeScript()
   if (ts === undefined)
     return {
       ...none,
       trustBoundary: [{ surface: "auto-proof:typescript", reason: "TypeScript compiler is unavailable.", mitigation: "Install TypeScript to lower automatic proof obligations." }],
     }
+  const linked = opts.project ? await projectInputs(ts, batch, opts.project.readFile, opts.astCache, opts.signal) : undefined
+  if (opts.signal?.aborted)
+    return { ...none, trustBoundary: [{ surface: "auto-proof:cancelled", reason: "Auto-proof was cancelled during module resolution.", mitigation: "Run auto-proof again." }] }
+  const chosen = linked?.files ?? batch
   const program = await getOrCreateDataflowProgram(ts, chosen)
   const all: TsSourceFile[] = []
   const paths = new Map<TsSourceFile, string>()
@@ -67,7 +72,14 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
         const lowered = await lowerProgram(program, sources, new Set([sf]), shared)
         const mid = performance.now()
         const result = await reportFloatProgram(lowered, new Map([[sf, path]]))
-        reports[i] = result
+        const assumptions = linked?.premises(sources, path)
+        reports[i] = assumptions?.length
+          ? {
+              ...result,
+              trustBoundary: [...result.trustBoundary, ...assumptions],
+              branches: result.branches?.map((b) => (b.status === "inconclusive" ? b : { ...b, premises: [...(b.premises ?? []), ...assumptions.map((a) => a.reason)] })),
+            }
+          : result
         if (process.env.SCREENPROOF_TIMINGS === "1") {
           process.stderr.write(
             JSON.stringify({
@@ -95,7 +107,27 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
     trustBoundary.push(...report.trustBoundary)
     for (const id of report.coveredRuleIds) coveredRuleIds.add(id)
   }
-  const branchScenario = scenario && !opts.signal?.aborted ? await runScenario(program, chosen, new Set(paths.values()), scenario, shared) : undefined
+  let branchScenario = scenario && !opts.signal?.aborted ? await runScenario(program, chosen, new Set(paths.values()), scenario, shared) : undefined
+  if (scenario && branchScenario && linked) {
+    // The explicit replay shares the project bindings but can have a
+    // different entry set. Bind its conditions to the actual call roots.
+    const premises = new Map<string, AutoProofResult["trustBoundary"]>()
+    for (const { file } of scenario.calls) {
+      if (premises.has(file)) continue
+      const sf = program.getSourceFile(file)
+      if (sf) premises.set(file, linked.premises(await link(sf), file))
+    }
+    branchScenario = {
+      ...branchScenario,
+      trustBoundary: [...branchScenario.trustBoundary, ...[...premises.values()].flat()],
+      traces: branchScenario.traces.map((trace) => {
+        const call = scenario.calls[trace.caseIndex]
+        const reasons = call && premises.get(call.file)?.map((item) => item.reason)
+        if (!reasons?.length) return trace
+        return { ...trace, reached: trace.reached.map((arm) => ({ ...arm, premises: [...(arm.premises ?? []), ...reasons] })) }
+      }),
+    }
+  }
   return {
     findings,
     proved,

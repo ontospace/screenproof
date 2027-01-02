@@ -180,6 +180,7 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
 
   if (enabledRuleIds !== undefined && AUTO_PROOF_RULE_IDS.every((id) => !enabledRuleIds.has(id))) return
   const autoRes = await runAutoProofs(codeFiles, {
+    project,
     astCache,
     ...(enabledRuleIds !== undefined ? { enabledRuleIds } : {}),
     skipSmt: input.skipSmt === true,

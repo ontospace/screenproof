@@ -47,6 +47,14 @@ Only two custom grammars/readers remain by design (allow-listed in `scripts/cust
 
 The `css/*` plugin packs (`src/plugins/css.ts` and `src/plugins/css-markup.ts`) ship **24 rules**: **14 stylesheet-only** rules over the typed CSS model and **10 markup/cross-language** rules (`css/target-size`, `css/text-spacing-clip`, `css/orientation-lock`, `css/container-no-ancestor`, `css/sticky-clipped`, `css/undefined-class`, `css/unused-selector`, `css/module-missing-export`, `css/custom-property-mismatch`, `css/transition-listener-mismatch`).
 
+## What a project import proves
+
+Run the check from the workspace root. Screenproof follows local TypeScript path mappings and declared workspace dependencies to executable source in the supplied snapshot. Use `--changed` or `onlyFiles` to choose which entry files to report while keeping their dependencies available for lowering. A web-only copy of a monorepo can leave an imported value unknown.
+
+The receipt lists runtime assumptions under `trustBoundary`. A path mapping assumes the runtime implements the same aliases. A workspace link names the importer and export and assumes the ESM loader selects the stated import or default condition. An explicit JavaScript export takes precedence over a TypeScript sibling. When a build output is absent, a statically resolved Vite library entry can stand in for it under an explicit build-equivalence assumption. Screenproof does not execute the build configuration.
+
+The branch API includes these premises on proved arms and replayed scenarios. Check them against the deployed build. Missing implementations, blocked exports and competing workspace packages leave dependent checks inconclusive unless the proof can establish the result independently.
+
 ## Proof levels
 
 | Level                   | Engine / source                                  | Guarantee                                                          |

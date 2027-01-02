@@ -34,12 +34,15 @@ export type BranchEvidence = {
   | { readonly status: "inconclusive"; readonly reason: string; readonly abstractFeasible: boolean }
   | ({ readonly level: "smt-proved" | "static-ir-proved"; readonly queryDigests: readonly string[] } & (
       | { readonly status: "reachable"; readonly witness: readonly string[]; readonly premises?: readonly string[] }
-      | { readonly status: "unreachable" }
+      | { readonly status: "unreachable"; readonly premises?: readonly string[] }
     ))
 )
 
 /** Options controlling `runAutoProofs`. */
 export interface AutoProofOptions {
+  /** Snapshot reader for tsconfig and workspace metadata. Executable
+   * modules must be present in the supplied source list. */
+  readonly project?: Pick<import("../../kernel/types").ProjectSnapshot, "readFile">
   /** Optional exported calls. Only branchScenario results see the supplied module assumptions. */
   readonly branchScenario?: import("./float-scenario").BranchScenario
   readonly cache?: VcCache

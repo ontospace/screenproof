@@ -1,4 +1,5 @@
 // Whole-snapshot cross-run analysis cache for screenproof check with content-addressed keys and atomic disk writes.
+import { metadataPaths } from "./ts-dataflow/workspace-config"
 import { configCandidates } from "./ts-dataflow/project-paths"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, readdirSync, writeFileSync } from "node:fs"
@@ -155,6 +156,13 @@ export const computeAnalysisCacheKey = (input: AnalysisCacheKeyInput): string =>
       }
       if (searched.get(path)) break
     }
+  }
+  // A package boundary can appear nearer to an importer without changing
+  // any code file. The key covers metadata even when the scan lists only TS.
+  for (const key of metadataPaths(sortedFiles)) {
+    const absolute = resolve(input.rootDir, key)
+    const text = input.readFile ? input.readFile(key) : existsSync(absolute) ? readFileSync(absolute, "utf8") : undefined
+    hash.update(JSON.stringify([key, text ?? null])).update("\0")
   }
   return hash.digest("hex")
 }
