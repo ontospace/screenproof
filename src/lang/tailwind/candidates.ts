@@ -25,9 +25,9 @@ export const classCandidates = async (markup: readonly CandidateFile[], code: re
       }
   const sources = [...code.map(({ path, source }) => ({ path, code: source })), ...expressions]
   if (sources.length === 0) return found
-  const ts = await import("../ts")
+  const [ast, ts] = await Promise.all([import("tsrs/ast"), import("../ts")])
   const visit = (node: Node): void => {
-    if (ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) add(node.text)
+    if (ts.isStringLiteralLike(node) || ast.isJsxText(node) || ast.isTemplateHead(node) || ast.isTemplateMiddle(node) || ast.isTemplateTail(node)) add(node.text)
     node.forEachChild(visit)
   }
   for (const file of (await ts.parseSources(sources)).values()) visit(file)

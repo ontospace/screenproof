@@ -1,7 +1,9 @@
 // Facts of program code that connect it with the stylesheets.
 import type { Expression, Node, SourceFile } from "../../lang/ts"
 import type { CssSite } from "../../lang/css/model"
+import { tokenizeCss } from "../../lang/css/tokens"
 import { lineOf, unwrapExpr, type TsModule } from "../../verify/ast-utils"
+import { variableUses } from "../css-rules/model"
 import { possibleTexts, readClasses, type ClassReader } from "./classes"
 import { words } from "./model"
 
@@ -73,6 +75,38 @@ export const readScript = async (
   const texts = async (node: Expression): Promise<readonly string[] | undefined> => {
     const all = (await possibleTexts(reader, node)).map(({ text }) => text)
     return all.some((text) => text.includes("\0")) ? undefined : all
+  }
+  const recordCssVarReads = async (node: Expression | undefined): Promise<void> => {
+    if (node === undefined) return
+    const values = await texts(node)
+    if (values !== undefined) {
+      for (const text of values) {
+        if (!text.includes("var(")) continue
+        for (const use of variableUses(tokenizeCss(text))) out.reads.push({ ...at(node), name: use.name })
+      }
+      return
+    }
+    const inner = unwrapExpr(ts, node)
+    if (ts.isTemplateExpression(inner)) {
+      const chunks = [inner.head.text, ...inner.templateSpans.map(({ literal }) => literal.text)]
+      for (const chunk of chunks) {
+        if (!chunk.includes("var(")) continue
+        for (const use of variableUses(tokenizeCss(chunk))) out.reads.push({ ...at(node), name: use.name })
+      }
+    }
+  }
+  const isInsideStyleAttr = (node: Node): boolean => {
+    const parent = node.parent
+    if (parent === undefined || !ts.isObjectLiteralExpression(parent)) return false
+    let cur: Node = parent
+    while (cur.parent !== undefined && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent))) cur = cur.parent
+    return (
+      cur.parent !== undefined &&
+      ts.isJsxExpression(cur.parent) &&
+      cur.parent.parent !== undefined &&
+      ts.isJsxAttribute(cur.parent.parent) &&
+      cur.parent.parent.name.getText(source) === "style"
+    )
   }
   const property = async (node: Expression | undefined, kind: "sets" | "reads", valueNode?: Expression): Promise<void> => {
     if (node === undefined) return
@@ -212,14 +246,19 @@ export const readScript = async (
         const names = await texts(node.name.expression)
         for (const name of names ?? []) if (name.startsWith("--")) out.sets.push({ ...at(node), name, ...(values === undefined ? {} : { values }) })
       }
+      await recordCssVarReads(node.initializer)
       await visit(node.initializer)
       return
     }
+    if (ts.isPropertyAssignment(node) && isInsideStyleAttr(node)) await recordCssVarReads(node.initializer)
     await moduleUse(node)
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const { name, expression } = node.expression
       const args = node.arguments as readonly Expression[]
-      if (name.text === "setProperty") await property(args[0], "sets", args[1])
+      if (name.text === "setProperty") {
+        await property(args[0], "sets", args[1])
+        await recordCssVarReads(args[1])
+      }
       if (name.text === "getPropertyValue") await property(args[0], "reads")
       if (["add", "toggle", "replace", "remove"].includes(name.text) && ts.isPropertyAccessExpression(expression) && expression.name.text === "classList")
         for (const argument of name.text === "toggle" ? args.slice(0, 1) : name.text === "remove" ? [] : args)
@@ -227,7 +266,10 @@ export const readScript = async (
       if (name.text === "setAttribute" && args[0] !== undefined && args[1] !== undefined) {
         const names = await texts(args[0])
         if (names === undefined || names.includes("class")) await addClasses(args[1])
-        if (names?.includes("style") === true) out.motion.push(at(node))
+        if (names?.includes("style") === true) {
+          out.motion.push(at(node))
+          await recordCssVarReads(args[1])
+        }
       }
       if (inserts.has(name.text)) out.open.push({ ...at(node), reason: `'${name.text}' can insert markup` })
       if (name.text === "addEventListener" && args[0] !== undefined) {
@@ -251,6 +293,7 @@ export const readScript = async (
       if (name === "className") await addClasses(node.right)
       if (name === "innerHTML" || name === "outerHTML") out.open.push({ ...at(node), reason: `'${name}' inserts markup` })
       if (name === "cssText" || name.startsWith("transition") || name.startsWith("animation")) out.motion.push(at(node))
+      if (name === "cssText" || (ts.isPropertyAccessExpression(node.left.expression) && node.left.expression.name.text === "style")) await recordCssVarReads(node.right)
     }
     const children: Node[] = []
     ts.forEachChild(node, (child) => {

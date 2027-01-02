@@ -18,7 +18,8 @@ import { readProjectStyles, sassLoadPaths, type ProjectStyles } from "../extract
 import { buildCssProject, combinedSheet, type CssSheet } from "../extract/css-rules/model"
 import { defineCompilerPlugin, type AnalysisInput, type AnalysisReport, type AnalysisRule } from "../kernel/analysis"
 import type { CssSource } from "../lang/css/model"
-import { tailwindDirective } from "../lang/tailwind/compile"
+import { classCandidates, type CandidateFile } from "../lang/tailwind/candidates"
+import { compileTailwindCandidates, hasTailwindPackage, tailwindDirective } from "../lang/tailwind/compile"
 import type { ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 
 type Check = (world: StyleWorld, facts: ScriptFacts, options: CrossLangOptions, solve?: CssSolver) => Promise<CssVerdicts> | CssVerdicts
@@ -144,12 +145,18 @@ const definitions: readonly CssMarkupRuleDefinition[] = [
 ]
 
 const hasRelevantFile = (path: string): boolean => isStylePath(path) || isStyledComponent(path) || hasMarkup(path)
+const TAILWIND_CANDIDATES_SHEET = "<tailwind-candidates>.css"
+const TAILWIND_MARKUP_RE = /\.(?:html?|vue|svelte)$/i
+const TAILWIND_CODE_RE = /\.[cm]?[jt]sx?$/i
+const TAILWIND_EXPANDED_RULES = new Set(["css/undefined-class", "css/custom-property-mismatch"])
 
 interface LoadedWorld {
   readonly world: StyleWorld
+  readonly tailwindWorld?: StyleWorld
   readonly facts: ScriptFacts
   readonly styles: ProjectStyles
   readonly options: CrossLangOptions
+  readonly extraTrustBoundary: readonly TrustBoundaryItem[]
 }
 
 const loadWorld = async (input: AnalysisInput, rules: readonly string[]): Promise<LoadedWorld | undefined> => {
@@ -192,20 +199,67 @@ const loadWorld = async (input: AnalysisInput, rules: readonly string[]): Promis
   for (const [pagePath, page] of markup.pages) {
     if (page.sheets.length > 0) pageSheets.set(pagePath, combinedSheet(page.sheets, sources, pagePath))
   }
-  const tailwindActive =
-    styles.trustBoundary.some((item) => item.surface === "tailwindcss") ||
+  const hasFailedTailwindSheet = sources.some(
+    (s) =>
+      "origin" in s &&
+      typeof s.origin === "object" &&
+      s.origin !== null &&
+      "failure" in s.origin &&
+      s.origin.failure !== undefined &&
+      tailwindDirective(input.project.readFile(s.filePath) ?? "") !== undefined
+  )
+  const tailwindCompiled = styles.trustBoundary.some((item) => item.surface === "tailwindcss") && !hasFailedTailwindSheet
+  const tailwindFromStyles =
+    tailwindCompiled ||
     paths.some((path) => {
       if (!isStylePath(path)) return false
       const text = input.project.readFile(path)
       return text !== undefined && tailwindDirective(text) !== undefined
     })
+  const tailwindFromPkg = !tailwindFromStyles && hasTailwindPackage(input.project.readFile, paths)
+  const tailwindActive = tailwindFromStyles || tailwindFromPkg
+  const extraTrustBoundary: TrustBoundaryItem[] = []
+  let tailwindWorld: StyleWorld | undefined
+  let tailwindIncomplete = tailwindFromPkg
+  if (tailwindActive && !tailwindCompiled) {
+    const select = (pattern: RegExp): readonly CandidateFile[] =>
+      paths
+        .filter((path) => pattern.test(path))
+        .flatMap((path) => {
+          const source = input.project.readFile(path)
+          return source === undefined ? [] : [{ path, source }]
+        })
+    const candidates = await classCandidates(select(TAILWIND_MARKUP_RE), select(TAILWIND_CODE_RE))
+    const expansion = await compileTailwindCandidates(candidates, { root: input.project.rootDir, isIncomplete: true })
+    if (expansion !== undefined) {
+      const sheetInput: CssSource = { filePath: TAILWIND_CANDIDATES_SHEET, source: expansion.css }
+      const expandedSheet = combinedSheet([sheetInput], [sheetInput], TAILWIND_CANDIDATES_SHEET)
+      tailwindWorld = new StyleWorld({ ...css, sheets: [...css.sheets, expandedSheet] }, markup, facts.classes, scopes, pageSheets)
+      if (!expansion.complete) tailwindIncomplete = true
+      extraTrustBoundary.push({
+        surface: "tailwindcss",
+        reason: `tailwindcss ${expansion.version} expanded core utility and arbitrary-value candidates for css/undefined-class and css/custom-property-mismatch without running JS configuration or plugins.`,
+        mitigation: "Custom @theme, @plugin, and v3 tailwind.config.* classes outside core Tailwind v4 remain inconclusive.",
+      })
+    } else {
+      tailwindIncomplete = true
+    }
+  }
   const hasUnparsedStyles =
+    tailwindIncomplete ||
     styles.unavailable.length > 0 ||
     styles.unusedPartials.length > 0 ||
     sources.some((s) => "origin" in s && typeof s.origin === "object" && s.origin !== null && "failure" in s.origin && s.origin.failure !== undefined) ||
     css.sheets.some((sheet) => sheet.issues.length > 0) ||
     [...pageSheets.values()].some((sheet) => sheet.issues.length > 0)
-  return { world: new StyleWorld(css, markup, facts.classes, scopes, pageSheets), facts, styles, options: { tailwindActive, hasUnparsedStyles } }
+  return {
+    world: new StyleWorld(css, markup, facts.classes, scopes, pageSheets),
+    ...(tailwindWorld === undefined ? {} : { tailwindWorld }),
+    facts,
+    styles,
+    options: { tailwindActive, hasUnparsedStyles },
+    extraTrustBoundary,
+  }
 }
 
 const run = async (input: AnalysisInput, solver: CssSolver | undefined): Promise<AnalysisReport> => {
@@ -220,7 +274,7 @@ const run = async (input: AnalysisInput, solver: CssSolver | undefined): Promise
     selected.map(({ id }) => id)
   )
   if (loaded === undefined) return { findings, proved, trustBoundary, coveredRuleIds }
-  trustBoundary.push(...loaded.styles.trustBoundary)
+  trustBoundary.push(...loaded.styles.trustBoundary, ...loaded.extraTrustBoundary)
   const included = (file: string): boolean => input.onlyFiles === undefined || input.onlyFiles.has(file)
   const issues = loaded.world.all().flatMap((sheet) => sheet.issues)
   for (const rule of selected) {
@@ -229,7 +283,8 @@ const run = async (input: AnalysisInput, solver: CssSolver | undefined): Promise
       findings.push({ code: rule.id, location: input.project.rootDir, severity: "inconclusive", level: "unverified", message: "The analysis was cancelled." })
       continue
     }
-    const { findings: found, passed } = await rule.check(loaded.world, loaded.facts, loaded.options, rule.needs.includes("smt") && input.skipSmt !== true ? solver : undefined)
+    const targetWorld = TAILWIND_EXPANDED_RULES.has(rule.id) ? (loaded.tailwindWorld ?? loaded.world) : loaded.world
+    const { findings: found, passed } = await rule.check(targetWorld, loaded.facts, loaded.options, rule.needs.includes("smt") && input.skipSmt !== true ? solver : undefined)
     const open = new Set<string>()
     const seen = new Set<string>()
     for (const { file, line, subject, severity, message, witness } of found) {

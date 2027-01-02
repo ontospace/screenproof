@@ -39,6 +39,7 @@ export interface ShardWorkerInput {
   readonly enabledRuleIds: readonly string[]
   readonly deepEnabledRuleIds: readonly string[]
   readonly allProjectPaths?: readonly string[]
+  readonly capHit?: "max-files" | "max-duration"
   readonly skipSmt: boolean
   readonly skipFormal?: boolean
   readonly reactTreeGroup?: "a" | "b"
@@ -250,7 +251,9 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
             astCache,
             passMode: "per-file",
             ...opt("onlyFiles", onlyFiles),
-          }),
+            ...opt("allProjectPaths", input.allProjectPaths),
+            ...opt("capHit", input.capHit),
+          } as Parameters<typeof runFormalVerifiers>[0]),
       deepEnabledRuleIds.size === 0
         ? Promise.resolve(EMPTY_AUDIT)
         : runDeepAudit({
@@ -260,6 +263,7 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
             astCache,
             enabledRuleIds: deepEnabledRuleIds,
             ...opt("allProjectPaths", input.allProjectPaths),
+            ...opt("capHit", input.capHit),
             ...opt("cache", vcCache),
             ...opt("timeoutMs", input.timeoutMs),
             ...opt("onlyFiles", onlyFiles),

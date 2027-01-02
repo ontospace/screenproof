@@ -238,7 +238,7 @@ export const validateScreenproofConfig = (
 const isBunRuntime = (): boolean => typeof globalThis !== "undefined" && "Bun" in globalThis
 
 const loadTsViaTempFile = async (absPath: string): Promise<unknown> => {
-  const { ModuleKind, ScriptTarget, transpileModule } = await import("../lang/ts")
+  const [{ ScriptTarget }, { ModuleKind, transpileModule }] = await Promise.all([import("tsrs/ast"), import("../lang/ts")])
   const source = readFileSync(absPath, "utf8")
   const code = await transpileModule(source, absPath, { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 })
   const tmpPath = join(dirname(absPath), `.screenproof-cfg-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mjs`)

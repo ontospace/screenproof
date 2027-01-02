@@ -151,3 +151,87 @@ export const compileTailwind = async (project: StyleProject, entries: readonly C
   }
   return { sheets: await Promise.all(entries.map(compile)), version }
 }
+
+const isPackageJson = (path: string): boolean => path === "package.json" || path.endsWith("/package.json")
+
+const declaresTailwind = (text: string | undefined): boolean => {
+  if (text === undefined) return false
+  try {
+    const parsed = JSON.parse(text) as { readonly dependencies?: Record<string, unknown>; readonly devDependencies?: Record<string, unknown> }
+    return typeof parsed.dependencies?.["tailwindcss"] === "string" || typeof parsed.devDependencies?.["tailwindcss"] === "string"
+  } catch {
+    return false
+  }
+}
+
+/** Detect whether a project snapshot's package.json declares tailwindcss (browser-safe, uses readFile only). */
+export const hasTailwindPackage = (readFile: (path: string) => string | undefined, paths: readonly string[]): boolean => {
+  for (const path of paths) {
+    if (isPackageJson(path) && declaresTailwind(readFile(path))) return true
+  }
+  return declaresTailwind(readFile("package.json"))
+}
+
+const installedFallback = (): Installed | undefined => {
+  const path = nodeBuiltin("node:path")
+  const mod = nodeBuiltin("node:module")
+  if (path === undefined || mod === undefined) return undefined
+  try {
+    const load = mod.createRequire(import.meta.url)
+    const manifest = load.resolve("tailwindcss/package.json")
+    const { version } = load(manifest) as { readonly version: string }
+    if (Number.parseInt(version, 10) < 4) return undefined
+    const loaded = load("tailwindcss") as Partial<Tailwind>
+    return typeof loaded.compile === "function" ? { version, folder: path.dirname(manifest), module: loaded as Tailwind } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export interface TailwindCandidateExpansion {
+  readonly css: string
+  readonly version: string
+  /** True only when the project's own Tailwind v4 compiler compiled cleanly without JS config, plugins, or missing imports. */
+  readonly complete: boolean
+}
+
+export interface TailwindCandidateOptions {
+  readonly root?: string
+  readonly isIncomplete?: boolean
+}
+
+/**
+ * Expand candidate class names through the real Tailwind CSS v4 compiler without running JS configs or plugins.
+ * Prefers the project's installed Tailwind v4; falls back to Screenproof's resolvable Tailwind v4 when absent or v3.
+ */
+export const compileTailwindCandidates = async (candidates: ReadonlySet<string>, options: TailwindCandidateOptions = {}): Promise<TailwindCandidateExpansion | undefined> => {
+  if (candidates.size === 0) return undefined
+  const fs = nodeBuiltin("node:fs")
+  const path = nodeBuiltin("node:path")
+  if (fs === undefined || path === undefined) return undefined
+  const projectFound = options.root === undefined ? undefined : installed(options.root)
+  const usingProject = projectFound?.module !== undefined
+  const chosen = usingProject ? projectFound : installedFallback()
+  if (chosen?.module === undefined) return undefined
+  const { version, folder, module } = chosen
+  const fromPackage = (id: string): string | undefined => {
+    const name = id === "tailwindcss" ? "index.css" : id.slice("tailwindcss/".length)
+    return [name, `${name}.css`].map((file) => path.join(folder, file)).find((file) => path.dirname(file) === folder && file.endsWith(".css") && fs.existsSync(file))
+  }
+  try {
+    const compiled = await module.compile('@import "tailwindcss";', {
+      base: folder,
+      loadStylesheet: async (id) => {
+        const file = isPackage(id) ? fromPackage(id) : undefined
+        if (file === undefined) throw new TailwindGap(`'${id}' is unavailable`)
+        return { path: file, base: path.dirname(file), content: fs.readFileSync(file, "utf8") }
+      },
+      loadModule: async (id) => {
+        throw new TailwindGap(id)
+      },
+    })
+    return { css: compiled.build([...candidates]), version, complete: usingProject && options.isIncomplete !== true }
+  } catch {
+    return undefined
+  }
+}
