@@ -1,3 +1,4 @@
+import { libraryResult } from "./float-input-library"
 import { callOwn } from "./float-object-intrinsics"
 import { noteImport } from "./float-imports"
 import { flatMapAsync } from "../../lang/ts/async"
@@ -116,6 +117,7 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
       }
       if (node.questionDotToken !== undefined) observe(target)
       else demand(st, target)
+      if (target.kind === "known-object" && target.library) return await one(st, libraryResult(m, st, target, r.values))
       if (target.kind === "known-object" && target.intrinsic) {
         const result = await callOwn(host, node, st, target, recv, r.values, frame)
         if (result) return result

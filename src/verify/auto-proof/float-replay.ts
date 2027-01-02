@@ -154,7 +154,7 @@ export const captureCases = (cases: readonly BranchCase[]): PreparedCase[] => ca
 export const captureSources = (files: readonly AutoProofFile[]): AutoProofFile[] =>
   files.map(({ path, code, imports }) => ({ path, code, ...(imports ? { imports: new Map(imports) } : {}) }))
 
-const materialize = (m: FloatModel, s: FlowState, input: PreparedCase): Value[] => {
+export const materialize = (m: FloatModel, s: FlowState, input: PreparedCase): Value[] => {
   const objects = input.objects.map(({ length, present }) => {
     if (length === undefined) return m.allocate(s, "record", "replay object")
     const sparse = present && present.size !== length ? { dense: FALSE, slots: { end: length, present } } : {}

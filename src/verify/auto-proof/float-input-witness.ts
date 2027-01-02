@@ -1,5 +1,7 @@
 import type { ReceiptClaim } from "../../receipt"
 import type { TsNode, TsSourceFile } from "../ast-utils"
+import { withTrialLibrary } from "./float-input-library"
+import { libraryTrials } from "./float-library-trials"
 import { inputTrials } from "./float-input-trials"
 import { symbolCell, type FloatModel, type Fn, type Obligation } from "./float-model"
 import { directEntry } from "./float-functions"
@@ -13,15 +15,24 @@ const ruleId = "ts/unreachable-or-assertion-fail"
  * A single reached arm leaves the other side open. No evidence about
  * another obligation, even at this source position, transfers here. */
 export const openGuard = (paths: readonly Obligation[]) =>
-  paths.length > 0 && paths.every((o) => o.branchGuard && o.node === paths[0]!.node && !o.unreachable && o.code === ruleId && o.why !== undefined)
+  paths.length > 0 &&
+  paths.every(
+    (o) =>
+      o.branchGuard &&
+      o.node === paths[0]!.node &&
+      o.code === ruleId &&
+      o.unreachable === paths[0]!.unreachable &&
+      (o.unreachable ? o.bad !== undefined && o.state.unresolvedImports !== undefined : o.why !== undefined)
+  )
 export const checkedPair = (paths: readonly Obligation[], pair?: readonly BranchEvidence[]): ReceiptClaim | undefined => {
   if (!pair?.length || !openGuard(paths)) return
   const [yes, no] = pair
   if (yes?.status !== "reachable" || no?.status !== "reachable" || yes.arm !== "then" || no.arm !== "else" || !yes.witness.length || !no.witness.length) return
+  const premises = [...new Set([...(yes.premises ?? []), ...(no.premises ?? [])])]
   return {
     ruleId,
     subject: yes.location,
-    property: `Both arms of \`${yes.condition}\` are reachable at column ${yes.column}.`,
+    property: `Both arms of \`${yes.condition}\` are reachable at column ${yes.column}.` + (premises.length ? " " + premises.join(" ") : ""),
     level: yes.level === "smt-proved" && no.level === "smt-proved" ? "smt-proved" : "static-ir-proved",
     detail: [yes, no].map((arm) => `${arm.arm} via ${[...arm.witness, ...arm.queryDigests].join(", ")}`).join(". "),
   }
@@ -78,43 +89,61 @@ export const explainWithInputs = async (m: FloatModel, sources: readonly TsSourc
       const targets = new Set([...possible].map((n) => audit.get(n)![0]!.location))
       if (!targets.size) continue
       const opts = { ...m.opts, explainBranches: targets, enabledRuleIds: new Set([ruleId]) }
-      for await (const trial of inputTrials(m, fn, name)) {
-        if (m.opts.signal?.aborted) return audit
-        const { call } = trial
-        let ready = false
-        const model = await lowerReplay(m.prog, sources, opts, {
-          fn,
-          async prepare(replay, s) {
-            const live = s.cells.get(cell)
-            if (!directEntry(m.ts, live, fn) || s.gaps.size || !s.concrete || s.effects) {
-              s.gaps.add("the selected export is unavailable at startup")
-              return
-            }
-            const args = await trial.prepare(replay, s)
-            if (!args) {
-              s.gaps.add("the trial does not bind the declared input")
-              return
-            }
-            ready = true
-            replay.compareInput = trial.observe
-            s.notes.push(call)
-            return args
-          },
-        })
-        if (!ready) break
-        trial.expand?.(model)
-        for (const [node, pair] of await auditBranchSites(model, files)) {
-          if (!missing.has(node)) continue
-          const result = audit.get(node)!
-          for (const item of pair) {
-            if (item.status !== "reachable" || !item.witness.includes(call)) continue
-            const index = result.findIndex((arm) => arm.arm === item.arm && arm.status === "inconclusive")
-            if (index !== -1) result[index] = item
-          }
-          if (result.every((arm) => arm.status !== "inconclusive")) missing.delete(node)
-        }
+      for (const trials of [inputTrials(m, fn, name), libraryTrials(m, fn, name, sources)]) {
         if (![...possible].some((n) => missing.has(n))) break
+        for await (const trial of trials) {
+          if (m.opts.signal?.aborted) return audit
+          const { call } = trial
+          let ready = false
+          const model = await lowerReplay(m.prog, sources, trial.library ? withTrialLibrary(opts, trial.library) : opts, {
+            fn,
+            async prepare(replay, s) {
+              const live = s.cells.get(cell)
+              if (!directEntry(m.ts, live, fn) || s.gaps.size || !s.concrete || s.effects) {
+                s.gaps.add("the selected export is unavailable at startup")
+                return
+              }
+              const args = await trial.prepare(replay, s)
+              if (!args) {
+                s.gaps.add("the trial does not bind the declared input")
+                return
+              }
+              ready = true
+              replay.compareInput = trial.observe
+              s.notes.push(call)
+              return args
+            },
+          })
+          if (!ready) break
+          trial.expand?.(model)
+          for (const [node, pair] of await auditBranchSites(model, files)) {
+            if (!missing.has(node)) continue
+            const result = audit.get(node)!
+            for (const item of pair) {
+              if (item.status !== "reachable" || !item.witness.includes(call)) continue
+              const index = result.findIndex((arm) => arm.arm === item.arm && arm.status === "inconclusive")
+              if (index !== -1) result[index] = item
+            }
+            if (result.every((arm) => arm.status !== "inconclusive")) missing.delete(node)
+          }
+          if (![...possible].some((n) => missing.has(n))) break
+        }
       }
     }
   return audit
+}
+
+export const branchPremises = (evidence: Map<TsNode, BranchEvidence[]> | undefined) => {
+  const affected = Array.from(evidence?.values() ?? []).flat()
+  return affected.flatMap((item) =>
+    item.status === "reachable" && item.premises
+      ? [
+          {
+            surface: "auto-proof:branch-premise@" + item.location + ":" + item.column + " " + item.arm,
+            reason: item.premises.join(" "),
+            mitigation: "Check these exported calls with your installed runtime modules.",
+          },
+        ]
+      : []
+  )
 }

@@ -1,6 +1,7 @@
 // Optional audit evidence. A satisfiable induction step or opaque call is
 // insufficient to exhibit an execution. Require a concrete prefix and replay
 // the model against the original guards, including their domain constraints.
+import { importPremises } from "./float-input-library"
 import type { TsNode, TsSourceFile } from "../ast-utils"
 import { factsOf } from "./float-loop"
 import { importReason } from "./float-imports"
@@ -32,11 +33,13 @@ const checkArm = async (m: FloatModel, site: Site, paths: readonly Obligation[],
     if (decision.digest) digests.add(decision.digest)
     if (decision.status === "sat" && o.state.concrete && !o.state.unresolvedImports) {
       const values = witnessText(decision.witness)
+      const premises = importPremises(m, o.state)
       return {
         ...base,
         status: "reachable",
+        ...(premises ? { premises } : {}),
         level: decision.level ?? "static-ir-proved",
-        witness: [...(values ? [values] : []), ...o.state.notes],
+        witness: [...(values ? [values] : []), ...o.state.notes.filter((n) => !premises?.includes(n))],
         queryDigests: decision.digest ? [decision.digest] : [],
       }
     }

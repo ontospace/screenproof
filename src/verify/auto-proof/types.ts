@@ -33,7 +33,7 @@ export type BranchEvidence = {
 } & (
   | { readonly status: "inconclusive"; readonly reason: string; readonly abstractFeasible: boolean }
   | ({ readonly level: "smt-proved" | "static-ir-proved"; readonly queryDigests: readonly string[] } & (
-      | { readonly status: "reachable"; readonly witness: readonly string[] }
+      | { readonly status: "reachable"; readonly witness: readonly string[]; readonly premises?: readonly string[] }
       | { readonly status: "unreachable" }
     ))
 )

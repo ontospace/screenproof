@@ -1,9 +1,10 @@
 import type { Identifier } from "../../lang/ts"
-import type { FloatModel, FlowState } from "./float-model"
+import { libraryImport } from "./float-input-library"
+import type { FloatModel, FlowState, Value } from "./float-model"
 
 // Look up the *local* binding. Following the alias straight to its target
 // loses the import declaration exactly when the module is not available.
-const unavailable = async (m: FloatModel, node: Identifier): Promise<string | undefined> => {
+const unavailable = async (m: FloatModel, s: FlowState, node: Identifier): Promise<string | Value | undefined> => {
   const { ts, prog } = m
   const sym = ts.isShorthandPropertyAssignment(node.parent) ? await prog.checker.getShorthandAssignmentValueSymbol(node.parent) : await prog.checker.getSymbolAtLocation(node)
   if (!sym || !(sym.flags & ts.SymbolFlags.Alias)) return
@@ -15,6 +16,10 @@ const unavailable = async (m: FloatModel, node: Identifier): Promise<string | un
     const source = node.getSourceFile()
     const target = prog.resolveSourceFile(source.fileName, spec.text)
     if (target && !target.isDeclarationFile && (await prog.symbolOf(node))?.valueDeclaration) continue
+    if (!target && m.replayingInput && !(await prog.checker.getSymbolAtLocation(spec))) {
+      const supplied = libraryImport(m, s, spec.text, decl)
+      if (supplied) return supplied
+    }
     const line = source.getLineAndCharacterOfPosition(decl.getStart(source)).line + 1
     return "unresolved runtime import " + JSON.stringify(spec.text) + " bound as " + node.text + " at " + source.fileName + ":" + line
   }
@@ -23,8 +28,9 @@ const unavailable = async (m: FloatModel, node: Identifier): Promise<string | un
 /** The ordinary transfer can overapproximate a missing dependency. Its
  * arbitrary result cannot witness the existence of an actual execution.
  * Only evaluated reads contribute this premise, including indirect calls. */
-export const noteImport = async (m: FloatModel, s: FlowState, node: Identifier): Promise<void> => {
-  const reason = await unavailable(m, node)
+export const noteImport = async (m: FloatModel, s: FlowState, node: Identifier): Promise<Value | undefined> => {
+  const reason = await unavailable(m, s, node)
+  if (typeof reason !== "string") return reason
   if (!reason || s.unresolvedImports?.has(reason)) return
   s.unresolvedImports = new Set(s.unresolvedImports).add(reason)
   if (m.replayingInput) s.gaps.add(reason)

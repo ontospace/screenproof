@@ -7,6 +7,7 @@ import { typedArrayAnnotation } from "./float-types"
 import type { TsNode } from "../ast-utils"
 
 export interface InputTrial {
+  readonly library?: import("./float-input-library").TrialLibrary
   readonly call: string
   readonly prepare: (m: FloatModel, s: FlowState) => Promise<Value[] | undefined>
   readonly observe: NonNullable<FloatModel["compareInput"]>

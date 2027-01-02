@@ -6,7 +6,7 @@ import { loopDemand } from "./float-safety-plan"
 import { importBoundaries, importReason } from "./float-imports"
 import { groupImportIssues } from "./float-import-report"
 import { projectArrayOperations } from "./float-local-arrays"
-import { checkedPair, explainWithInputs, openGuard } from "./float-input-witness"
+import { branchPremises, checkedPair, explainWithInputs, openGuard } from "./float-input-witness"
 import { demands } from "./float-demand"
 import { availableParallelism } from "node:os"
 // Report a site once. Positive proof claims require all modeled paths to discharge the same obligation.
@@ -36,7 +36,6 @@ const locate = (node: TsNode, files: ReadonlyMap<TsSourceFile, string>) => {
   const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf))
   return { location: `${file}:${pos.line + 1}`, column: pos.character + 1 }
 }
-
 const classGap = (m: FloatModel, node: TsNode): string | undefined => {
   for (let owner: TsNode | undefined = node; owner; owner = owner.parent) {
     if (m.ts.isClassLike(owner)) {
@@ -420,6 +419,7 @@ export const reportFloatProgram = async (
         completed[i] = result
       }
     }
+  out.trustBoundary.push(...branchPremises(evidence))
   groupImportIssues(completed, sites)
   for (const result of completed) {
     if (!result) continue

@@ -1,5 +1,6 @@
 // The intrinsic is attached to the evaluated value, not to a spelling at
 // the call site. Alias reads and lexical shadowing therefore use the store.
+import { libraryProperty, type LibraryValue } from "./float-input-library"
 import type { CallExpression } from "../../lang/ts"
 import { hasIndex } from "./float-array"
 import { observe } from "./float-demand"
@@ -11,7 +12,7 @@ import type { JsPropertyKey } from "./float-symbols"
 import { literal, validIndex, type Term } from "./float-terms"
 
 type Identity = "Object" | "prototype" | "hasOwn" | "hasOwnProperty" | "call"
-export type KnownObject = {
+export type KnownObject = LibraryValue & {
   readonly kind: "known-object"
   readonly callable?: boolean
   readonly symbolMethod?: "for" | "keyFor"
@@ -23,6 +24,7 @@ export const intrinsic = (name: Identity) => value({ kind: "known-object", intri
 
 export const objectProperty = (s: FlowState, v: Value, key: JsPropertyKey): Value | undefined => {
   if (v.kind !== "known-object" || s.effects) return
+  if (v.library) return libraryProperty(s, v, key)
   if (v.intrinsic === "Object" && (key === "prototype" || key === "hasOwn")) return intrinsic(key)
   if (v.intrinsic === "prototype" && key === "constructor") return intrinsic("Object")
   if (v.intrinsic === "prototype" && key === "hasOwnProperty") return intrinsic("hasOwnProperty")
