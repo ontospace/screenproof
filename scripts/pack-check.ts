@@ -48,8 +48,8 @@ const retry = definePlugin({
   rules: [defineSourceRule({
     id: "example/delay", title: "Positive retry delay", engine: "z3",
     trustBoundary: "Safe integer delays on imported calls",
-    check({ calls, prove }) {
-      for (const call of calls({ from: "client", name: "retry" })) prove(call, gt(call.integer(0, "delay"), 0));
+    async check({ calls, prove }) {
+      for (const call of await calls({ from: "client", name: "retry" })) prove(call, gt(await call.integer(0, "delay"), 0));
     }
   })]
 });
@@ -306,6 +306,7 @@ const verifyTypecheck = (consumer: string): void => {
         {
           compilerOptions: {
             target: "ES2024",
+            lib: ["ES2024", "ESNext.Disposable", "DOM"],
             module: cfg.module,
             moduleResolution: cfg.moduleResolution,
             strict: true,

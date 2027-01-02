@@ -184,7 +184,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
           line: subject.line,
           column: 1,
           functionName: subject.name,
-          message: `Could not establish that the preconditions of "${subject.name}" are satisfiable.${probeRes.status === "timeout" ? " The solver timed out." : probeRes.reason !== undefined ? ` ${scrubDafnyTempPaths(probeRes.reason)}` : ""}`,
+          message: `Could not establish that the preconditions of "${subject.name}" are satisfiable.${opts.signal?.aborted ? " Verification was aborted." : probeRes.status === "timeout" ? " The solver timed out." : probeRes.reason !== undefined ? ` ${scrubDafnyTempPaths(probeRes.reason)}` : ""}`,
         }
         return incompleteBatch(finding, activeEmitted.dfySource, probeRes.status === "timeout" || probeRes.status === "unavailable" ? probeRes.status : "unknown")
       }

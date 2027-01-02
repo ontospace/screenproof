@@ -56,7 +56,8 @@ export interface CrossOriginReport {
  * OAuth `response_type=code` PKCE traces, and WebAuthn assertion traces.
  */
 export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput[], options: CrossOriginOptions): Promise<CrossOriginReport> => {
-  const ts = await import("../../lang/ts")
+  const [ast, compiler] = await Promise.all([import("tsrs/ast"), import("../../lang/ts")])
+  const ts = { ...ast, ...compiler }
   const findings: CrossOriginFinding[] = []
   const guardChecks: { location: string; result: OriginGuardCheckResult }[] = []
   const ignoredNonWindowCalls: string[] = []

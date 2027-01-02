@@ -11,6 +11,7 @@ The `typescript` runtime dependency has been removed. All TypeScript and JavaScr
 - Syntax helpers stay synchronous on plain `tsrs/ast` nodes; type-checker queries return promises (`await checker.getTypeAtLocation(...)`).
 - Missing compiler binary, cancellation, or lost compiler process returns `inconclusive` instead of falling back to an untyped pass.
 - The VC cache key version was bumped, so first runs after upgrading rebuild cached proofs.
+- If your `tsconfig.json` sets `"skipLibCheck": false`, include `"ESNext.Disposable"` and `"DOM"` in `"lib"` (or use `"target": "ESNext"` with `"DOM"`), because `tsrs`, `@prisma/prisma-schema-wasm`, and `svelte` declarations reference `Symbol.dispose`, `Symbol.asyncDispose`, and DOM types.
 
 ### 2. Checker, parser, and plugin helpers are now async
 

@@ -30,11 +30,12 @@ export const loadTypeScript = async (override?: TsModule): Promise<TsModule | un
   if (override !== undefined) return override
   if (cachedTs !== undefined) return cachedTs ?? undefined
   try {
-    const compiler = await import("../lang/ts")
+    const [ast, compiler] = await Promise.all([import("tsrs/ast"), import("../lang/ts")])
+    const merged: TsModule = { ...ast, ...compiler }
     // The module loads without the native compiler. Start it here, so that a missing binary is reported once.
-    await compiler.compilerApi()
-    cachedTs = compiler
-    return compiler
+    await merged.compilerApi()
+    cachedTs = merged
+    return merged
   } catch {
     cachedTs = null
     return undefined
