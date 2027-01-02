@@ -13,6 +13,8 @@ import { applyBatch, commit, initialize, renderUntilCommit as render, RERENDER_L
 import { hasOpaque } from "./values"
 import { finding, fork, type Component, type Outcome, type RunState, type Runtime, type Value, ReactExplorationLimit } from "./model"
 import { checkHooks, checkRefs, checkSnapshots, compareReturnedLists, hasMaterializedList, eventRuns, visitListOutput } from "./render-checks"
+import { searchResponseWitness } from "./response-search"
+import { stringifyReactResponseScenario } from "./response-replay"
 import { searchEffectWitness, describeScenario } from "./effect-search"
 import { checkTermination } from "./termination"
 import { checkTree } from "./tree-check"
@@ -98,6 +100,41 @@ const componentReport = async (base: Runtime, opts: Options): Promise<ReactVerif
   } catch (err) {
     if (!(err instanceof ReactExplorationLimit)) throw err
     ordinary = emptyReport(rt.component.name, true, err.message)
+  }
+  if (!ordinary.findings.some((f) => f.code === "async-unmount-race" && f.severity === "error")) {
+    const found = await searchResponseWitness(rt)
+    if (found) {
+      const { scenario, report } = found
+      const replay = stringifyReactResponseScenario(scenario)
+      const ruleId = "react/async-unmount-race"
+      const checked = mergeChecks([ordinary.checked, [{ ruleId, count: report.traces.length, level: "bounded-model-checked" }]])
+      const assumptions =
+        "This schedule assumes independently completing provider responses for the observed arguments. It covers one update and two competing requests, at most 8 continuations per request and 96 transitions."
+      const findings = report.findings.map((f) => ({
+        ...f,
+        severity: "warning" as const,
+        counterexample: [f.counterexample, assumptions, "React response replay " + replay].join("\n"),
+      }))
+      const locations = new Set(findings.map((f) => [f.fileName, f.line, f.column].join(":")))
+      ordinary = {
+        ...ordinary,
+        checked,
+        proofLevel: reportLevel(checked),
+        responseScenarios: [scenario],
+        findings: [
+          ...ordinary.findings.filter((f) => !(f.code === "async-unmount-race" && f.severity === "info" && locations.has([f.fileName, f.line, f.column].join(":")))),
+          ...findings,
+        ],
+        trustBoundary: [
+          ...ordinary.trustBoundary,
+          {
+            surface: "Response order for " + rt.component.name + " in " + rt.component.node.getSourceFile().fileName,
+            reason: assumptions,
+            mitigation: "Check the provider contracts. Use parseReactResponseScenario and verifyReactResponseScenario to replay the supplied inputs.",
+          },
+        ],
+      }
+    }
   }
   if (ordinary.termination.status === "fail") return ordinary
   const witness = await searchEffectWitness(rt, opts)
@@ -306,6 +343,7 @@ export const verifyReactComponent = async (source: string, opts: ReactComponentA
     checked,
     findings: reports.flatMap((r) => r.findings),
     receipts: reports.flatMap((r) => r.receipts),
+    responseScenarios: reports.flatMap((r) => r.responseScenarios ?? []),
     effectScenarios: reports.flatMap((r) => r.effectScenarios ?? []),
     trustBoundary: [...new Map(reports.flatMap((r) => r.trustBoundary.map((b) => [b.surface, b] as const))).values()],
   }

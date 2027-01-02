@@ -2,7 +2,7 @@ import { loadTypeScript } from "../ast-utils"
 import { createDataflowProgram, type DataflowProgram } from "../ts-dataflow"
 import { compareResponses, flushEffectUpdates, responseProgress } from "./async-race"
 import { findComponents } from "./bindings"
-import { dispatchScenario, effectEnvironment, exposedHandlers, type ReactEffectScenario, type ReactInput } from "./effect-environment"
+import { dispatchScenario, effectEnvironment, exposedHandlers, type ReactEffectScenario, type ReactInput, type ObserveRequest } from "./effect-environment"
 import { ReactEvidence } from "./evidence"
 import { commit, initialize, renderUntilCommit, type CommittedOutcome } from "./lifecycle"
 import { createState, fork, ReactExplorationLimit, type RunState, type Runtime, type Value } from "./model"
@@ -56,7 +56,7 @@ const rendered = async function* (rt: Runtime, state: RunState, props: Value, wo
 
 /** Replay the given update against the state of the original mount. Never
  * synthesize a call to a hidden event handler or an unobserved state setter. */
-export const runResponseScenario = async (base: Runtime, scenario: ReactResponseScenario): Promise<ResponseScenarioResult> => {
+export const runResponseScenario = async (base: Runtime, scenario: ReactResponseScenario, observe?: ObserveRequest): Promise<ResponseScenarioResult> => {
   const fail = (reason: string) => incomplete(scenario, reason)
   if (base.options.signal?.aborted) return fail("Scenario cancelled.")
   if ((scenario.event !== undefined) === "nextProps" in scenario) return fail("Select exactly one event or one parent update.")
@@ -66,7 +66,7 @@ export const runResponseScenario = async (base: Runtime, scenario: ReactResponse
   const work = responseProgress(evidence)
   try {
     const state = createState()
-    const env = effectEnvironment(state, scenario)
+    const env = effectEnvironment(state, scenario, observe)
     const nextProps = env.materialize(scenario.nextProps)
     const rt: Runtime = {
       ...base,
@@ -77,7 +77,7 @@ export const runResponseScenario = async (base: Runtime, scenario: ReactResponse
     if (starts.length !== 1 || start?.kind !== "done") return fail("The module has no unique initial state.")
     for await (const mounted of rendered(rt, start.state, env.props, work)) {
       if (!scenario.event) {
-        for await (const updated of rendered(rt, fork(mounted.state), nextProps, work, mounted)) await compareResponses(rt, evidence, updated, work)
+        for await (const updated of rendered(rt, fork(mounted.state), nextProps, work, mounted)) if (!observe) await compareResponses(rt, evidence, updated, work)
         continue
       }
       const handlers = exposedHandlers(mounted.commit.output, scenario.event)
@@ -92,10 +92,11 @@ export const runResponseScenario = async (base: Runtime, scenario: ReactResponse
           work.gap("Event dispatch did not complete.")
           continue
         }
-        for await (const updated of flushEffectUpdates(rt, { state: event.state, commit: mounted.commit }, work)) await compareResponses(rt, evidence, updated, work)
+        for await (const updated of flushEffectUpdates(rt, { state: event.state, commit: mounted.commit }, work)) if (!observe) await compareResponses(rt, evidence, updated, work)
       }
     }
     if (base.options.signal?.aborted) return fail("Scenario cancelled.")
+    if (observe) return fail("Only request arguments were observed.")
     const reason = evidence.report.flatMap((check) => check.reasons ?? []).join(" ")
     if (!evidence.findings.length && (reason || !work.traces.size)) return fail(reason || "No pair of competing requests reached both settlements.")
     return {

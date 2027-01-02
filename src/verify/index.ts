@@ -23,7 +23,15 @@ export { verifyStorageLensMigration } from "./lens/index"
 export { verifyOcapConfinement } from "./ocap/index"
 export { verifyProtoClobber } from "./proto-clobber/index"
 export type { ReactRuleCheck, ReactComponentAnalysisOptions, ReactTreeAnalysisOptions } from "./react/index"
-export { verifyReactComponent, verifyReactTree, verifyReactEffectScenario, verifyReactResponseScenario, ReactProvider } from "./react/index"
+export {
+  verifyReactComponent,
+  verifyReactTree,
+  verifyReactEffectScenario,
+  stringifyReactResponseScenario,
+  parseReactResponseScenario,
+  verifyReactResponseScenario,
+  ReactProvider,
+} from "./react/index"
 export type { ReactInput, ReactResponseScenario, ResponseScenarioResult, ReactEffectScenario, ReactDelivery, EffectScenarioResult } from "./react/index"
 export { verifyRenderCostBudget, verifyRenderCostSource } from "./render-cost/index"
 export { verifySanitizerDominance } from "./sanitizer/index"

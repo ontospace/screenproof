@@ -88,6 +88,9 @@ export interface ReactRuleCheck {
 }
 
 export interface ReactVerificationReport {
+  /** Conditional response-order witnesses, with observable call arguments
+   * and service assumptions. Replay with verifyReactResponseScenario. */
+  readonly responseScenarios?: readonly import("./response-scenario").ReactResponseScenario[]
   /** Conditional counterexamples, directly replayable with verifyReactEffectScenario. */
   readonly effectScenarios?: readonly import("./effect-environment").ReactEffectScenario[]
   readonly ok: boolean

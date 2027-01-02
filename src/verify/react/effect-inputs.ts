@@ -17,6 +17,13 @@ export interface Shape {
   tuple?: boolean
   spread?: boolean
   result?: Shape
+  request?: boolean
+  instantiate?: boolean
+  projected?: boolean
+  prop?: boolean
+  prefix?: string
+  list?: boolean
+  item?: Shape
 }
 export interface Registration {
   readonly capture: Shape
@@ -29,7 +36,7 @@ export interface RequestSpace {
   readonly imports: Map<string, { readonly from: string; readonly name: string; readonly cell: Shape }>
   readonly tests: Set<Shape>
   readonly registrations: Registration[]
-  readonly events: { readonly prop: string; readonly element: string }[]
+  readonly events: { readonly prop: string; readonly element: string; readonly input?: Shape }[]
 }
 
 const cell = (label: string): Shape => ({ fields: new Map(), choices: new Set(), label })
@@ -38,6 +45,7 @@ const member = (base: Shape | undefined, name: string): Shape | undefined => {
   let shape = base.fields.get(name)
   if (!shape) {
     shape = cell(base.label + "." + name)
+    if (base.prop) shape.prop = true
     if (base.helper) shape.helper = !isHookName(name)
     base.fields.set(name, shape)
   }
@@ -46,10 +54,11 @@ const member = (base: Shape | undefined, name: string): Shape | undefined => {
 
 // Discover object, tuple and call structure by following bound values.
 // Resolved implementations always run through the ordinary interpreter.
-export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
+export const externalInputs = async (rt: Runtime, responses = false): Promise<RequestSpace> => {
   const p = rt.program
   const { ts } = p
   const props = cell("props")
+  if (responses) props.prop = true
   const space: RequestSpace = { props, imports: new Map(), tests: new Set(), registrations: [], events: [] }
   const entries = new Map<ParameterDeclaration, Shape>()
   const stateReads = new Map<BindingElement, Shape>()
@@ -134,10 +143,26 @@ export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
       if (ts.isVariableDeclaration(d) && d.initializer) return await source(d.initializer)
       return external(d)
     }
+    if (responses && ts.isAwaitExpression(e)) {
+      const result = await source(e.expression)
+      if (result) result.request = true
+      return result
+    }
+    if (responses && ts.isNewExpression(e)) {
+      const ctor = await source(e.expression)
+      if (!ctor) return
+      ctor.instantiate = true
+      for (const arg of e.arguments ?? []) await source(arg)
+      return (ctor.result ??= cell(ctor.label + " instance"))
+    }
     if (ts.isPropertyAccessExpression(e)) return member(await source(e.expression), e.name.text)
     if (ts.isElementAccessExpression(e)) {
       const k = e.argumentExpression
-      if (ts.isNumericLiteral(k) || ts.isStringLiteralLike(k)) return member(await source(e.expression), k.text)
+      if (ts.isNumericLiteral(k) || ts.isStringLiteralLike(k)) {
+        const base = await source(e.expression)
+        if (responses && base && ts.isNumericLiteral(k)) base.tuple = true
+        return member(base, k.text)
+      }
       return
     }
     if (ts.isConditionalExpression(e)) return (await source(e.whenTrue)) ?? (await source(e.whenFalse))
@@ -157,8 +182,15 @@ export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
         return member(receiver, "0")
       }
     }
+    if (responses && ts.isPropertyAccessExpression(callee)) {
+      const receiver = await source(callee.expression)
+      const method = callee.name.text
+      if (receiver && method === "startsWith" && e.arguments[0] && ts.isStringLiteralLike(e.arguments[0])) receiver.prefix = e.arguments[0].text
+      if (receiver && ["map", "filter", "forEach", "find", "some", "every"].includes(method)) receiver.list = true
+    }
     const call = await source(callee)
     if (!call) return
+    if (responses && !call.prop && e.arguments[0] && (await source(e.arguments[0]))?.prop) call.projected = true
     return (call.result ??= cell(call.label + "()"))
   }
   const source = async (expr: Expression): Promise<Shape | undefined> => {
@@ -170,6 +202,15 @@ export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
     if (out && !out.domain) {
       const t = await p.checker.getTypeAtLocation(e)
       const options = t.isUnion() ? t.types : [t]
+      if (responses && out.type === "unknown") {
+        const flags = ts.TypeFlags
+        const parts = options.filter((v) => !(v.flags & (flags.Null | flags.Undefined)))
+        if (parts.length) {
+          if (parts.every((v) => v.flags & flags.BooleanLike)) out.type = "boolean"
+          if (parts.every((v) => v.flags & flags.NumberLike)) out.type = "number"
+          if (parts.every((v) => v.flags & flags.StringLike)) out.type = "string"
+        }
+      }
       if (options.every((v) => v.isStringLiteral())) out.domain = new Set(options.map((v) => v.value))
     }
     nodes.set(e, out)
@@ -188,6 +229,13 @@ export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
     const info = decl && importInfo(rt, decl)
     if (!info || !REACT_FAMILY.has(info.from) || (ts.isPropertyAccessExpression(callee) ? callee.name.text : info.name) !== "useState") return
     const slot = cell("state")
+    if (responses && e.arguments[0]) {
+      const initial = e.arguments[0]
+      if (ts.isArrayLiteralExpression(initial)) slot.list = true
+      if (ts.isStringLiteralLike(initial)) slot.type = "string"
+      if (ts.isNumericLiteral(initial)) slot.type = "number"
+      if (initial.kind === ts.SyntaxKind.TrueKeyword || initial.kind === ts.SyntaxKind.FalseKeyword) slot.type = "boolean"
+    }
     stateReads.set(read, slot)
     setters.set(write, slot)
   }
@@ -200,6 +248,22 @@ export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
       if (read && expr.arguments[0]) {
         const value = await source(expr.arguments[0])
         if (value) assignments.push([value, read])
+      }
+    }
+    if (responses && ts.isPropertyAccessExpression(expr.expression) && ["map", "filter", "forEach", "find", "some", "every"].includes(expr.expression.name.text)) {
+      const recv = await source(expr.expression.expression)
+      const handler = expr.arguments[0]
+      if (recv && handler && (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) && handler.parameters[0]) {
+        const item = (recv.item ??= cell(recv.label + " element"))
+        entries.set(handler.parameters[0], item)
+      }
+    }
+    if (responses && ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === "then") {
+      const recv = await source(expr.expression.expression)
+      const handler = expr.arguments[0]
+      if (recv) {
+        recv.request = true
+        if (handler && (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) && handler.parameters[0]) entries.set(handler.parameters[0], recv)
       }
     }
     const bound = d && importInfo(rt, d)
@@ -283,12 +347,26 @@ export const externalInputs = async (rt: Runtime): Promise<RequestSpace> => {
         if (ts.isStringLiteralLike(n.left)) (await source(n.right))?.choices.add(n.left.text)
       }
     }
-    if (ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && (n.name.text === "onClick" || n.name.text === "onPress") && ts.isIdentifier(n.parent.parent.tagName))
-      space.events.push({ prop: n.name.text, element: n.parent.parent.tagName.text })
+    if (ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && ts.isIdentifier(n.parent.parent.tagName)) {
+      const prop = n.name.text,
+        element = n.parent.parent.tagName.text
+      if (responses && (prop === "onInput" || prop === "onChange" || prop === "onChangeText")) {
+        const fn = n.initializer && ts.isJsxExpression(n.initializer) ? n.initializer.expression : undefined
+        const input = cell(prop)
+        if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && fn.parameters[0]) entries.set(fn.parameters[0], input)
+        space.events.push({ prop, element, input })
+      } else if (prop === "onClick" || prop === "onPress") space.events.push({ prop, element })
+    }
     await forEachChildAsync(n, visit)
   }
   if (rt.component.fn.body) await visit(rt.component.fn.body)
   for (const [value, read] of assignments) {
+    if (responses) {
+      if (read.type && (!value.type || value.type === "unknown")) value.type = read.type
+      if (read.item) value.item = read.item
+      if (read.list) value.list = true
+      if (read.prefix) value.prefix = read.prefix
+    }
     for (const [key, shape] of read.fields) if (!value.fields.has(key)) value.fields.set(key, shape)
     for (const label of read.choices) value.choices.add(label)
   }

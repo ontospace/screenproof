@@ -44,7 +44,9 @@ export interface ReactEffectScenario {
   readonly event?: { readonly prop: string; readonly element: string; readonly args?: readonly ReactInput[] }
 }
 
+export type ObserveRequest = (provider: ReactProvider, state: RunState, args: readonly Value[]) => boolean
 interface Method {
+  readonly provider: ReactProvider
   readonly actions: ReactDelivery | undefined
   readonly constantArguments: boolean
   readonly result: Value
@@ -52,7 +54,7 @@ interface Method {
   readonly deliver: { readonly channel: string; readonly args: readonly Value[] } | undefined
 }
 
-export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario) => {
+export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario, observeRequest?: ObserveRequest) => {
   const allocated = new Map<object, Value>()
   const methods = new Map<string, Method>()
   const bindings = new Map<string, Value>()
@@ -86,6 +88,7 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
         }
       }
       methods.set(id, {
+        provider: input,
         actions: input.actions,
         constantArguments: input.actions?.constantArguments === true,
         result: materialize(input.result),
@@ -121,6 +124,9 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       if (target.kind !== "api") return
       const method = methods.get(target.name)
       if (!method) return
+      // During candidate discovery only, leave service calls pending so
+      // the next render can reveal which arguments actually change.
+      if (observeRequest?.(method.provider, s, args)) return done<Value>(s, { kind: "promise", id: fresh(s, "discovery"), result: UNDEFINED, pending: true })
       const { responses, returnArgument, construct } = method.actions ?? {}
       if (construct) throw new ReactExplorationLimit("A constructor was called as a provider function.")
       if (returnArgument !== undefined) return done(s, args[returnArgument] ?? UNDEFINED)

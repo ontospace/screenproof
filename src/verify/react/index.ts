@@ -22,5 +22,6 @@ export const verifyReactComponent = async (source: string, opts: ReactComponentA
 
 export const verifyReactTree = async (opts: ReactTreeAnalysisOptions) => portableTree(opts, runZ3Smt2)
 export { ReactProvider, type ReactDelivery, type ReactInput, type ReactEffectScenario } from "./effect-environment"
+export { stringifyReactResponseScenario, parseReactResponseScenario } from "./response-replay"
 export { verifyReactResponseScenario, type ReactResponseScenario, type ResponseScenarioResult } from "./response-scenario"
 export { verifyReactEffectScenario, type EffectScenarioResult } from "./effect-scenario"
