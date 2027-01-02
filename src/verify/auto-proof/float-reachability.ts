@@ -3,6 +3,7 @@
 // the model against the original guards, including their domain constraints.
 import type { TsNode, TsSourceFile } from "../ast-utils"
 import { factsOf } from "./float-loop"
+import { importReason } from "./float-imports"
 import type { FloatModel, Obligation } from "./float-model"
 import { decideFloat, witnessText } from "./float-solver"
 import { not } from "./float-terms"
@@ -29,7 +30,7 @@ const checkArm = async (m: FloatModel, site: Site, paths: readonly Obligation[],
     const facts = factsOf(o.state, undefined, [guard])
     const decision = await decideFloat(m.opts, o.code, facts, guard, o.state.concrete ? "witness" : "universal")
     if (decision.digest) digests.add(decision.digest)
-    if (decision.status === "sat" && o.state.concrete) {
+    if (decision.status === "sat" && o.state.concrete && !o.state.unresolvedImports) {
       const values = witnessText(decision.witness)
       return {
         ...base,
@@ -46,7 +47,10 @@ const checkArm = async (m: FloatModel, site: Site, paths: readonly Obligation[],
     feasible ||= decision.status === "sat"
     reason ??= decision.reason ?? "path feasible only in an abstract state"
   }
-  if (reason || !checked) return { ...base, status: "inconclusive", reason: reason ?? "no complete predecessor", abstractFeasible: feasible }
+  if (reason || !checked) {
+    const prior = paths.find((o) => o.state.unresolvedImports)
+    return { ...base, status: "inconclusive", reason: (prior ? importReason(prior.state, reason) : reason) ?? "no complete predecessor", abstractFeasible: feasible }
+  }
   return { ...base, status: "unreachable", level: digests.size ? "smt-proved" : "static-ir-proved", queryDigests: [...digests] }
 }
 

@@ -49,6 +49,7 @@ export const sameStore = (a: StoredObject, b: StoredObject) =>
 
 const compatible = (a: FlowState, b: FlowState) =>
   a.jobs === b.jobs &&
+  (a.unresolvedImports === b.unresolvedImports || (a.unresolvedImports && b.unresolvedImports && sameSet(a.unresolvedImports, b.unresolvedImports))) &&
   a.startupProjection === b.startupProjection &&
   a.heap.size === b.heap.size &&
   a.cells.size === b.cells.size &&

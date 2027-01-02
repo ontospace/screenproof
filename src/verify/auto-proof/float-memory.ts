@@ -20,6 +20,7 @@ export const emptyFlow = (): FlowState => ({
 })
 export const cloneFlow = (s: FlowState): FlowState => ({
   ...(s.jobs ? { jobs: s.jobs } : {}),
+  ...(s.unresolvedImports ? { unresolvedImports: s.unresolvedImports } : {}),
   ...(s.startupProjection ? { startupProjection: s.startupProjection } : {}),
   edits: [...s.edits],
   cells: s.cells.fork(),

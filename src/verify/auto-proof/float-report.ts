@@ -1,4 +1,6 @@
 import { loopDemand } from "./float-safety-plan"
+import { importBoundaries, importReason } from "./float-imports"
+import { groupImportIssues } from "./float-import-report"
 import { projectArrayOperations } from "./float-local-arrays"
 import { checkedPair, explainWithInputs, openGuard } from "./float-input-witness"
 import { demands } from "./float-demand"
@@ -134,11 +136,16 @@ const reportObligations = async (
     // A proof still needs every predecessor, including the incomplete ones.
     const incomplete = (o: Obligation) => o.why !== undefined || o.state.gaps.size > 0
     for (const o of allPaths.toSorted((a, b) => Number(incomplete(a)) - Number(incomplete(b)))) {
-      if (incomplete(o)) return
+      if (incomplete(o)) {
+        if (first.branchGuard && o.state.unresolvedImports) markOpen(out, node, location, code, importReason(o.state, o.why ?? o.state.gaps.values().next().value)!, false)
+        return
+      }
       const facts = factsOf(o.state, undefined, o.bad === undefined ? [] : [o.bad])
       const branch = await decideFloat(m.opts, code, facts, o.bad ?? TRUE, "universal")
       if (branch.status !== "unsat") {
         if (branch.status === "inconclusive" && branch.reason === "SMT was skipped") markOpen(out, node, location, code, branch.reason, true)
+        else if (first.branchGuard && o.state.unresolvedImports && (branch.status === "inconclusive" || (!refined.length && allPaths.some(incomplete))))
+          markOpen(out, node, location, code, importReason(o.state, branch.reason ?? "branch feasible only in an abstract state")!, false)
         return
       }
       if (!anyParent && o.pathOnly !== true) {
@@ -218,7 +225,8 @@ const reportObligations = async (
       if (first.callerOnly || why !== undefined) continue
       const facts = factsOf(o.state, undefined, o.bad === undefined ? [] : [o.bad])
       const path = await decideFloat(m.opts, code, facts, TRUE, "universal")
-      if (path.status !== "unsat") why ??= gap ?? path.reason ?? "unsupported obligation"
+      if (path.status !== "unsat")
+        why ??= first.branchGuard ? (importReason(o.state, gap ?? path.reason) ?? "unsupported obligation") : (gap ?? path.reason ?? "unsupported obligation")
       continue
     }
     const facts = factsOf(o.state, undefined, [o.bad])
@@ -329,6 +337,7 @@ export const reportFloatProgram = async (
   files: ReadonlyMap<TsSourceFile, string>
 ): Promise<AutoProofResult> => {
   const out = emptyResults()
+  out.trustBoundary.push(...importBoundaries(m, files))
   const termResults: TerminationResult[] = []
   const startup = new Set<TerminationResult>()
   // Invariants are also used by bounds and non-null obligations in loop bodies.
@@ -458,6 +467,7 @@ export const reportFloatProgram = async (
         completed[i] = result
       }
     }
+  groupImportIssues(completed, sites)
   for (const result of completed) {
     if (!result) continue
     out.findings.push(...result.findings)

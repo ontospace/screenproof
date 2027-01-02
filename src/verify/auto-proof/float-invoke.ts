@@ -1,3 +1,4 @@
+import { noteImport } from "./float-imports"
 import { flatMapAsync } from "../../lang/ts/async"
 import { retainClassResult } from "./float-class-projection"
 import { fromCharCodes, repeatText, stringCall } from "./float-string-code"
@@ -329,6 +330,7 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
       (await importedCommonJs(m, state, expr)) ??
       (id !== undefined ? (capturedValue(m, state, scope, id) ?? state.cells.get(id) ?? m.moduleCells.get(id)) : undefined) ??
       (await commonJsBinding(m, state, expr))
+    if (!bound) await noteImport(m, state, expr)
     // Built-ins and declared/local functions are resolved in perform; no evaluation
     // of an unresolved symbol is needed before argument evaluation in this fragment.
     return await perform(state, bound ?? m.unknown(`callee ${expr.text}`))

@@ -1,3 +1,4 @@
+import { noteImport } from "./float-imports"
 import { flatMapAsync } from "../../lang/ts/async"
 import { rawTemplate } from "./float-templates"
 import { withSpread, type Applied } from "./float-arguments"
@@ -343,6 +344,7 @@ export const evaluate = async (host: ExprHost, node: TsExpression, s: FlowState,
       (await commonJsBinding(m, s, node))
     const imported = old ?? (await linkedClassValue(m, s, node)) ?? (await moduleNamespace(m, s, node))
     if (imported !== undefined) return await readBinding(m, s, node, imported)
+    await noteImport(m, s, node)
     if (key !== undefined && s.startupProjection?.has(key)) return await one(s, missingStartupBinding(m, s, node.text))
     if (node.text === "undefined" && (await liveBuiltin(m, node, "undefined"))) return await one(s, UNDEF)
     if (await isSymbolGlobal(m, node)) return await one(s, s.startupProjection ? missingStartupBinding(m, s, node.text) : symbolConstructor(m, s))

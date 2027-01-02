@@ -85,6 +85,7 @@ export interface FlowState {
   readonly domains: import("./float-domain-history").DomainHistory
   readonly notes: string[]
   readonly gaps: Set<string>
+  unresolvedImports?: ReadonlySet<string>
   readonly loopFacts: LoopFacts[]
   escapedFns: ReadonlySet<Fn>
   escapedRefs: ReadonlySet<number>

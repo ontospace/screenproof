@@ -90,6 +90,7 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
   const head = paths[0]!
   const state: FlowState = {
     ...cloneFlow(head.state),
+    unresolvedImports: states.some((s) => s.unresolvedImports) ? new Set(states.flatMap((s) => (s.unresolvedImports ? [...s.unresolvedImports] : []))) : undefined,
     concrete: false,
     domains: DomainHistory.common(states.map((s) => s.domains)),
     facts: common(states.map((s) => s.facts)),
