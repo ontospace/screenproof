@@ -234,7 +234,7 @@ const emitExpr = async (e: IrExpr, ctx: EmitCtx, coerceReal = false): Promise<st
       const valType = e.bindingType ?? inferIrType(e.value, ctx)
       const bodyCtx = withEmitBindings(ctx, [{ name: e.name, type: valType }])
       const type = e.bindingType ? `: ${formatIrType(e.bindingType)}` : ""
-      const checks = e.checks?.map(async (check) => `assert ${await emitExpr(check, bodyCtx)}; `).join("") ?? ""
+      const checks = (await mapAsync(e.checks ?? [], async (check) => `assert ${await emitExpr(check, bodyCtx)}; `)).join("")
       return `(var ${e.name}${type} := ${await emitExpr(e.value, ctx)}; ${checks}${await emitExpr(e.body, bodyCtx, coerceReal)})`
     }
     case "call":
@@ -403,9 +403,9 @@ const emitFunction = async (fn: IrFunction, env: EmitTypeEnv, isolateAssertions:
   const lines: string[] = []
   if (fn.isLemma) {
     lines.push(`  lemma ${isolation}${fn.dafnyName}${tp}(${params})`)
-    for (const req of fn.requires) lines.push(`    requires ${emitExpr(req, ctx)}`)
-    for (const ens of fn.ensures) lines.push(`    ensures ${emitExpr(ens, ctx)}`)
-    for (const dec of fn.decreases) lines.push(`    decreases ${emitExpr(dec, ctx)}`)
+    for (const req of fn.requires) lines.push(`    requires ${await emitExpr(req, ctx)}`)
+    for (const ens of fn.ensures) lines.push(`    ensures ${await emitExpr(ens, ctx)}`)
+    for (const dec of fn.decreases) lines.push(`    decreases ${await emitExpr(dec, ctx)}`)
     lines.push("  {}")
   } else if ((fn.isMethod && !fn.byMethod) || fn.bodyExpr === undefined) {
     const outputs = isVoid ? [] : [`result: ${formatIrType(fn.returnType)}`]
