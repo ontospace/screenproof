@@ -28,6 +28,11 @@ export class FpEnclosures {
     if (this.bounds.has(z)) return
     this.grid.track(op, x, y, z)
     const clauses: string[] = this.monotone.track(op, x, y, z)
+    if ((op === "+" || op === "*") && b) {
+      // Finite operands may overflow, but cannot produce NaN. Infinite
+      // operands would admit opposite infinities or a product with zero.
+      clauses.push(rule(`(and ${finite(a)} ${finite(b)})`, `(not (fp.isNaN ${z}))`))
+    }
     if (op === "/" && b) {
       // A finite numerator divided by a strictly positive denominator
       // is ordered, even if the quotient overflows or underflows. Use

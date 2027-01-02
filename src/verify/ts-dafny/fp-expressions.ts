@@ -183,7 +183,13 @@ export class FpExpressions {
         const x = this.numeric(left, when)
         const y = this.numeric(right, when)
         if (op === "<" || op === "<=" || op === ">" || op === ">=") return this.compare(op, x, y)
-        return this.terms.numericOperation(op === "%" ? emitRemainder(x.text, y.literal ?? y.text) : `(${arithmetic[op]} RNE ${x.text} ${y.text})`, op, x, y)
+        // Both evaluations have already happened in source order. RNE
+        // addition and multiplication commute in the SMT Float64 sort
+        // (including signed zeros and the single NaN), so share that
+        // operation. Do not reorder a chain or fold JS equality on NaN.
+        if (op === "%") return this.terms.numericOperation(emitRemainder(x.text, y.literal ?? y.text), op, x, y)
+        const [a, b] = (op === "+" || op === "*") && x.text > y.text ? [y, x] : [x, y]
+        return this.terms.numericOperation(`(${arithmetic[op]} RNE ${a.text} ${b.text})`, op, x, y)
       })
     )
   }
