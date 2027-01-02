@@ -17,8 +17,9 @@ export const symbolCell = async (m: FloatModel, node: TsExpression | import("../
   if (ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node) {
     // The syntax denotes both a new property and a read of the lexical
     // variable. Use the same cell for capture analysis and evaluation.
-    const d = (await prog.checker.getShorthandAssignmentValueSymbol(node.parent))?.valueDeclaration
-    if (d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d) || ts.isParameter(d) || ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d))) {
+    const source = await prog.checker.getShorthandAssignmentValueSymbol(node.parent)
+    const d = (source && source.flags & ts.SymbolFlags.Alias ? await prog.checker.getAliasedSymbol(source) : source)?.valueDeclaration
+    if (d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d) || ts.isParameter(d) || ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d) || ts.isEnumDeclaration(d))) {
       if (d.name && ts.isIdentifier(d.name)) return await prog.symbolId(d.name)
     }
   }

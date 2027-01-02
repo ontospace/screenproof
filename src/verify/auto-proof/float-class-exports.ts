@@ -44,7 +44,7 @@ const declarationValue = async (m: FloatModel, s: FlowState, decl: TsNode): Prom
     const key = await classCell(m, decl)
     return key === undefined ? undefined : s.cells.get(key)
   }
-  if ((ts.isVariableDeclaration(decl) || ts.isBindingElement(decl)) && ts.isIdentifier(decl.name!)) {
+  if ((ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isEnumDeclaration(decl)) && ts.isIdentifier(decl.name!)) {
     const key = await symbolCell(m, decl.name!)
     return key === undefined ? undefined : s.cells.get(key)
   }
@@ -52,7 +52,15 @@ const declarationValue = async (m: FloatModel, s: FlowState, decl: TsNode): Prom
 
 export const linkedClassValue = async (m: FloatModel, s: FlowState, id: TsNode): Promise<Value | undefined> => {
   const declaration = (await m.prog.symbolOf(id))?.valueDeclaration
-  if (!declaration || (!m.ts.isClassDeclaration(declaration) && !m.ts.isExportAssignment(declaration))) return
+  // An unqualified member in a computed initializer is emitted as a
+  // property read, so an earlier initializer may have changed the value.
+  if (declaration && m.ts.isEnumMember(declaration) && m.ts.isEnumDeclaration(declaration.parent)) {
+    const object = await declarationValue(m, s, declaration.parent)
+    const name = declaration.name
+    if (object?.kind === "ref" && (m.ts.isIdentifier(name) || m.ts.isStringLiteralLike(name))) return await m.getField(s, object.id, name.text)
+    return
+  }
+  if (!declaration || (!m.ts.isClassDeclaration(declaration) && !m.ts.isExportAssignment(declaration) && !m.ts.isEnumDeclaration(declaration))) return
   return await declarationValue(m, s, declaration)
 }
 

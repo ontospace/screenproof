@@ -1,4 +1,5 @@
 import { flatMapAsync, mapAsync } from "../../lang/ts/async"
+import { runEnum } from "./float-enum"
 import { uninitialized } from "./float-ambient"
 import { observe } from "./float-demand"
 // Lower statements to explicit normal, loop, return, and exceptional completion paths.
@@ -26,7 +27,13 @@ export const normal = (state: FlowState): Flow => ({ state, completion: "next" }
 export const isDeclaration = (host: ExprHost, n: TsStatement): boolean => {
   const { ts } = host.model
   return (
-    ts.isFunctionDeclaration(n) || ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isEmptyStatement(n)
+    (ts.isEnumDeclaration(n) && (ts.getCombinedModifierFlags(n) & (ts.ModifierFlags.Ambient | ts.ModifierFlags.Const)) !== 0) ||
+    ts.isFunctionDeclaration(n) ||
+    ts.isImportDeclaration(n) ||
+    ts.isExportDeclaration(n) ||
+    ts.isInterfaceDeclaration(n) ||
+    ts.isTypeAliasDeclaration(n) ||
+    ts.isEmptyStatement(n)
   )
 }
 
@@ -275,6 +282,7 @@ export const runStatement = async (host: StatementHost, stmt: TsStatement, state
   if (ts.isLabeledStatement(stmt)) {
     return (await runStatement(host, stmt.statement, state, frame, stmt.label.text)).map((f) => (f.completion === "break" && f.label === stmt.label.text ? normal(f.state) : f))
   }
+  if (ts.isEnumDeclaration(stmt)) return await runEnum(host, stmt, state, frame)
   if (ts.isClassDeclaration(stmt)) {
     if (hasClassModifier(m, stmt, ts.ModifierFlags.Ambient)) return [normal(state)]
     return await mapAsync(await defineClass(host, stmt, state, frame), async (p) => {

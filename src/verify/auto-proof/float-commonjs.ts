@@ -76,7 +76,7 @@ export const runModule = async (host: StatementHost, sf: TsSourceFile, start: re
   let live = [...start]
   const ended: Flow[] = []
   for (const stmt of sf.statements) {
-    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt) || ts.isModuleDeclaration(stmt) || ts.isEnumDeclaration(stmt)) continue
+    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt) || ts.isModuleDeclaration(stmt)) continue
     const flows = await flatMapAsync(live, async (s) => await runStatement(host, stmt, s))
     ended.push(...flows.filter((p) => p.completion !== "next"))
     live = flows.filter((p) => p.completion === "next").map((p) => p.state)

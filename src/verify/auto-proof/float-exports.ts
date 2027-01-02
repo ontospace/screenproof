@@ -129,7 +129,7 @@ export const activationCells = async (m: FloatModel, fn: Fn) => {
   const visit = async (n: import("../ast-utils").TsNode) => {
     if (ts.isFunctionDeclaration(n) && n.name) await name(n.name)
     if (ts.isFunctionLike(n)) return
-    if (ts.isVariableDeclaration(n)) await name(n.name)
+    if (ts.isVariableDeclaration(n) || ts.isEnumDeclaration(n)) await name(n.name)
     await forEachChildAsync(n, visit)
   }
   for (const p of fn.parameters) await name(p.name)
