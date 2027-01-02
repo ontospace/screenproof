@@ -60,10 +60,8 @@ const hasSchemaCue = (ctx: FrameworkVerifyContext): boolean => ctx.allProjectPat
 
 const hasPrismaCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => hasSchemaCue(ctx) || ctx.codeFiles.some((f) => isPrismaCodeInScope(f, ctx.onlyFiles))
 
-const withImports = (f: FrameworkSourceFile): { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> } => {
-  const imports = (f as FrameworkSourceFile & { readonly imports?: ReadonlyMap<string, string> }).imports
-  return imports !== undefined ? { path: f.path, code: f.code, imports } : { path: f.path, code: f.code }
-}
+const withImports = (f: FrameworkSourceFile): { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> } =>
+  f.imports !== undefined ? { path: f.path, code: f.code, imports: f.imports } : { path: f.path, code: f.code }
 
 const collectPrismaObligations = async (
   ctx: FrameworkVerifyContext,
@@ -75,7 +73,7 @@ const collectPrismaObligations = async (
   const out: PrismaObligation[] = []
   const inScopeFiles = ctx.codeFiles.filter((file) => isPrismaCodeInScope(file, ctx.onlyFiles))
   if (inScopeFiles.length === 0) return out
-  const prog = await createProgram(ts, ctx.codeFiles.map(withImports))
+  const prog = await createProgram(ts, [...ctx.codeFiles, ...(ctx.externalWorkspaceFiles ?? [])].map(withImports))
   for (const f of inScopeFiles) {
     out.push(...(await extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile, prog)))
   }

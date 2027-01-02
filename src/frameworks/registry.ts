@@ -1,4 +1,7 @@
 // Registry and runner for modular Screenproof framework plugins.
+import { existsSync } from "node:fs"
+import { dirname } from "node:path/posix"
+import { createWorkspaceContextReader } from "../bin/fs-scan"
 import { filterAsync } from "../lang/ts/async"
 import { createPluginAstSync, type PluginAstFile } from "../plugins/ast"
 import { checkAnalysisEvidence } from "../kernel/analysis-evidence"
@@ -8,6 +11,7 @@ import type { ProjectSnapshot } from "../kernel/types"
 import { readSource } from "../lang/sources"
 import { receiptCursor, type TrustBoundaryItem } from "../receipt"
 import { createAstCache, loadTypeScript, type TsModule } from "../verify/ast-utils"
+import { metadataPaths, packageAt, resolveProjectModules, workspacePatterns } from "../verify/ts-dataflow"
 import type {
   FrameworkAuthorContext,
   FrameworkKernelSpec,
@@ -139,10 +143,119 @@ export const withFrameworkParseAst = (ctx: FrameworkVerifyContext, ts: TsModule 
   return withFrameworkSources({ ...ctx, astCache: sharedAstCache, parseAst })
 }
 
+const stripRel = (path: string): string => path.replaceAll("\\", "/").replace(/^\.?\//, "")
+
+const discoverWorkspaceManifests = (
+  repoPaths: readonly string[],
+  read: (path: string) => string | undefined,
+  readManifests: (patterns: readonly string[]) => ReadonlyMap<string, string>
+): ReadonlyMap<string, string> => {
+  const seenDirs = new Map<string, { pkg?: ReturnType<typeof packageAt>; yaml?: string }>()
+  for (const key of metadataPaths(repoPaths)) {
+    const dir = dirname(key)
+    const entry = seenDirs.get(dir) ?? {}
+    const text = read(key)
+    if (text !== undefined) {
+      if (key.endsWith("package.json")) entry.pkg = packageAt(text)
+      else if (key.endsWith("pnpm-workspace.yaml")) entry.yaml = text
+    }
+    seenDirs.set(dir, entry)
+  }
+  const merged = new Map<string, string>()
+  for (const { pkg, yaml } of seenDirs.values()) {
+    const patterns = workspacePatterns(pkg, yaml)
+    if (!patterns?.length) continue
+    for (const [k, v] of readManifests(patterns)) merged.set(k, v)
+  }
+  return merged
+}
+
+/** Populate `FrameworkSourceFile.imports` once per project run using the unified snapshot + optional `.git`-bounded workspace reader. */
+const attachFrameworkImports = async (
+  ctx: FrameworkVerifyContext,
+  ts: TsModule | undefined
+): Promise<{ readonly ctx: FrameworkVerifyContext; readonly boundaries: readonly TrustBoundaryItem[] }> => {
+  if (!ctx.project || !ts) return { ctx, boundaries: [] }
+  const all = new Map<string, FrameworkSourceFile>()
+  for (const f of ctx.codeFiles) all.set(f.path, f)
+  for (const f of ctx.tsxFiles) if (!all.has(f.path)) all.set(f.path, f)
+  const files = [...all.values()]
+  if (files.length === 0 || files.every((f) => f.imports !== undefined)) return { ctx, boundaries: [] }
+
+  const wsReader = ctx.project.rootDir !== "." && existsSync(ctx.project.rootDir) ? createWorkspaceContextReader(ctx.project.rootDir) : undefined
+  const prefix = wsReader?.snapshotPrefix ?? ""
+  const toRepo = (p: string): string => (prefix ? `${prefix}/${stripRel(p)}` : stripRel(p))
+  const fromRepo = (p: string): string => (prefix && p.startsWith(prefix + "/") ? p.slice(prefix.length + 1) : p)
+  const repoFiles = files.map((f) =>
+    prefix
+      ? { path: toRepo(f.path), code: f.code, ...(f.imports !== undefined ? { imports: f.imports } : {}) }
+      : { path: f.path, code: f.code, ...(f.sourceFile ? { sourceFile: f.sourceFile } : {}), ...(f.imports !== undefined ? { imports: f.imports } : {}) }
+  )
+  const read = (repoPath: string): string | undefined => {
+    const inSnap = !prefix || repoPath.startsWith(prefix + "/")
+    const snap = inSnap ? ctx.project!.readFile(fromRepo(repoPath)) : undefined
+    return snap !== undefined ? snap : wsReader?.readMetadata(repoPath)
+  }
+  const extraPackageManifests = wsReader
+    ? discoverWorkspaceManifests(
+        repoFiles.map((f) => f.path),
+        read,
+        wsReader.readWorkspaceManifests
+      )
+    : undefined
+  const linked = await resolveProjectModules(ts, repoFiles, read, {
+    ...(ctx.astCache !== undefined ? { cache: ctx.astCache } : {}),
+    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+    ...(extraPackageManifests && extraPackageManifests.size > 0 ? { extraPackageManifests } : {}),
+    ...(wsReader ? { readExternalWorkspaceSource: wsReader.readWorkspaceSource } : {}),
+  })
+  const byOrig = new Map<string, ReadonlyMap<string, string>>()
+  for (let i = 0; i < files.length; i++) {
+    const raw = linked.files[i]?.imports
+    if (raw === undefined) continue
+    const mapped = new Map<string, string>()
+    for (const [spec, target] of raw) mapped.set(spec, fromRepo(target))
+    byOrig.set(files[i]!.path, mapped)
+  }
+  const remap = (list: readonly FrameworkSourceFile[]): readonly FrameworkSourceFile[] =>
+    list.map((f) => {
+      if (f.imports !== undefined) return f
+      const imports = byOrig.get(f.path)
+      return imports !== undefined ? { ...f, imports } : f
+    })
+  const boundaries = linked.linkedBoundaries()
+  const ancestorMeta = wsReader?.accessedMetadata() ?? []
+  if (ancestorMeta.length > 0 && boundaries.length > 0) {
+    boundaries.push({
+      surface: "module-resolver:workspace:ancestor-metadata",
+      reason: `Module resolution read ancestor repository metadata (${ancestorMeta.join(", ")}).`,
+      mitigation: "Verify the enclosing repository manifests and tsconfig files match the target runtime.",
+    })
+  }
+  const externalByPath = new Map<string, FrameworkSourceFile>()
+  for (const f of ctx.externalWorkspaceFiles ?? []) externalByPath.set(f.path, f)
+  for (const [path, code] of linked.externalSources) {
+    const mapped = fromRepo(path)
+    if (!externalByPath.has(mapped)) externalByPath.set(mapped, { path: mapped, code })
+  }
+  const externalWorkspaceFiles = externalByPath.size > 0 ? [...externalByPath.values()] : undefined
+  return {
+    ctx: {
+      ...ctx,
+      codeFiles: remap(ctx.codeFiles),
+      tsxFiles: remap(ctx.tsxFiles),
+      ...(externalWorkspaceFiles !== undefined ? { externalWorkspaceFiles } : {}),
+    },
+    boundaries,
+  }
+}
+
 /** Run matching framework plugins for a given phase (or all phases) and merge their outputs. */
 export const runFrameworkPlugins = async (ctx: FrameworkVerifyContext, phase?: FrameworkPhase): Promise<FrameworkVerifyOutput> => {
-  const ts = ctx.parseAst !== undefined ? undefined : await loadTypeScript()
-  const enriched = withFrameworkParseAst(ctx, ts)
+  const needsImports = ctx.project !== undefined && [...ctx.codeFiles, ...ctx.tsxFiles].some((f) => f.imports === undefined)
+  const ts = ctx.parseAst === undefined || needsImports ? await loadTypeScript() : undefined
+  const withAst = withFrameworkParseAst(ctx, ts)
+  const { ctx: enriched, boundaries: linkBoundaries } = await attachFrameworkImports(withAst, ts)
   const active = await filterAsync(
     getFrameworkPlugins(phase),
     async (plugin) => (plugin.rules.length === 0 || activeRules(plugin, enriched).length > 0) && (await plugin.cue(enriched))
@@ -152,6 +265,7 @@ export const runFrameworkPlugins = async (ctx: FrameworkVerifyContext, phase?: F
   const coveredRuleIds = new Set<string>()
   const trustBoundary: TrustBoundaryItem[] = []
   const seenTrust = new Set<string>()
+  mergeTrust(trustBoundary, seenTrust, linkBoundaries)
   for (const res of results) {
     for (const id of res.coveredRuleIds ?? []) coveredRuleIds.add(id)
     mergeTrust(trustBoundary, seenTrust, res.trustBoundary ?? [])

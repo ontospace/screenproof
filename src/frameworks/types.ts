@@ -22,12 +22,15 @@ export interface FrameworkSourceFile {
   readonly path: string
   readonly code: string
   readonly sourceFile?: import("../lang/ts").SourceFile
+  readonly imports?: ReadonlyMap<string, string>
 }
 
 export interface FrameworkVerifyContext {
   readonly project?: ProjectSnapshot
   readonly codeFiles: readonly FrameworkSourceFile[]
   readonly tsxFiles: readonly FrameworkSourceFile[]
+  /** Non-target sibling workspace source files resolved via imports (type/symbol lookup only; never verified as targets). */
+  readonly externalWorkspaceFiles?: readonly FrameworkSourceFile[]
   readonly allProjectPaths: readonly string[]
   readonly extractedRoutes?: readonly ExtractedRouteMeta[]
   readonly enabledRuleIds?: ReadonlySet<string>

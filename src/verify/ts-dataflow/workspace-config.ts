@@ -19,6 +19,7 @@ export const metadataPaths = function* (files: readonly string[]) {
 export interface Manifest {
   readonly name?: string
   readonly exports?: unknown
+  readonly imports?: unknown
   readonly main?: unknown
   readonly module?: unknown
   readonly version?: string
@@ -124,11 +125,15 @@ const runtimeTarget = (value: unknown): string | null | undefined => {
 }
 // Match exact keys before patterns. Of matching patterns the one with
 // the longest prefix wins, then the one with the longest trailer.
-// Unsupported exports and explicit nulls block resolution completely.
-const exportEntry = (table: unknown, key: string) => {
+// Unsupported entries and explicit nulls block resolution completely.
+const matchSubpathEntry = (table: unknown, key: string, prefix: "." | "#") => {
   const entries = table && typeof table === "object" && !Array.isArray(table) ? Object.entries(table) : []
-  if (!entries.some(([k]) => k.startsWith("."))) return key === "." ? runtimeTarget(table) : undefined
-  if (entries.some(([k]) => (k !== "." && !k.startsWith("./")) || k.indexOf("*") !== k.lastIndexOf("*"))) return
+  if (prefix === "." && !entries.some(([k]) => k.startsWith("."))) return key === "." ? runtimeTarget(table) : undefined
+  const invalid =
+    prefix === "."
+      ? entries.some(([k]) => (k !== "." && !k.startsWith("./")) || k.indexOf("*") !== k.lastIndexOf("*"))
+      : entries.some(([k]) => !k.startsWith("#") || k === "#" || k.startsWith("#/") || k.indexOf("*") !== k.lastIndexOf("*"))
+  if (invalid) return
   const exact = entries.find(([k]) => k === key)
   if (exact) return runtimeTarget(exact[1])
   const matches = entries.filter(([k]) => {
@@ -140,7 +145,8 @@ const exportEntry = (table: unknown, key: string) => {
   const [pattern, entry] = best
   const star = pattern.indexOf("*")
   const capture = key.slice(star, key.length - pattern.length + star + 1)
-  return runtimeTarget(entry)?.replaceAll("*", () => capture)
+  const target = runtimeTarget(entry)
+  return typeof target === "string" ? target.replaceAll("*", () => capture) : target
 }
 
 const safeSteps = (path: string) => path.split("/").every((part) => !!part && part !== "." && part !== ".." && part.toLowerCase() !== "node_modules" && !/[\\:#?%*]/u.test(part))
@@ -150,7 +156,7 @@ const safeSteps = (path: string) => path.split("/").every((part) => !!part && pa
 export const runtimeEntry = (pkg: Manifest, suffix: string) => {
   if (suffix && (!suffix.startsWith("/") || !safeSteps(suffix.slice(1)))) return null
   if ("exports" in pkg) {
-    const value = exportEntry(pkg.exports, "." + suffix)
+    const value = matchSubpathEntry(pkg.exports, "." + suffix, ".")
     if (typeof value !== "string" || !value.startsWith("./") || !safeSteps(value.slice(2))) return null
     return value.slice(2)
   }
@@ -163,4 +169,24 @@ export const runtimeEntry = (pkg: Manifest, suffix: string) => {
   const path = pkg.main.replace(/^\.\//u, "")
   if (!safeSteps(path)) return null
   return /\.[cm]?[jt]sx?$/iu.test(path) ? path : undefined
+}
+
+/** Resolve a Node `package.json` `#...` subpath import using `import`/`default` conditions and exact/pattern precedence. */
+export const runtimeImport = (pkg: Manifest, spec: string): string | null | undefined => {
+  if (!spec.startsWith("#") || spec === "#" || spec.startsWith("#/") || !safeSteps(spec.slice(1))) return null
+  if (!("imports" in pkg)) return undefined
+  if (!pkg.imports || typeof pkg.imports !== "object" || Array.isArray(pkg.imports)) return null
+  const value = matchSubpathEntry(pkg.imports, spec, "#")
+  if (value === undefined) return undefined
+  if (typeof value !== "string" || !value.startsWith("./") || !safeSteps(value.slice(2))) return null
+  return value.slice(2)
+}
+
+/** Candidate TypeScript source paths for a JS subpath target when the exact JS file is absent in the snapshot. */
+export const substituteJsToTsCandidates = (path: string): readonly string[] => {
+  if (path.endsWith(".js")) return [path.slice(0, -3) + ".ts", path.slice(0, -3) + ".tsx"]
+  if (path.endsWith(".jsx")) return [path.slice(0, -4) + ".tsx"]
+  if (path.endsWith(".mjs")) return [path.slice(0, -4) + ".mts"]
+  if (path.endsWith(".cjs")) return [path.slice(0, -4) + ".cts"]
+  return []
 }

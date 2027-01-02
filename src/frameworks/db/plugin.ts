@@ -55,10 +55,8 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
 
 const hasDbCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => ctx.codeFiles.some((f) => isDbFileInScope(f, ctx.onlyFiles))
 
-const withImports = (f: FrameworkSourceFile): { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> } => {
-  const imports = (f as FrameworkSourceFile & { readonly imports?: ReadonlyMap<string, string> }).imports
-  return imports !== undefined ? { path: f.path, code: f.code, imports } : { path: f.path, code: f.code }
-}
+const withImports = (f: FrameworkSourceFile): { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> } =>
+  f.imports !== undefined ? { path: f.path, code: f.code, imports: f.imports } : { path: f.path, code: f.code }
 
 const collectDbObligations = async (
   ctx: FrameworkVerifyContext,
@@ -70,7 +68,7 @@ const collectDbObligations = async (
   const out: DbObligation[] = []
   const inScope = ctx.codeFiles.filter((file) => isDbFileInScope(file, ctx.onlyFiles))
   if (inScope.length === 0) return out
-  const prog = await createProgram(ts, ctx.codeFiles.map(withImports))
+  const prog = await createProgram(ts, [...ctx.codeFiles, ...(ctx.externalWorkspaceFiles ?? [])].map(withImports))
   bindPrismaProvider(prog, prismaProvider)
   for (const f of inScope) {
     out.push(...(await extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile, prog)))

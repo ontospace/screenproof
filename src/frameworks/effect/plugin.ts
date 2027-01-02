@@ -289,12 +289,13 @@ const verifyEffect = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
     )
     return out
   }
-  const files = [...new Map([...ctx.codeFiles, ...ctx.tsxFiles].map((file) => [file.path, file])).values()]
-  const program = await createDataflowProgram(ts, files)
+  const targetFiles = [...new Map([...ctx.codeFiles, ...ctx.tsxFiles].map((file) => [file.path, file])).values()]
+  const programFiles = [...new Map([...targetFiles, ...(ctx.externalWorkspaceFiles ?? [])].map((file) => [file.path, file])).values()]
+  const program = await createDataflowProgram(ts, programFiles)
   const bindings = createEffectBindings(program)
   const opts: EffectComposeOptions = { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }
   let ui = false
-  for (const file of files) {
+  for (const file of targetFiles) {
     if (!inScope(file.path, ctx.onlyFiles)) continue
     const sf = program.getSourceFile(file.path)
     if (sf === undefined) continue

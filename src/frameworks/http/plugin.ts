@@ -61,7 +61,7 @@ const hasHttpCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
 const makeGuardOpts = (
   ctx: FrameworkVerifyContext,
   cache: import("../../verify/cache").VcCache,
-  projectFiles: readonly { readonly path: string; readonly code: string }[]
+  projectFiles: readonly { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> }[]
 ): import("./guards").HttpGuardOptions => ({
   cache,
   projectFiles,
@@ -76,7 +76,7 @@ const extractFileObligations = async (
   f: FrameworkSourceFile,
   ctx: FrameworkVerifyContext,
   cache: import("../../verify/cache").VcCache,
-  projectFiles: readonly { readonly path: string; readonly code: string }[]
+  projectFiles: readonly { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> }[]
 ): Promise<readonly (HttpAstObligation | HttpGuardObligation)[]> => {
   const [{ getCachedAst }, { extractHttpAstObligations }, { extractHttpGuardObligations }] = await Promise.all([
     import("../../verify/ast-utils"),
@@ -99,7 +99,11 @@ const verifyHttp = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
   const ts = await loadTypeScript()
   if (ts === undefined || !(await hasHttpCue(ctx))) return emptyVerifyOutput()
   const cache = ctx.cache ?? createVcCache()
-  const projectFiles = ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
+  const projectFiles = [...ctx.codeFiles, ...(ctx.externalWorkspaceFiles ?? [])].map((f) => ({
+    path: f.path,
+    code: f.code,
+    ...(f.imports !== undefined ? { imports: f.imports } : {}),
+  }))
   const targets = ctx.codeFiles.filter((f) => isHttpCandidate(f, ctx.onlyFiles))
   const perFile = await Promise.all(targets.map(async (f) => extractFileObligations(ts, f, ctx, cache, projectFiles)))
   const obligations = perFile.flat()

@@ -1,10 +1,11 @@
 // Resolve the project's paths against the supplied source snapshot. Never
 // load an installed declaration package in place of an executable body.
-import { dirname } from "node:path/posix"
+import { dirname, join } from "node:path/posix"
 import { createModuleHost, ModuleKind, ModuleResolutionKind, parseJsonc, type CompilerOptions } from "../../lang/ts"
 import { mapAsync } from "../../lang/ts/async"
 import { getCachedAst, resolveLocalTsImport, type SharedAstCache, type TsModule, type TsSourceFile } from "../ast-utils"
 import type { DataflowFile } from "./program"
+import { packageAt, runtimeImport, type Manifest } from "./workspace-config"
 
 const relative = (path: string): string => path.replaceAll("\\", "/").replace(/^\.?\//, "")
 export const configCandidates = function* (path: string): Generator<string> {
@@ -29,11 +30,13 @@ export const projectPaths = async <T extends Input>(
   read: (path: string) => string | undefined,
   cache?: SharedAstCache,
   workspace?: (from: string, spec: string) => Promise<string | undefined>,
-  signal?: AbortSignal
-): Promise<readonly T[]> => {
+  signal?: AbortSignal,
+  subpath?: (from: string, spec: string) => Promise<string | undefined> | string | undefined
+): Promise<readonly (T & Pick<DataflowFile, "imports">)[]> => {
   const known = new Map(files.map((file) => [relative(file.path), file]))
   const names = new Set(known.keys())
   const configs = new Map<string, { readonly options?: CompilerOptions; readonly keys?: readonly string[] } | undefined>()
+  const manifests = new Map<string, Manifest | null | undefined>()
   const localConfigs = new Map<string, string>()
   const host = createModuleHost((path) => localConfigs.get(relative(path)) ?? known.get(relative(path))?.code)
   const optionsFor = async (path: string) => {
@@ -66,6 +69,31 @@ export const projectPaths = async <T extends Input>(
     }
     return undefined
   }
+  const packageScopeFor = (path: string): { readonly dir: string; readonly manifest: Manifest } | undefined => {
+    for (const key of configCandidates(path)) {
+      const dir = dirname(key)
+      if (!manifests.has(dir)) {
+        const text = read(join(dir, "package.json"))
+        manifests.set(dir, text === undefined ? undefined : (packageAt(text) ?? null))
+      }
+      const manifest = manifests.get(dir)
+      if (manifest !== undefined) return manifest === null ? undefined : { dir, manifest }
+    }
+    return undefined
+  }
+  const defaultSubpath = (from: string, spec: string): string | undefined => {
+    const scope = packageScopeFor(from)
+    if (!scope) return undefined
+    const entry = runtimeImport(scope.manifest, spec)
+    if (typeof entry !== "string") return undefined
+    const target = scope.dir === "." ? entry : join(scope.dir, entry)
+    return known.has(target) ? target : undefined
+  }
+  const hasSubpathImports = (path: string): boolean => {
+    if (subpath) return true
+    const scope = packageScopeFor(path)
+    return scope !== undefined && "imports" in scope.manifest
+  }
   try {
     // Reuse the compiler's parse batch. A fresh server snapshot per file
     // costs more than the lowering for large monorepos.
@@ -74,7 +102,7 @@ export const projectPaths = async <T extends Input>(
     for (const file of files) {
       if (signal?.aborted) return files
       if (file.imports !== undefined) continue
-      if (!workspace && !(await optionsFor(file.path))?.options) continue
+      if (!workspace && !(await optionsFor(file.path))?.options && !hasSubpathImports(file.path)) continue
       const tree = file.sourceFile ?? (cache instanceof Map ? cache.get(file.path) : undefined)
       if (tree?.text === file.code) ready.set(file.path, tree)
       else pending.push(file)
@@ -96,7 +124,8 @@ export const projectPaths = async <T extends Input>(
     const resolved = await mapAsync(files, async (file) => {
       if (signal?.aborted || file.imports !== undefined) return file
       const { options, keys } = (await optionsFor(file.path)) ?? {}
-      if ((!options || !keys) && !workspace) return file
+      const wantsSubpath = hasSubpathImports(file.path)
+      if ((!options || !keys) && !workspace && !wantsSubpath) return file
       const from = relative(file.path)
       const sf = ready.get(file.path) ?? (await getCachedAst(ts, cache, file.path, file.code))
       const imports = new Map<string, string>()
@@ -105,6 +134,11 @@ export const projectPaths = async <T extends Input>(
         if (!ts.isStringLiteralLike(spec)) continue
         if (spec.text.startsWith(".")) {
           const hit = resolveLocalTsImport(from, spec.text, names)
+          if (hit) imports.set(spec.text, hit)
+          continue
+        }
+        if (spec.text.startsWith("#")) {
+          const hit = subpath ? await subpath(from, spec.text) : defaultSubpath(from, spec.text)
           if (hit) imports.set(spec.text, hit)
           continue
         }
