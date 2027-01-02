@@ -11,7 +11,7 @@ import type { ProjectSnapshot } from "../kernel/types"
 import { readSource } from "../lang/sources"
 import { receiptCursor, type TrustBoundaryItem } from "../receipt"
 import { createAstCache, loadTypeScript, type TsModule } from "../verify/ast-utils"
-import { metadataPaths, packageAt, resolveProjectModules, workspacePatterns } from "../verify/ts-dataflow"
+import { metadataPaths, packageAt, resolveProjectModules, workspacePatterns } from "../verify/ts-dataflow/resolver"
 import type {
   FrameworkAuthorContext,
   FrameworkKernelSpec,

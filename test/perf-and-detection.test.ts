@@ -9,7 +9,7 @@ import { runRules } from "../src/kernel/runner"
 import { asAnalysisPlugin } from "../src/standard/frameworks"
 import { createAstCache, loadTypeScript, type AstCache } from "../src/verify/ast-utils"
 import { collectImportedProjectFiles } from "../src/verify/auth-guard-imports"
-import { projectPaths } from "../src/verify/ts-dataflow"
+import { projectPaths } from "../src/verify/ts-dataflow/resolver"
 
 const withTempDir = (fn: (dir: string) => void): void => {
   const dir = mkdtempSync(join(tmpdir(), "sp-perf-detect-"))

@@ -10,7 +10,7 @@ import { loadTypeScript } from "../src/verify/ast-utils"
 import { runAutoExtractAudit } from "../src/verify/auto-extract-audit"
 import { runAutoProofs } from "../src/verify/auto-proof"
 import { collectImportedProjectFiles } from "../src/verify/auth-guard-imports"
-import { projectInputs, projectPaths, resolveProjectModules, runtimeImport } from "../src/verify/ts-dataflow"
+import { projectInputs, projectPaths, resolveProjectModules, runtimeImport } from "../src/verify/ts-dataflow/resolver"
 
 const makeMapReader = (entries: Record<string, string>) => (path: string) => entries[path]
 

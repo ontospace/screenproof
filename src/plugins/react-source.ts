@@ -8,7 +8,9 @@ import { sourceIndex } from "../kernel/sources"
 import { getOrCreateDataflowProgram } from "../verify/ts-dataflow"
 import { findMountedRoots } from "./react-entry"
 
-type ReactApi = Pick<typeof import("../verify/react/index"), "verifyReactComponent" | "verifyReactTree">
+type ReactApi = Pick<typeof import("../verify/react/index"), "verifyReactComponent" | "verifyReactTree"> & {
+  readonly checkSubscriptionProjections?: typeof import("../verify/react/subscription-check").checkSubscriptionProjections
+}
 const provider = "react/provider-key-composition"
 const titles = new Map([
   ["react/lost-updates", "Batched React updates retain each state change"],
@@ -50,9 +52,8 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
       findings.push({ code, location, message: "The project source was unavailable during React lowering.", severity: "inconclusive", level: "unverified" })
   const options = { ...input, program, skipSmt: portable || input.skipSmt === true }
   const inScope = (path: string) => !input.onlyFiles || input.onlyFiles.has(path)
-  if (!options.skipSmt && !input.skipProve && enabledRuleIds.has("react/strict-mode-idempotency")) {
-    const { checkSubscriptionProjections } = await import("../verify/react/subscription-check")
-    const projected = await checkSubscriptionProjections(program, files, input)
+  if (!options.skipSmt && !input.skipProve && enabledRuleIds.has("react/strict-mode-idempotency") && api.checkSubscriptionProjections !== undefined) {
+    const projected = await api.checkSubscriptionProjections(program, files, input)
     findings.push(...projected.findings)
     proved.push(...projected.proved)
     for (const id of projected.coveredRuleIds) coveredRuleIds.add(id)
