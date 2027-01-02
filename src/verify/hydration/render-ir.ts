@@ -174,10 +174,26 @@ export const writeMember = (state: RenderState, ref: string, name: string, value
   writes: new Map(state.writes).set(ref, new Map(state.writes.get(ref)).set(name, value)),
 })
 
-export const cap = <T>(ctx: RenderContext, at: Node, branches: Branch<T>[]): Branch<T>[] => {
+type PathBudget = Pick<RenderContext, "maxPaths" | "onPathLimit">
+
+export const cap = <T>(ctx: PathBudget, at: Node, branches: Branch<T>[]): Branch<T>[] => {
   if (branches.length <= ctx.maxPaths) return branches
   // Coverage belongs to the entire entry. The last retained branch
   // may itself be pruned by a later guard or another path split.
   ctx.onPathLimit(sourceSite(at), `Render path limit exceeded. The limit is ${ctx.maxPaths} paths.`)
   return branches.slice(0, ctx.maxPaths)
+}
+
+// Keep the same ordered prefix as cap(input.flatMap(step)). A branch
+// with no successors cannot witness overflow, so stop only after a real
+// extra output, and still report the lost coverage on the entry.
+export const expandPaths = <I, O>(ctx: PathBudget, at: Node, input: readonly I[], step: (value: I) => readonly Branch<O>[]): Branch<O>[] => {
+  const out: Branch<O>[] = []
+  for (const item of input) {
+    for (const next of step(item)) {
+      out.push(next)
+      if (out.length > ctx.maxPaths) return cap(ctx, at, out)
+    }
+  }
+  return out
 }
