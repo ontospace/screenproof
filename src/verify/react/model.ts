@@ -83,7 +83,15 @@ export type Value =
   | { readonly kind: "api"; readonly name: string; readonly receiver?: Value; readonly owner?: string }
   | { readonly kind: "setter"; readonly slot: string }
   | { readonly kind: "resource"; readonly id: string }
-  | { readonly kind: "promise"; readonly id: string; readonly result: Value; readonly resource?: string; readonly rejected?: boolean; readonly pending?: true }
+  | {
+      readonly kind: "promise"
+      readonly id: string
+      readonly result: Value
+      readonly response?: ResponseKey
+      readonly resource?: string
+      readonly rejected?: boolean
+      readonly pending?: true
+    }
   | { readonly kind: "list"; readonly id: string; readonly site: string; readonly trials: readonly ListTrial[]; readonly materialized?: readonly Value[] }
   | { readonly kind: "component"; readonly id: string; readonly name: string; readonly fn: FnValue; readonly comparator?: Value; readonly wrapper?: TsNode }
 
@@ -152,6 +160,10 @@ export interface Resource {
   readonly active: boolean
   readonly owner?: string
 }
+export interface ResponseKey {
+  readonly provider: string
+  readonly key: string
+}
 export interface Deferred {
   readonly node: TsNode
   readonly description: string
@@ -160,6 +172,7 @@ export interface Deferred {
   /** An unsettled input whose continuation can be delayed independently of the render. */
   readonly external?: string
   readonly network?: string
+  readonly response?: ResponseKey
   readonly waitsFor?: string
   readonly owner?: string
   readonly transitionOrigin?: TsNode

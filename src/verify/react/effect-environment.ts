@@ -1,4 +1,4 @@
-import { api, ReactExplorationLimit, done, fork, gap, literal, UNDEFINED, type Primitive, type RunState, type Runtime, type RuntimeAdapter, type Value } from "./model"
+import { api, fresh, ReactExplorationLimit, done, fork, gap, literal, UNDEFINED, type Primitive, type RunState, type Runtime, type RuntimeAdapter, type Value } from "./model"
 import { heapAlloc, heapKey, readMember, REACT_FAMILY } from "./bindings"
 import { invoke } from "./calls"
 import { concrete, valueKey } from "./values"
@@ -9,6 +9,17 @@ export type ReactInput = Primitive | ReactProvider | readonly ReactInput[] | { r
 /** Save an argument passed to a provider or deliver a response to a saved callback.
  * Registrations belong to the path on which they ran. They do not execute at render time. */
 export interface ReactDelivery {
+  /** Return an existing argument, preserving its identity. */
+  readonly returnArgument?: number
+  /** A service created by a constructor uses the supplied object as its instance. */
+  readonly construct?: true
+  /** Select a response from actual arguments at the call site. Each request
+   * is a fresh promise. An unlisted key is an open obligation. */
+  readonly responses?: {
+    readonly argument: number
+    readonly path?: readonly string[]
+    readonly cases: readonly { readonly key: string | number | boolean; readonly value: ReactInput; readonly rejected?: true }[]
+  }
   /** Only model a helper result for a single tuple of primitive arguments. */
   readonly constantArguments?: boolean
   readonly capture?: { readonly channel: string; readonly argument: number; readonly property: string }
@@ -34,6 +45,7 @@ export interface ReactEffectScenario {
 }
 
 interface Method {
+  readonly actions: ReactDelivery | undefined
   readonly constantArguments: boolean
   readonly result: Value
   readonly capture: ReactDelivery["capture"]
@@ -52,8 +64,29 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       const id = "scenario:" + allocated.size
       const value = api(id)
       allocated.set(input, value)
+      const options = input.actions
+      if (
+        options &&
+        [options.returnArgument !== undefined, options.responses !== undefined, !!options.construct, !!(options.capture || options.deliver || options.constantArguments)].filter(
+          Boolean
+        ).length > 1
+      )
+        throw new TypeError("A provider must have a single call behavior.")
+      const argument = options?.returnArgument ?? options?.responses?.argument
+      if (argument !== undefined && (!Number.isSafeInteger(argument) || argument < 0)) throw new TypeError("A provider argument index must be a nonnegative integer.")
+      if (options?.construct && (input.result === null || typeof input.result !== "object")) throw new TypeError("A modeled constructor must supply an object.")
       const delivery = input.actions?.deliver
+      if (input.actions?.responses) {
+        const seen = new Set<string>()
+        for (const item of input.actions.responses.cases) {
+          const key = valueKey(literal(item.key))
+          if (seen.has(key)) throw new Error("Duplicate response for " + key)
+          seen.add(key)
+          materialize(item.value)
+        }
+      }
       methods.set(id, {
+        actions: input.actions,
         constantArguments: input.actions?.constantArguments === true,
         result: materialize(input.result),
         capture: input.actions?.capture,
@@ -78,10 +111,32 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       if (REACT_FAMILY.has(from) && from !== "react-native") return api("react:" + name)
       return bindings.get(JSON.stringify([from, name]))
     },
+    construct(_rt, s, _node, target) {
+      if (target.kind !== "api") return
+      const method = methods.get(target.name)
+      if (method?.actions?.construct) return done(s, method.result)
+      return
+    },
     async call(rt, s, f, n, target, args) {
       if (target.kind !== "api") return
       const method = methods.get(target.name)
       if (!method) return
+      const { responses, returnArgument, construct } = method.actions ?? {}
+      if (construct) throw new ReactExplorationLimit("A constructor was called as a provider function.")
+      if (returnArgument !== undefined) return done(s, args[returnArgument] ?? UNDEFINED)
+      if (responses) {
+        let key = concrete(args[responses.argument] ?? UNDEFINED)
+        for (const field of responses.path ?? []) {
+          if (key.kind === "literal" && key.value == null) throw new ReactExplorationLimit("A request argument does not have the modeled field.")
+          key = concrete(await readMember(rt, s, key, field, n))
+        }
+        const observed = key.kind === "literal" ? key.value : undefined
+        const picked = responses.cases.find((item) => Object.is(item.key, observed))
+        if (!picked) throw new ReactExplorationLimit("No provider response was supplied for " + valueKey(key))
+        const id = fresh(s, "request")
+        const response = { provider: target.name, key: valueKey(key) }
+        return done<Value>(s, { kind: "promise", id, response, result: materialize(picked.value), ...(picked.rejected ? { rejected: true } : {}) })
+      }
       // A stable host snapshot does not let us invent a constant answer
       // to an unknown computation over a changing object or state cell.
       // Scope the constraint to the current path, including its forks.
@@ -110,7 +165,7 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       return (await invoke(rt, s, f, n, recipient, deliver.args)).map((out) => (out.kind === "done" ? { ...out, value: result } : out))
     },
   }
-  return { adapter, props: materialize(scenario.props), args: scenario.event?.args?.map(materialize) ?? [] }
+  return { adapter, materialize, props: materialize(scenario.props), args: scenario.event?.args?.map(materialize) ?? [] }
 }
 
 export const exposedHandlers = (root: Value, event: NonNullable<ReactEffectScenario["event"]>) => {

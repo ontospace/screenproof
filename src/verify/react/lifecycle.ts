@@ -45,9 +45,8 @@ export interface CommittedOutcome {
 }
 
 import { sliceModule } from "./module-slice"
-export const initialize = async (rt: Runtime): Promise<readonly Outcome<void>[]> => {
+export const initialize = async (rt: Runtime, state = createState()): Promise<readonly Outcome<void>[]> => {
   const file = rt.component.node.getSourceFile()
-  const state = createState()
   state.work = rt.work ?? { remaining: rt.options.maxStateCells ?? 1_000_000, signal: rt.options.signal }
   return await initializeModule(rt, state, file, await sliceModule(rt, file, [rt.component], "rootComponent" in rt.options))
 }

@@ -35,6 +35,11 @@ export const promisePossibilities = (s: RunState, n: TsNode, value: Value): read
     const settled = readSettlement(s, value)
     if (settled !== undefined) return done(s, settled)
     if (value.pending === true) return []
+    if (value.response) {
+      const result: Settlement = { kind: value.rejected === true ? "rejected" : "fulfilled", value: value.result }
+      s.settled.set(value.id, result)
+      return done(s, result)
+    }
     if (value.rejected === true) return done(s, { kind: "rejected", value: value.result })
     if (value.resource === undefined) return done(s, { kind: "fulfilled", value: value.result })
     const failed = fork(s)
@@ -68,6 +73,7 @@ const asSettlement = (out: Outcome<Value>, inherited?: Settlement): Settlement |
 // An already resolved local promise queues a microtask. Only a pending
 // external result gives the scheduler an independent completion time.
 export const delayedInput = (s: RunState, value: Value) => {
+  if (value.kind === "promise" && value.response && !s.settled.has(value.id)) return { external: value.id, response: value.response }
   if ((value.kind === "atom" || (value.kind === "promise" && value.resource !== undefined)) && !s.settled.has(value.id))
     return { external: value.id, ...(value.kind === "promise" && value.resource !== undefined ? { network: value.resource } : {}) }
   return {}
