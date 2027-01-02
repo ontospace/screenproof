@@ -23,6 +23,7 @@ const attachCachedSourceFile = (
 }
 
 const makeReactDeepOpts = (ctx: InternalFrameworkVerifyContext) => ({
+  ...(ctx.onlyFiles ? { onlyFiles: ctx.onlyFiles } : {}),
   ...(ctx.enabledRuleIds ? { enabledRuleIds: ctx.enabledRuleIds } : {}),
   ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
   ...(ctx.astCache !== undefined ? { astCache: ctx.astCache } : {}),

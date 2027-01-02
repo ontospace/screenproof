@@ -68,7 +68,24 @@ const preservesCommit = (before: RunState, after: RunState): boolean => {
 }
 
 type Completed = Extract<Outcome<Value>, { kind: "done" }>
-const representative = (before: RunState, paths: readonly Outcome<Value>[]): Completed | undefined => {
+
+// Collapse a branch only if both of its successors are represented. A
+// concrete witness for an opaque choice is unavailable, so the commit
+// must be identical for every valuation of the suffix, in branch order.
+const coversSuffix = (before: RunState, paths: readonly Outcome<Value>[]): boolean => {
+  const rows = paths.map(({ state }) => [...state.choices].filter(([key]) => !before.choices.has(key)))
+  const covers = (group: typeof rows, depth: number): boolean => {
+    const first = group[0]?.[depth]
+    if (!first) return group.length > 0 && group.every((row) => row.length === depth)
+    if (group.some((row) => row[depth]?.[0] !== first[0])) return false
+    const yes = group.filter((row) => row[depth]![1].positive)
+    const no = group.filter((row) => !row[depth]![1].positive)
+    return yes.length > 0 && no.length > 0 && covers(yes, depth + 1) && covers(no, depth + 1)
+  }
+  return covers(rows, 0)
+}
+
+const representative = (before: RunState, paths: readonly Outcome<Value>[]): { path: Completed; choices: RunState["choices"] } | undefined => {
   let best: Completed | undefined
   let expected: Element[] | undefined
   for (const candidate of paths) {
@@ -80,7 +97,10 @@ const representative = (before: RunState, paths: readonly Outcome<Value>[]): Com
     if ([...candidate.state.choices.values()].some((c) => hasOpaque(c.test))) continue
     if (!best || candidate.state.choices.size < best.state.choices.size) best = candidate
   }
-  return best
+  if (best) return { path: best, choices: best.state.choices }
+  const first = paths[0]
+  if (first?.kind === "done" && coversSuffix(before, paths)) return { path: first, choices: before.choices }
+  return undefined
 }
 
 // Execute the shared effect closures without any predicates introduced by
@@ -100,15 +120,17 @@ const deterministic = async (path: TreePath): Promise<boolean> => {
 }
 
 const compact = async (root: RootEnvironment): Promise<TreePath | undefined> => {
-  let witness: RunState | undefined
+  let witness: RunState["choices"] | undefined
   const rt = {
     ...root.rt,
     adapter: {
       ...root.rt.adapter,
       projectReturns(before: RunState, paths: readonly Outcome<Value>[]) {
-        const path = representative(before, paths)
-        if (!path || witness) return paths
-        witness = path.state
+        if (witness) return paths
+        const projection = representative(before, paths)
+        if (!projection) return paths
+        const { path } = projection
+        witness = new Map(projection.choices)
         // The returned JSX may contain fresh identifiers. Never let a later
         // host allocation reuse one. The pre-return store holds the closures.
         before.nextId = path.state.nextId
@@ -119,21 +141,25 @@ const compact = async (root: RootEnvironment): Promise<TreePath | undefined> => 
   }
   const results = await buildPath({ ...root, rt })
   const entry = results[0]
-  if (!witness || results.length !== 1 || entry?.kind !== "done" || entry.value.fibers.length !== 1 || entry.state.pathLimitReached) return undefined
+  if (!witness || results.length !== 1 || entry?.kind !== "done" || entry.state.pathLimitReached) return undefined
   if (calls(entry.state.events).some((e) => apiName(e.target) === "react:useImperativeHandle")) return undefined
   const path = { ...entry.value, state: entry.state, root: root.rt, server: root.server }
   if (!(await deterministic(path))) return undefined
-  // Reachability is still an obligation. Keep the actual source predicates
-  // of one member for the solver and concrete replay of a violation.
-  return { ...path, state: { ...fork(path.state), choices: new Map(witness.choices) } }
+  // Preserve all outer and later path conditions as well as the witness.
+  // A caller's guard cannot be discharged by a child's exhaustive choices.
+  for (const [key, choice] of path.state.choices) {
+    if (witness.has(key) && witness.get(key)?.positive !== choice.positive) return undefined
+    witness.set(key, choice)
+  }
+  return { ...path, state: { ...fork(path.state), choices: witness } }
 }
 
 export const projectRefCommits = async (source: SourceTree): Promise<SourceTree> => {
   const replacements = new Map<RootEnvironment["rt"], TreePath>()
-  for (const entry of source.incomplete) {
-    if (!entry.renderLimit) continue
-    const root = source.roots.find((r) => r.rt === entry.rt)
-    if (!root) continue
+  const candidates = new Set(source.incomplete.filter((e) => e.renderLimit).map((e) => e.rt))
+  for (const path of source.paths) if ([...path.state.choices.values()].some((c) => hasOpaque(c.test))) candidates.add(path.root)
+  for (const root of source.roots) {
+    if (!candidates.has(root.rt) || source.incomplete.some((e) => e.rt === root.rt && !e.renderLimit)) continue
     const path = await compact(root)
     if (path) replacements.set(root.rt, path)
   }

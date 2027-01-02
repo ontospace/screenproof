@@ -45,6 +45,21 @@ const consumerView = (tree: SourceTree, opts: ReactTreeDeepOptions): SourceTree 
 
 export const checksRule = (opts: ReactTreeDeepOptions, code: string): boolean => opts.enabledRuleIds === undefined || isSelected("deep/react/" + code, opts.enabledRuleIds)
 
+// Keep all renderer instances of the same component together so hydration
+// can compare its server and client inputs. Unrelated components have
+// independent exploration budgets. A limit in one must not stop the next.
+const entryGroups = function* (tree: SourceTree): Generator<SourceTree> {
+  const paths = Map.groupBy(tree.paths, (p) => p.root)
+  const gaps = Map.groupBy(tree.incomplete, (entry) => entry.rt)
+  for (const roots of Map.groupBy(tree.roots, (root) => root.closure.node).values()) {
+    const incomplete = roots.flatMap((root) => gaps.get(root.rt) ?? [])
+    for (const root of roots) gaps.delete(root.rt)
+    yield { program: tree.program, roots, paths: roots.flatMap((root) => paths.get(root.rt) ?? []), incomplete }
+  }
+  // Module setup can fail before any component gets a root.
+  if (gaps.size) yield { program: tree.program, roots: [], paths: [], incomplete: [...gaps.values()].flat() }
+}
+
 export const runTreePass = async (
   files: readonly ReactTreeSourceFile[],
   opts: ReactTreeDeepOptions,
@@ -57,21 +72,26 @@ export const runTreePass = async (
   if (!rules.some((code) => checksRule(opts, code))) return evidence.report()
   const shared = await sharedSourceTree(files, opts)
   if (!shared) return evidence.report()
-  try {
-    const view = consumerView(shared, opts)
-    const source = project ? await project(view) : view
-    // Hydration lowers the root itself in the two host environments. Once the
-    // root is resolved, it does not depend on any default client-only paths.
-    for (const gap of source.incomplete) {
-      const affected = gap.phase === "tree" ? rules.filter((id) => id !== "react-hydration-nondeterministic-render") : rules
-      const scope = gap.entry && (await entryScope(source.program, gap.entry))
-      evidence.limit(affected, gap.reason, scope)
+  for (const group of entryGroups(shared)) {
+    if (opts.signal?.aborted) break
+    try {
+      const view = consumerView(group, opts)
+      const source = project && view.roots.length ? await project(view) : view
+      // Hydration rerenders the resolved root in both host environments.
+      for (const gap of source.incomplete) {
+        const affected = gap.phase === "tree" ? rules.filter((id) => id !== "react-hydration-nondeterministic-render") : rules
+        const scope = gap.entry && (await entryScope(source.program, gap.entry))
+        evidence.limit(affected, gap.reason, scope)
+      }
+      if (source.roots.length) await verify(source, evidence)
+    } catch (error) {
+      if (!(error instanceof ReactExplorationLimit)) throw error
+      for (const root of group.roots) {
+        const origin = root.entry ?? root.closure.node.getSourceFile()
+        evidence.limit(rules, error.message, await entryScope(group.program, origin))
+      }
     }
-    await verify(source, evidence)
-    if (opts.signal?.aborted) evidence.limit(rules, "React tree verification was cancelled.")
-  } catch (error) {
-    if (!(error instanceof ReactExplorationLimit)) throw error
-    evidence.limit(rules, error.message)
   }
+  if (opts.signal?.aborted) evidence.limit(rules, "React tree verification was cancelled.")
   return evidence.report()
 }

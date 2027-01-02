@@ -25,6 +25,8 @@ export interface ReactTreeSourceFile {
 
 /** Shared options for deep React-tree verification passes. */
 export interface ReactTreeDeepOptions {
+  /** Select entry graphs that can reach these files. Dependencies stay available. */
+  readonly onlyFiles?: ReadonlySet<string>
   /** Qualified rule ids or plugin groups. Keep the full component graph for every selected check. */
   readonly enabledRuleIds?: ReadonlySet<string>
   readonly z3Path?: string
@@ -153,7 +155,7 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
     surface: "Supplied React entry points, external packages, and dynamic children",
     reason:
-      "The source model composes resolved JSX, React APIs, and modeled store operations. Exported components are open entries when the supplied sources expose no renderer call.",
+      "The source model composes resolved JSX, React APIs, and modeled store operations. Renderer calls supply the root props for their module graphs. Independent exported components are open entries.",
     mitigation: "Supply the renderer entry and dependencies, and use runtime checks for opaque subtrees.",
   },
   {

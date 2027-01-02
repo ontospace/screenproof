@@ -8,6 +8,7 @@ import { concrete } from "../../react/values"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../ts-dataflow"
 import type { ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
 import { deepReactHost } from "./host"
+import { entryScope } from "./entry-scope"
 import {
   apiName,
   asComponent,
@@ -136,12 +137,27 @@ export const exportedFunctions = async (rt: Runtime, state: RunState): Promise<r
 }
 
 /** Lower only composed source roots to render paths. An exported component is an open entry when no concrete root host call is supplied. */
+// A renderer closes the entries it can import, including those reached
+// through re-exports. It says nothing about an independent library in the
+// same workspace. Keep explicit props when the boundary is unresolved.
+const renderEntries = async (program: DataflowProgram, explicit: RootEnvironment[], candidates: RootEnvironment[]) => {
+  if (!explicit.length) return candidates
+  const closed = new Set<TsSourceFile>()
+  for (const root of explicit) {
+    const scope = root.entry && (await entryScope(program, root.entry))
+    if (!scope) return explicit
+    for (const file of scope) closed.add(file)
+    closed.add(root.closure.node.getSourceFile())
+  }
+  return [...explicit, ...candidates.filter((root) => !closed.has(root.closure.node.getSourceFile()) && (!root.entry || !closed.has(root.entry)))]
+}
+
 export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<SourceTree | undefined> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return undefined
   const program = await getOrCreateDataflowProgram(ts, files)
   const roots: RootEnvironment[] = []
-  const entryFiles = new WeakMap<Runtime, TsSourceFile>()
+  const targets = opts.onlyFiles && new Set([...opts.onlyFiles].map((file) => program.getSourceFile(file)))
   const explicit: RootEnvironment[] = []
   const incomplete: SourceTree["incomplete"][number][] = []
   const fallback = (
@@ -157,6 +173,10 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
     if (sf === undefined || isNonReact(program, sf)) continue
     rememberSourcePath(sf, file.path)
     if (!entrySurface(sf, program)) continue
+    if (targets && !targets.has(sf)) {
+      const scope = await entryScope(program, sf)
+      if (scope && ![...scope].some((dependency) => targets.has(dependency))) continue
+    }
     const component = (await entryCandidate(sf, program)) ?? fallback
     if (component === undefined) continue
     const rt = runtimeFor(program, component, opts)
@@ -185,8 +205,8 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
           const s = fork(loaded.state)
           const server = isServerMount || target === "host:hydrateRoot"
           const mounted = { ...rt, component: asComponent(closure, element.tag) }
-          entryFiles.set(mounted, sf)
           explicit.push({
+            entry: sf,
             renderer: isServerMount ? "server" : target === "host:hydrateRoot" ? "hydrate" : "client",
             rt: mounted,
             state: s,
@@ -199,14 +219,12 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
         for (const comp of await exportedComponents(program, sf)) {
           const root = await exportedRoot(rt, fork(loaded.state), comp, opts.renderEnvironment === "server" || opts.renderEnvironment === "both")
           if (root !== undefined) {
-            entryFiles.set(root.rt, sf)
-            roots.push(root)
+            roots.push({ ...root, entry: sf })
           }
         }
         for (const wrapper of await exportedRenderBindings(rt, loaded.state, sf))
           if (!roots.some((prior) => prior.wrapper?.wrapper === wrapper.wrapper?.wrapper)) {
-            entryFiles.set(wrapper.rt, sf)
-            roots.push({ ...wrapper, server: opts.renderEnvironment === "server" || opts.renderEnvironment === "both" })
+            roots.push({ ...wrapper, entry: sf, server: opts.renderEnvironment === "server" || opts.renderEnvironment === "both" })
           }
       }
     } catch (err) {
@@ -214,10 +232,10 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
       incomplete.push({ entry: sf, rt, state, reason: err.message })
     }
   }
-  const selected = explicit.length === 0 ? roots : explicit
+  const selected = await renderEntries(program, explicit, roots)
   const paths: TreePath[] = []
   for (const root of selected) {
-    const entry = entryFiles.get(root.rt) ?? root.rt.component.fn.getSourceFile()
+    const entry = root.entry ?? root.rt.component.fn.getSourceFile()
     if (opts.signal?.aborted === true) {
       incomplete.push({ entry, phase: "tree", rt: root.rt, state: root.state, reason: "React tree verification was cancelled." })
       break
@@ -238,9 +256,8 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
       else incomplete.push({ entry, phase: "tree", rt: root.rt, state: outcome.state, reason: "The root render did not return a complete tree." })
     }
   }
-  if (explicit.length > 0) return { roots: selected, paths, incomplete, program }
   const nested = new Set(paths.flatMap((path) => path.fibers.slice(1).map((fiber) => fiber.closure.node)))
-  const entries = selected.filter((root) => !nested.has(root.closure.node))
+  const entries = selected.filter((root) => root.renderer !== undefined || !nested.has(root.closure.node))
   if (entries.length === 0) return { roots: selected, paths, incomplete, program }
   const active = new Set(entries.map((root) => root.rt))
   return {

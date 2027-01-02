@@ -318,7 +318,7 @@ const executeStatement = async (rt: Runtime, s: RunState, frame: Frame, n: TsSta
     const project = rt.adapter?.projectReturns
     const before = project && s.phase === "render" && frame.depth === 0 && frame.fn === rt.component.fn && n.parent === frame.fn.body ? fork(s) : undefined
     const paths = n.expression === undefined ? done(s, UNDEFINED) : await evaluate(rt, s, frame, n.expression)
-    const results = before && project && paths.length >= PATH_LIMIT ? project(before, paths) : paths
+    const results = before && project && paths.length > 1 ? project(before, paths) : paths
     return await chain(results, async (a, value) => done(a, { kind: "return", value }))
   }
   if (ts.isThrowStatement(n))

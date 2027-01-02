@@ -97,6 +97,8 @@ interface Ancestry {
 }
 
 export interface RootEnvironment {
+  /** The entry module may import the component from another file. */
+  readonly entry?: TsSourceFile
   readonly renderer?: "server" | "hydrate" | "client"
   readonly rt: Runtime
   readonly closure: FnValue
