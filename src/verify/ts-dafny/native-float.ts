@@ -30,7 +30,10 @@ const exactDecimal = (v: number): string => {
 export const renderBinary64 = (n: number): string => {
   if (Number.isNaN(n)) return "fp64.NaN"
   if (!Number.isFinite(n)) return n < 0 ? "fp64.NegativeInfinity" : "fp64.PositiveInfinity"
-  const value = "(" + exactDecimal(Math.abs(n)) + " as fp64)"
+  // Supply the exact decimal in a typed context, even inside an inferred
+  // tuple or local. The resolver can then emit the binary64 constant directly.
+  // Computed integer conversions still require their representability proof.
+  const value = "(var spLiteral: fp64 := " + exactDecimal(Math.abs(n)) + "; spLiteral)"
   return n < 0 || Object.is(n, -0) ? "fp64.Neg(" + value + ")" : value
 }
 export const nativeFloatType = (t: IrType): IrType => {
