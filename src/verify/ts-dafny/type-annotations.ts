@@ -73,7 +73,9 @@ export const configureTypeAnnotations = async (ts: TsModule, sf: TsSourceFile, p
     const { hint, directive } = selected
     if (hint.kind === "unknown") return hint
     if (actual === undefined) return hint
-    const covered = await typeCovers(actual, hint, env)
+    // When returning `actual` (input/local), preserve own-key optionality (`spOwn_*`)
+    // while allowing `{ k?: T }` to match value-view annotations `{ k: T | undefined }`.
+    const covered = await typeCovers(actual, hint, env, undefined, use === "input" || use === "local")
     if (!covered && (use !== "result" || !(await typeCovers(hint, actual, env)))) {
       warn(directive, `Type annotation "${directive.expr}" conflicts with the TypeScript type of "${name}".`)
       return UNKNOWN_TYPE

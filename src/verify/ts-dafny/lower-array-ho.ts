@@ -101,7 +101,7 @@ export const lowerReduceCall = async (node: import("../../lang/ts").CallExpressi
     trustOut
   )
   const bodyIr = await lowerExpr(bodyNode, predCtx)
-  if (trustOut.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
+  if (trustOut.length > 0 || !isSafeFilterBody(bodyIr, ctx.isPureCall)) return undefined
 
   const captured = captureFreeVars(bodyIr, [accName, elemName], ctx)
   if (captured === undefined) return undefined
@@ -202,7 +202,7 @@ export const lowerFindIndexCall = async (node: import("../../lang/ts").CallExpre
     trustOut
   )
   const bodyIr = await lowerJsCondition(await lowerExpr(bodyNode, predCtx), predCtx)
-  if (trustOut.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
+  if (trustOut.length > 0 || !isSafeFilterBody(bodyIr, ctx.isPureCall)) return undefined
   const checks = referenceDefinedness(
     bodyIr,
     (e) => inferExprType(e, predCtx),
@@ -353,7 +353,7 @@ export const lowerFlatMapCall = async (node: import("../../lang/ts").CallExpress
   const trustOut: TrustBoundaryNote[] = []
   const predCtx = makePredCtx(ctx, [{ name: paramName, type: elemType.kind === "option" && elemType.holeOnly ? elemType.inner : elemType }], trustOut)
   const rawBodyIr = await lowerExpr(bodyNode, predCtx)
-  if (trustOut.length > 0 || !isSafeFilterBody(rawBodyIr)) return undefined
+  if (trustOut.length > 0 || !isSafeFilterBody(rawBodyIr, ctx.isPureCall)) return undefined
 
   const rawBodyType = inferExprType(rawBodyIr, predCtx)
   if (!isConcreteType(rawBodyType)) return undefined

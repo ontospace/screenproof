@@ -13,7 +13,6 @@ export const primitiveBrandCarrier = async (
   node: Intersection,
   symbol: ((node: TsNode) => Promise<string | undefined>) | undefined
 ): Promise<TypeNode | undefined> => {
-  if (!symbol) return undefined
   const primitives = new Set([ts.SyntaxKind.NumberKeyword, ts.SyntaxKind.BigIntKeyword, ts.SyntaxKind.StringKeyword, ts.SyntaxKind.BooleanKeyword])
   const carriers = node.types.filter((part) => primitives.has(part.kind))
   if (carriers.length !== 1) return undefined
@@ -21,7 +20,11 @@ export const primitiveBrandCarrier = async (
   const markers = new Map<string, string>()
   for (const part of node.types) {
     if (part === carrier) continue
-    if (!ts.isTypeLiteralNode(part) || part.members.length === 0) return undefined
+    if (!ts.isTypeLiteralNode(part)) return undefined
+    // `primitive & {}` (e.g. `Known | (string & {})`) imposes only non-nullishness,
+    // which every primitive value already satisfies at runtime.
+    if (part.members.length === 0) continue
+    if (!symbol) return undefined
     for (const member of part.members) {
       if (!ts.isPropertySignature(member) || !member.type || !ts.isComputedPropertyName(member.name) || questionTokenOf(member)) return undefined
       if (!member.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ReadonlyKeyword)) return undefined

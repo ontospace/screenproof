@@ -66,6 +66,7 @@ export interface ExprLowerCtx {
   readonly expectedType?: IrType
   readonly resultType?: IrType
   readonly variableTypeHint?: (node: import("../../lang/ts").VariableDeclaration, actual: IrType | undefined) => Promise<IrType | undefined>
+  readonly isPureCall?: (name: string) => { readonly params: readonly import("./types").IrParam[]; readonly requires: readonly IrExpr[] } | undefined
   readonly registerHelper?: (fn: IrFunction, sourceBody?: IrExpr) => void
 }
 

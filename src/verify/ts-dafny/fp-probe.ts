@@ -183,7 +183,14 @@ const candidateSettings = async (
   return { assumptions: settings() }
 }
 
-const obligationQuery = (program: FpProgram, obligations: readonly FpObligation[], assumptions: readonly FpBool[], query: Query, isolated?: QueryEvidence[]) => {
+const obligationQuery = (
+  program: FpProgram,
+  obligations: readonly FpObligation[],
+  assumptions: readonly FpBool[],
+  query: Query,
+  isolated?: QueryEvidence[],
+  tryEnclose = false
+) => {
   const { terms } = program
   if (isolated && obligations.length) {
     let failed: FpObligation | undefined
@@ -191,7 +198,8 @@ const obligationQuery = (program: FpProgram, obligations: readonly FpObligation[
       // Every check retains its complete path condition and all proved
       // inductive facts. Commit each discharged VC to the final receipt.
       for (const [i, obligation] of obligations.entries()) {
-        const proof = await query(program, [...assumptions, obligation.violation])
+        const fast = tryEnclose && terms.enclosures.bounds.size > 0 ? await query(program, [...assumptions, obligation.violation], false, 2000, true) : undefined
+        const proof = fast?.result.status === "unsat" ? fast : await query(program, [...assumptions, obligation.violation])
         if (proof.result.status === "sat") failed = obligation
         if (proof.result.status !== "unsat" || i === obligations.length - 1) return proof
         isolated.push(proof)
@@ -235,18 +243,7 @@ const matchesObligation = (fn: IrFunction, witness: FpWitness, obligations: read
 }
 
 const getModule = (fn: IrFunction, opts: FpProbeOptions): IrModule =>
-  opts.module ?? {
-    name: fn.name,
-    filePath: fn.filePath,
-    types: [],
-    consts: [],
-    functions: [fn],
-    trustNotes: [],
-    findings: [],
-    options: {},
-    hasMixedIo: false,
-    preludeHelpers: [],
-  }
+  opts.module ?? { name: fn.name, filePath: fn.filePath, types: [], consts: [], functions: [fn], trustNotes: [], findings: [], options: {}, hasMixedIo: false, preludeHelpers: [] }
 
 const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions): Promise<FpProbeOutcome> => {
   const limits = limitsOf(opts)
@@ -358,18 +355,31 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
   }
   const settings = await candidateSettings(program, query, limits)
   if (settings.evidence !== undefined) evidence.push(settings.evidence)
-  const proof = obligationQuery(program, program.obligations.slice(program.preObligations), settings.assumptions, query, opts.isolateAssertions ? evidence : undefined)
+  const remainingObligations = program.obligations.slice(program.preObligations)
+  let proof = obligationQuery(program, remainingObligations, settings.assumptions, query, opts.isolateAssertions ? evidence : undefined)
   const summary =
     program.terms.enclosures.bounds.size > 0 && !opts.isolateAssertions && limits.remaining() > 250
       ? await query(
           program,
-          [...settings.assumptions, program.terms.or(...program.obligations.slice(program.preObligations).map((o) => o.violation))],
+          [...settings.assumptions, program.terms.or(...remainingObligations.map((o) => o.violation))],
           false,
           Math.min(1500, Math.floor(limits.remaining() / 4)),
           true
         )
       : undefined
-  const discharge = summary?.result.status === "unsat" ? summary : await proof.solve()
+  const combinedBudget =
+    !opts.isolateAssertions && remainingObligations.length > 1
+      ? Math.max(250, Math.min(remainingObligations.length >= 4 ? 4000 : Number.POSITIVE_INFINITY, Math.floor(limits.remaining() / 2)))
+      : undefined
+  const combinedProof =
+    combinedBudget !== undefined ? obligationQuery(program, remainingObligations, settings.assumptions, (p, a, m, b, e) => query(p, a, m, b ?? combinedBudget, e)) : proof
+  let discharge = summary?.result.status === "unsat" ? summary : await combinedProof.solve()
+  if (discharge.result.status === "timeout" && !opts.isolateAssertions && remainingObligations.length > 1 && limits.remaining() > 250) {
+    // Combined disjunction timed out: retry obligations independently so fast
+    // clauses cannot be blocked by bit-blasting unrelated siblings together.
+    proof = obligationQuery(program, remainingObligations, settings.assumptions, query, evidence, true)
+    discharge = await proof.solve()
+  }
   if (discharge.result.status !== "unsat") {
     const model = discharge.result.status === "sat" ? floatModel(discharge.result.model) : feasibleModel
     const witness = discharge.result.status === "sat" ? replay.witness(model) : undefined

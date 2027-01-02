@@ -51,6 +51,9 @@ export class FpExpressions {
     if (under.literal === false) return UNKNOWN
     if (value.kind !== "choice") return value.kind === "unknown" ? UNKNOWN : action(value, under)
     const { cond, yes, no } = value
+    const known = this.terms.implies(under, cond)
+    if (known === true) return this.branch(yes, under, action)
+    if (known === false) return this.branch(no, under, action)
     return this.terms.select(cond, this.branch(yes, this.terms.and(under, cond), action), this.branch(no, this.terms.and(under, this.terms.not(cond)), action))
   }
 
@@ -70,6 +73,9 @@ export class FpExpressions {
     if (resolved.kind === "bool") return resolved
     if (resolved.kind === "choice") {
       const { cond, yes, no } = resolved
+      const known = this.terms.implies(under, cond)
+      if (known === true) return this.boolean(yes, under, coerce)
+      if (known === false) return this.boolean(no, under, coerce)
       const yesValue = this.boolean(yes, this.terms.and(under, cond), coerce)
       const noValue = this.boolean(no, this.terms.and(under, this.terms.not(cond)), coerce)
       return this.terms.bool(`(ite ${cond.text} ${yesValue.text} ${noValue.text})`)
@@ -90,6 +96,9 @@ export class FpExpressions {
     if (resolved.kind === "num") return resolved
     if (resolved.kind === "choice") {
       const { cond, yes, no } = resolved
+      const known = this.terms.implies(under, cond)
+      if (known === true) return this.numeric(yes, under)
+      if (known === false) return this.numeric(no, under)
       const yesValue = this.numeric(yes, this.terms.and(under, cond))
       const noValue = this.numeric(no, this.terms.and(under, this.terms.not(cond)))
       return this.terms.num(`(ite ${cond.text} ${yesValue.text} ${noValue.text})`)
@@ -388,8 +397,14 @@ export class FpExpressions {
         const left = get(e.left)
         if (e.op === "&&" || e.op === "||" || e.op === "==>") {
           const truth = this.boolean(left, under, e.op !== "==>")
-          if (e.op === "&&") return this.terms.select(truth, at(truth, e.right), left)
-          if (e.op === "||") return this.terms.select(truth, left, at(this.terms.not(truth), e.right))
+          if (e.op === "&&") {
+            const right = at(truth, e.right)
+            return left.kind === "bool" && right.kind === "bool" ? this.terms.and(truth, right) : this.terms.select(truth, right, left)
+          }
+          if (e.op === "||") {
+            const right = at(this.terms.not(truth), e.right)
+            return left.kind === "bool" && right.kind === "bool" ? this.terms.or(truth, right) : this.terms.select(truth, left, right)
+          }
           const right = at(truth, e.right)
           return this.terms.select(truth, right, TRUE)
         }

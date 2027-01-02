@@ -14,15 +14,15 @@ const primitiveFamily = (type: Extract<IrType, { kind: "prim" }>): string =>
 
 /** Whether every value described by `actual` can inhabit `model`. Extra
  * properties of a structural input remain available through its source type. */
-export const typeCovers = async (actual: IrType, model: IrType, env: TypeEnv, checked: ReadonlySet<string> = new Set()): Promise<boolean> => {
+export const typeCovers = async (actual: IrType, model: IrType, env: TypeEnv, checked: ReadonlySet<string> = new Set(), allowOptionalUndefined = false): Promise<boolean> => {
   if (actual.kind === "unknown" || model.kind === "unknown") return false
   const aKey = typeKey(actual)
   const bKey = typeKey(model)
   if (aKey === bKey) return true
-  const pair = JSON.stringify([aKey, bKey])
+  const pair = JSON.stringify([aKey, bKey, allowOptionalUndefined])
   if (checked.has(pair)) return true
   const seen = new Set([...checked, pair])
-  const covers = async (a: IrType, b: IrType): Promise<boolean> => await typeCovers(a, b, env, seen)
+  const covers = async (a: IrType, b: IrType): Promise<boolean> => await typeCovers(a, b, env, seen, allowOptionalUndefined)
   const finiteModel = await finiteTypeValues(model, env)
   if (finiteModel !== undefined) {
     const finiteActual = await finiteTypeValues(actual, env)
@@ -51,11 +51,16 @@ export const typeCovers = async (actual: IrType, model: IrType, env: TypeEnv, ch
   if (a.kind !== "named" || b.kind !== "named") return false
   const ad = instDecl(a, env.decls)
   const bd = instDecl(b, env.decls)
+  const permitsUndefined = (type: IrType): boolean => {
+    const resolved = resolveTypeAlias(type, env.decls)
+    return resolved.kind === "option" && optionKinds(resolved).includes("undefined")
+  }
   const fieldsCovered = async (as: readonly IrField[], bs: readonly IrField[]): Promise<boolean> =>
     await everyAsync(logicalFields(bs), async (f) => {
       const actualField = as.find((field) => field.ownKey === undefined && field.name === f.name)
       if (actualField === undefined) return f.optional === true
-      return (f.optional === true || actualField.optional !== true) && (await covers(actualField.type, f.type))
+      const optionalOk = f.optional === true || actualField.optional !== true || (allowOptionalUndefined && permitsUndefined(f.type))
+      return optionalOk && (await covers(actualField.type, f.type))
     })
   if (ad?.kind === "record" && bd?.kind === "record") return await fieldsCovered(ad.fields, bd.fields)
   if (ad?.kind === "datatype" && ad.tagField !== undefined && bd?.kind === "record") {

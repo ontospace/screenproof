@@ -74,10 +74,21 @@ export class FpEnclosures {
       // Binary64 round-to-nearest is monotone. Adding finite ±0 leaves
       // numeric order unchanged, including infinities and both zero signs.
       // These inequalities never assert SameValue for equal numeric zeros.
-      const valid = `(and (not (fp.isNaN ${a})) ${finite(b)})`
-      clauses.push(rule(`(and ${valid} ${le(zero, b)})`, le(a, z)))
-      clauses.push(rule(`(and ${valid} ${le(b, zero)})`, le(z, a)))
+      for (const [base, delta] of [
+        [a, b],
+        [b, a],
+      ] as const) {
+        const valid = `(and (not (fp.isNaN ${base})) ${finite(delta)})`
+        clauses.push(rule(`(and ${valid} ${le(zero, delta)})`, le(base, z)))
+        clauses.push(rule(`(and ${valid} ${le(delta, zero)})`, le(z, base)))
+      }
       clauses.push(rule(`(or (fp.isNaN ${a}) (fp.isNaN ${b}))`, `(fp.isNaN ${z})`))
+    } else if (op === "MathMin" && b) {
+      const ordered = `(and (not (fp.isNaN ${a})) (not (fp.isNaN ${b})))`
+      clauses.push(rule(ordered, `(and ${le(z, a)} ${le(z, b)} (or ${le(a, z)} ${le(b, z)}))`))
+    } else if (op === "MathMax" && b) {
+      const ordered = `(and (not (fp.isNaN ${a})) (not (fp.isNaN ${b})))`
+      clauses.push(rule(ordered, `(and ${le(a, z)} ${le(b, z)} (or ${le(z, a)} ${le(z, b)}))`))
     } else if (op === "-" && b) {
       clauses.push(rule(`(and ${finite(a)} ${range(b, a)})`, range(z, a)))
     } else if (op === "MathFloor" || op === "MathTrunc") {

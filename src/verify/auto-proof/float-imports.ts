@@ -1,6 +1,48 @@
 import type { Identifier } from "../../lang/ts"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import { unwrapExpr, type TsExpression } from "../ast-utils"
 import { libraryImport } from "./float-input-library"
 import type { FloatModel, FlowState, Value } from "./float-model"
+
+export type ReactHook = "useMemo" | "useCallback"
+
+/** Resolve an unshadowed `useMemo`/`useCallback` import from `"react"`.
+ * Only accepts symbol-resolved import aliases whose module has no source file in the snapshot. */
+export const resolveReactHook = async (m: FloatModel, expr: TsExpression, receiver?: TsExpression, method?: string): Promise<ReactHook | undefined> => {
+  const { ts, prog } = m
+  const callee = unwrapExpr(ts, expr)
+  const target = receiver !== undefined ? unwrapExpr(ts, receiver) : callee
+  if (!ts.isIdentifier(target)) return undefined
+  if (receiver !== undefined && method !== "useMemo" && method !== "useCallback") return undefined
+  const sym = await prog.checker.getSymbolAtLocation(target)
+  if (!sym || !(sym.flags & ts.SymbolFlags.Alias)) return undefined
+  const source = target.getSourceFile()
+  for (const decl of sym.declarations ?? []) {
+    if (receiver === undefined) {
+      if (!ts.isImportSpecifier(decl) || decl.isTypeOnly) continue
+      const named = decl.parent
+      if (!ts.isNamedImports(named)) continue
+      const clause = named.parent
+      if (!ts.isImportClause(clause) || isTypeOnlyImport(clause) || !ts.isImportDeclaration(clause.parent)) continue
+      const spec = clause.parent.moduleSpecifier
+      if (!ts.isStringLiteralLike(spec) || spec.text !== "react") continue
+      const resolved = prog.resolveSourceFile(source.fileName, spec.text)
+      if (resolved && !resolved.isDeclarationFile) continue
+      const imported = (decl.propertyName ?? decl.name).text
+      if (imported === "useMemo" || imported === "useCallback") return imported
+    } else {
+      const clause = ts.isNamespaceImport(decl) ? decl.parent : ts.isImportClause(decl) ? decl : undefined
+      if (!clause || isTypeOnlyImport(clause) || !ts.isImportDeclaration(clause.parent)) continue
+      if (ts.isImportClause(decl) && !decl.name) continue
+      const spec = clause.parent.moduleSpecifier
+      if (!ts.isStringLiteralLike(spec) || spec.text !== "react") continue
+      const resolved = prog.resolveSourceFile(source.fileName, spec.text)
+      if (resolved && !resolved.isDeclarationFile) continue
+      if (method === "useMemo" || method === "useCallback") return method
+    }
+  }
+  return undefined
+}
 
 // Look up the *local* binding. Following the alias straight to its target
 // loses the import declaration exactly when the module is not available.

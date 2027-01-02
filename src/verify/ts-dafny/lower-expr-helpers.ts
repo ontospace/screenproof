@@ -58,7 +58,7 @@ const ALLOWED_FILTER_CALLS = new Set([
   "IsSafeInt",
 ])
 
-export const isSafeFilterBody = (e: IrExpr): boolean => {
+export const isSafeFilterBody = (e: IrExpr, isPureCall?: (name: string) => unknown): boolean => {
   switch (e.kind) {
     case "int":
     case "real":
@@ -68,25 +68,25 @@ export const isSafeFilterBody = (e: IrExpr): boolean => {
     case "var":
       return true
     case "unop":
-      return isSafeFilterBody(e.expr)
+      return isSafeFilterBody(e.expr, isPureCall)
     case "binop":
-      return isSafeFilterBody(e.left) && isSafeFilterBody(e.right)
+      return isSafeFilterBody(e.left, isPureCall) && isSafeFilterBody(e.right, isPureCall)
     case "ternary":
-      return isSafeFilterBody(e.cond) && isSafeFilterBody(e.thenExpr) && isSafeFilterBody(e.elseExpr)
+      return isSafeFilterBody(e.cond, isPureCall) && isSafeFilterBody(e.thenExpr, isPureCall) && isSafeFilterBody(e.elseExpr, isPureCall)
     case "field":
     case "isVariant":
     case "len":
-      return isSafeFilterBody(e.target)
+      return isSafeFilterBody(e.target, isPureCall)
     case "index":
-      return isSafeFilterBody(e.target) && isSafeFilterBody(e.index)
+      return isSafeFilterBody(e.target, isPureCall) && isSafeFilterBody(e.index, isPureCall)
     case "call":
-      return ALLOWED_FILTER_CALLS.has(e.name) && e.args.every(isSafeFilterBody)
+      return (ALLOWED_FILTER_CALLS.has(e.name) || isPureCall?.(e.name) !== undefined) && e.args.every((a) => isSafeFilterBody(a, isPureCall))
     case "seq":
     case "set":
     case "tuple":
-      return e.elems.every(isSafeFilterBody)
+      return e.elems.every((el) => isSafeFilterBody(el, isPureCall))
     case "quant":
-      return isSafeFilterBody(e.body)
+      return isSafeFilterBody(e.body, isPureCall)
     default:
       return false
   }
@@ -206,7 +206,7 @@ export const lowerFilterCall = async (
     },
   }
   const bodyIr = await lowerExpr(bodyNode, predCtx)
-  if (predTrust.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
+  if (predTrust.length > 0 || !isSafeFilterBody(bodyIr, ctx.isPureCall)) return undefined
 
   const freeSet = new Set<string>()
   collectFreeVars(bodyIr, new Set([paramName]), freeSet)
@@ -238,6 +238,74 @@ export const lowerFilterCall = async (
   const recArgs: IrExpr[] = [{ kind: "call", name: "SeqDrop", args: [sVar, { kind: "int", value: 1 }] }, ...capturedArgs]
   const recCall: IrExpr = { kind: "call", name: fnName, args: recArgs }
 
+  const helperRequires: IrExpr[] = []
+  const resultElemGuards: IrExpr[] = []
+  const reqK = ctx.freshTemp ? ctx.freshTemp("spReqK") : "spReqK"
+  const collectCalleeRequires = (e: IrExpr, guard?: IrExpr): void => {
+    if (e.kind === "call" && ctx.isPureCall) {
+      const callee = ctx.isPureCall(e.name)
+      if (callee && callee.requires.length > 0 && callee.params.length === e.args.length) {
+        const argMap = new Map(callee.params.map((p, idx) => [p.name, e.args[idx]!]))
+        const slotAtReq: IrExpr = { kind: "index", target: sVar, index: { kind: "var", name: reqK } }
+        const valueAtReq = guarded ? slotPayload(slotAtReq) : slotAtReq
+        const slotAtRes: IrExpr = { kind: "index", target: { kind: "result" }, index: { kind: "var", name: kName } }
+        const valueAtRes = guarded ? slotPayload(slotAtRes) : slotAtRes
+        for (const req of callee.requires) {
+          const inst = substExprDeep(req, argMap)
+          const free = new Set<string>()
+          collectFreeVars(inst, new Set(), free)
+          const body = free.has(paramName) ? substExprDeep(inst, new Map([[paramName, valueAtReq]])) : inst
+          const guardedBody = guard ? { kind: "binop" as const, op: "==>" as const, left: guard, right: body } : body
+          if (free.has(paramName)) {
+            const elemGuard = guarded ? presentSlot(slotAtReq) : ownSlot(sVar, { kind: "var", name: reqK }, false)
+            const resBody = substExprDeep(inst, new Map([[paramName, valueAtRes]]))
+            resultElemGuards.push(guard ? { kind: "binop", op: "==>", left: substExprDeep(guard, new Map([[paramName, valueAtRes]])), right: resBody } : resBody)
+            helperRequires.push({
+              kind: "quant",
+              quantifier: "forall",
+              vars: [{ name: reqK, type: { kind: "prim", name: "nat" } }],
+              body: {
+                kind: "binop",
+                op: "==>",
+                left: { kind: "binop", op: "&&", left: { kind: "binop", op: "<", left: { kind: "var", name: reqK }, right: { kind: "len", target: sVar } }, right: elemGuard },
+                right: guardedBody,
+              },
+            })
+          } else {
+            helperRequires.push(guardedBody)
+          }
+        }
+      }
+      for (const a of e.args) collectCalleeRequires(a, guard)
+    } else if (e.kind === "binop" && e.op === "&&") {
+      collectCalleeRequires(e.left, guard)
+      collectCalleeRequires(e.right, guard ? { kind: "binop", op: "&&", left: guard, right: e.left } : e.left)
+    } else if (e.kind === "binop" && e.op === "||") {
+      collectCalleeRequires(e.left, guard)
+      const notLeft: IrExpr = { kind: "unop", op: "!", expr: e.left }
+      collectCalleeRequires(e.right, guard ? { kind: "binop", op: "&&", left: guard, right: notLeft } : notLeft)
+    } else if (e.kind === "unop") collectCalleeRequires(e.expr, guard)
+    else if (e.kind === "ternary") {
+      collectCalleeRequires(e.cond, guard)
+      collectCalleeRequires(e.thenExpr, guard ? { kind: "binop", op: "&&", left: guard, right: e.cond } : e.cond)
+      const notCond: IrExpr = { kind: "unop", op: "!", expr: e.cond }
+      collectCalleeRequires(e.elseExpr, guard ? { kind: "binop", op: "&&", left: guard, right: notCond } : notCond)
+    } else if (e.kind === "field" || e.kind === "isVariant" || e.kind === "len") collectCalleeRequires(e.target, guard)
+    else if (e.kind === "index") {
+      collectCalleeRequires(e.target, guard)
+      collectCalleeRequires(e.index, guard)
+    }
+  }
+  collectCalleeRequires(bodyIr)
+  const resGuard = resultElemGuards.reduce<IrExpr | undefined>((acc, cur) => (acc ? { kind: "binop", op: "&&", left: acc, right: cur } : cur), undefined)
+  const predPost = resGuard
+    ? {
+        kind: "binop" as const,
+        op: "&&" as const,
+        left: predResultAtK.kind === "binop" && predResultAtK.op === "&&" ? { kind: "binop" as const, op: "&&" as const, left: predResultAtK.left, right: resGuard } : resGuard,
+        right: predResultAtK.kind === "binop" && predResultAtK.op === "&&" ? predResultAtK.right : predResultAtK,
+      }
+    : predResultAtK
   const helper: IrFunction = {
     name: fnName,
     dafnyName: fnName,
@@ -248,7 +316,7 @@ export const lowerFilterCall = async (
     isPure: true,
     isExtern: false,
     isRecursive: true,
-    requires: [],
+    requires: helperRequires,
     ensures: [
       { kind: "binop", op: "<=", left: { kind: "len", target: { kind: "result" } }, right: { kind: "len", target: sVar } },
       {
@@ -259,7 +327,7 @@ export const lowerFilterCall = async (
           kind: "binop",
           op: "==>",
           left: { kind: "binop", op: "<", left: { kind: "var", name: kName }, right: { kind: "len", target: { kind: "result" } } },
-          right: predResultAtK,
+          right: predPost,
         },
       },
     ],

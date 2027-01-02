@@ -211,7 +211,7 @@ export const createModuleContext = async (
   }
   for (const scope of scopes) {
     const { sf, entries, fnNameMap } = scope
-    const constants = new Map((await lowerConstants(ts, sf, scope.annotations.variable, symbols.expression, intrinsics.resolve)).map((c) => [c.name, c]))
+    const constants = new Map((await lowerConstants(ts, sf, scope.annotations.variable, symbols.expression, intrinsics.resolve, env)).map((c) => [c.name, c]))
     for (const stmt of sf.statements) {
       if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
       for (const decl of stmt.declarationList.declarations) {

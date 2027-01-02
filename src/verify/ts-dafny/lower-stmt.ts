@@ -258,6 +258,21 @@ export const lowerTsModule = async (
       resolveContractIntrinsic: async (name, member) => await intrinsics.resolveContract(fn, name, member),
       isIntrinsicAliasDeclaration: intrinsics.isAliasDeclaration,
       referenceMutationSites,
+      isPureCall: (calleeName) => {
+        const target = functions.find((f) => f.dafnyName === calleeName)
+        return target !== undefined &&
+          target.isPure &&
+          !target.isExtern &&
+          !target.isMethod &&
+          !target.isRecursive &&
+          target.trustNotes.length === 0 &&
+          !target.requiresText?.length &&
+          !target.hasReferenceModel &&
+          !target.exceptional &&
+          target.returnType.kind !== "unknown"
+          ? { params: target.params, requires: target.requires }
+          : undefined
+      },
       registerHelper: (h, sourceBody) => {
         utf16StringBindings.set(
           h.dafnyName,

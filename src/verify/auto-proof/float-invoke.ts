@@ -1,6 +1,6 @@
 import { libraryResult } from "./float-input-library"
 import { callOwn } from "./float-object-intrinsics"
-import { noteImport } from "./float-imports"
+import { noteImport, resolveReactHook } from "./float-imports"
 import { flatMapAsync } from "../../lang/ts/async"
 import { retainClassResult } from "./float-class-projection"
 import { fromCharCodes, repeatText, stringCall } from "./float-string-code"
@@ -293,6 +293,11 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
           return await one(st, stringCall(m, st, recv, method, r.values) ?? m.unknown(`string.${method}`))
         }
       }
+      if (target.kind === "opaque" && (recv === undefined || recv.kind === "opaque") && first?.kind === "fn") {
+        const hook = await resolveReactHook(m, expr, receiver, method)
+        if (hook === "useMemo") return [...(await applyFunction(host, first, node, [], st, frame, undefined))]
+        if (hook === "useCallback") return await one(st, first)
+      }
       for (const item of r.values) demand(st, item)
       const callback = target.kind === "known-object" && receiver === undefined && ts.isIdentifier(expr)
       await m.opaqueEffects(st, node.getText(), recv === undefined ? r.values : [recv, ...r.values], callback)
@@ -312,6 +317,10 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
           async (at) => await perform(at, target, recv, method)
         )
   if (receiver !== undefined && member !== undefined) {
+    if (ts.isPropertyAccessExpression(member) && member.questionDotToken === undefined && node.questionDotToken === undefined) {
+      const hook = await resolveReactHook(m, expr, receiver, member.name.text)
+      if (hook !== undefined) return await perform(state, m.unknown(`react.${hook}`), m.unknown("react"), hook)
+    }
     return await step(await evaluate(host, receiver, state, frame), async (s, recv) => {
       const callable = async (st: FlowState) => {
         const get = async (at: FlowState, method: JsPropertyKey, privateName = false) => {
@@ -348,7 +357,7 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
       (await importedCommonJs(m, state, expr)) ??
       (id !== undefined ? (capturedValue(m, state, scope, id) ?? state.cells.get(id) ?? m.moduleCells.get(id)) : undefined) ??
       (await commonJsBinding(m, state, expr))
-    if (!bound) await noteImport(m, state, expr)
+    if (!bound && !(await resolveReactHook(m, expr))) await noteImport(m, state, expr)
     // Built-ins and declared/local functions are resolved in perform; no evaluation
     // of an unresolved symbol is needed before argument evaluation in this fragment.
     return await perform(state, bound ?? m.unknown(`callee ${expr.text}`))

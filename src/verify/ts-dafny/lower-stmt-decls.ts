@@ -237,6 +237,8 @@ export const lowerVariableStatement = async (
         continue
       }
       const base = await lowerExpr(d.initializer, exprCtx)
+      const baseType = resolveTypeAlias(inferExprType(base, exprCtx), exprCtx.typeDecls)
+      const isTuple = baseType.kind === "tuple" && baseType.elems.length > 0
       const tmp = tempGen()
       out.push({ kind: "varDecl", name: tmp, init: base, mutable: false })
       d.name.elements.forEach((el, idx) => {
@@ -244,7 +246,9 @@ export const lowerVariableStatement = async (
           out.push({
             kind: "varDecl",
             name: alloc(el.name!.text),
-            init: { kind: "index", target: { kind: "var", name: tmp }, index: { kind: "int", value: idx } },
+            init: isTuple
+              ? { kind: "tupleItem", target: { kind: "var", name: tmp }, position: idx, type: baseType.elems[idx] ?? { kind: "unknown" } }
+              : { kind: "index", target: { kind: "var", name: tmp }, index: { kind: "int", value: idx } },
             mutable,
           })
         }

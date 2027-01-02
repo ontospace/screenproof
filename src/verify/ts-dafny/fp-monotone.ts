@@ -47,6 +47,7 @@ export class FpMonotone {
   private readonly constants = new Map<string, number>()
   private readonly images = new Map<string, Image>()
   private readonly cuts = new Map<string, Map<string, Cut>>()
+  private readonly adds = new Map<string, { readonly z: string; readonly other: string }[]>()
 
   private constant(term: FpNum) {
     return term.literal ?? this.constants.get(term.text)
@@ -75,6 +76,16 @@ export class FpMonotone {
   track(op: string, x: FpNum, y: FpNum | undefined, z: string): string[] {
     const a = this.constant(x),
       b = y && this.constant(y)
+    if (op === "+" && y) {
+      for (const [base, other] of [
+        [x.text, y.text],
+        [y.text, x.text],
+      ] as const) {
+        const list = this.adds.get(base) ?? []
+        list.push({ z, other })
+        this.adds.set(base, list)
+      }
+    }
     this.coverage.track(op, z, x.text, a, y?.text, b)
     if (a !== undefined && b !== undefined) {
       const n = literalArithmetic(op, a, b)
@@ -104,6 +115,22 @@ export class FpMonotone {
       }
       group.set(z, image.input)
       groups.set(image.key, group)
+    }
+    // Round-to-nearest-even addition is monotone in either operand when the
+    // shared addend is finite and neither varying operand is NaN.
+    for (const [base, entries] of this.adds) {
+      const liveAdds = entries.filter((e) => live.has(e.z))
+      for (let i = 0; i < liveAdds.length; i++) {
+        for (let j = i + 1; j < liveAdds.length; j++) {
+          const p = liveAdds[i]!,
+            q = liveAdds[j]!
+          if (p.z === q.z) continue
+          const ok = `(and (not (fp.isNaN ${base})) (not (fp.isInfinite ${base})) (not (fp.isNaN ${p.other})) (not (fp.isNaN ${q.other})))`
+          clauses.push(`(assert (=> (and ${ok} (fp.leq ${p.other} ${q.other})) (fp.leq ${p.z} ${q.z})))`)
+          clauses.push(`(assert (=> (and ${ok} (fp.leq ${q.other} ${p.other})) (fp.leq ${q.z} ${p.z})))`)
+          clauses.push(`(assert (=> (and ${ok} (fp.eq ${p.other} ${q.other})) (fp.eq ${p.z} ${q.z})))`)
+        }
+      }
     }
     return clauses
   }

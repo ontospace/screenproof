@@ -155,6 +155,19 @@ export class FpTerms {
     return result
   }
 
+  /** Syntactic check: does conjunction `under` directly imply `cond` (`true`) or `not(cond)` (`false`)? */
+  implies(under: FpBool, cond: FpBool): boolean | undefined {
+    if (cond.literal !== undefined) return cond.literal
+    if (under === cond || under.text === cond.text) return true
+    const neg = this.inverse.get(cond)
+    if (neg !== undefined && (under === neg || under.text === neg.text)) return false
+    const facts = this.implied.get(under)
+    if (facts === undefined) return undefined
+    if (facts.some((atom) => atom === cond || atom.text === cond.text)) return true
+    if (neg !== undefined && facts.some((atom) => atom === neg || atom.text === neg.text)) return false
+    return undefined
+  }
+
   or(...terms: readonly FpBool[]): FpBool {
     if (terms.some((term) => term.literal === true)) return TRUE
     const args = terms.filter((term) => term.literal !== false)

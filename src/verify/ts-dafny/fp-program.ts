@@ -25,6 +25,7 @@ export class FpProgram {
   private fuel = 30_000
   inlinedCalls = 0
   private readonly callees: ReadonlyMap<string, IrFunction>
+  private readonly memo = new Map<string, { readonly under: FpBool; readonly value: FpValue }[]>()
 
   constructor(
     readonly root: IrFunction,
@@ -127,9 +128,43 @@ export class FpProgram {
     return path
   }
 
+  private valueKey(v: FpValue): string | undefined {
+    switch (v.kind) {
+      case "num":
+      case "bool":
+      case "utf16":
+        return `${v.kind}:${v.text}`
+      case "string":
+        return `str:${JSON.stringify(v.value)}`
+      case "null":
+      case "undefined":
+        return v.kind
+      case "choice": {
+        const y = this.valueKey(v.yes)
+        const n = this.valueKey(v.no)
+        return y !== undefined && n !== undefined ? `ite(${v.cond.text},${y},${n})` : undefined
+      }
+      default:
+        return undefined
+    }
+  }
+
   private call(name: string, values: readonly FpValue[], under: FpBool, stack: readonly string[]): FpValue | undefined {
     const fn = this.callees.get(name)
     if (fn === undefined) return undefined
+    const argKeys = fn.isPure && !fn.isMethod && !fn.isExtern && !fn.exceptional && fn.params.length === values.length ? values.map((v) => this.valueKey(v)) : undefined
+    const memoKey = argKeys !== undefined && argKeys.every((k): k is string => k !== undefined) ? `${fn.dafnyName}(${argKeys.join(",")})` : undefined
+    if (memoKey !== undefined) {
+      const hits = this.memo.get(memoKey)
+      const hit = hits?.find((entry) => this.terms.implies(under, entry.under) === true)
+      if (hit !== undefined) {
+        const vars = new Map(fn.params.map((p, index) => [p.name, values[index]!]))
+        const scope: FpScope = { vars, initial: vars, stack: [...stack, name], inCall: true }
+        this.requires(fn, scope, under, true)
+        return hit.value
+      }
+    }
+    const before = this.obligations.length
     const expansion = this.inline(fn, values, under, stack, false)
     if (!expansion) return UNKNOWN
     const { exits, path } = expansion
@@ -141,6 +176,15 @@ export class FpProgram {
     this.check("unsupported", path, this.terms.or(...returned.map((exit) => exit.under)), `helper ${fn.name} has no complete return path`)
     let value: FpValue = returned.at(-1)?.value ?? UNKNOWN
     for (const exit of returned.slice(0, -1).toReversed()) value = this.terms.select(exit.under, exit.value!, value)
+    if (memoKey !== undefined && incomplete.length === 0 && value.kind !== "unknown") {
+      // Cache only when the body added no obligations beyond requires/return-completeness.
+      const extra = this.obligations.slice(before).some((o) => o.kind !== "requires" && o.detail !== `helper ${fn.name} has no complete return path`)
+      if (!extra) {
+        const bucket = this.memo.get(memoKey) ?? []
+        bucket.push({ under: path, value })
+        this.memo.set(memoKey, bucket)
+      }
+    }
     return value
   }
 
