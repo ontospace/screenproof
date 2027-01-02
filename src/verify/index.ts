@@ -76,7 +76,7 @@ export { createTsrsTypeOracle } from "./tsrs-oracle"
 export type { TsrsTypeOracle } from "./tsrs-oracle"
 export { replayBranchInputs, type BranchInput, type BranchCase, type BranchTrace, type RecursiveCallTrace } from "./auto-proof/float-replay"
 export { AUTO_PROOF_RULE_IDS, runAutoProofs } from "./auto-proof/index"
-export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId, BranchEvidence } from "./auto-proof/index"
+export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId, BranchEvidence, BranchImport, BranchScenario, BranchScenarioResult } from "./auto-proof/index"
 export {
   checkContractMutations,
   emitTsModuleDafny,

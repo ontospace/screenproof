@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { loadTypeScript, type TsSourceFile } from "../ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../ts-dataflow"
 import { bool, equalValues, type Flow, NULL, num, textValue, UNDEF, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
@@ -30,6 +31,8 @@ export interface RecursiveCallTrace {
   readonly queryDigests: readonly string[]
 }
 export interface BranchTrace {
+  /** The exact live entry and argument graph, absent if startup did not reach it. */
+  readonly invocation?: string
   readonly recursiveCalls: readonly RecursiveCallTrace[]
   readonly completion: "returned" | "threw" | "inconclusive"
   readonly caseIndex: number
@@ -82,7 +85,15 @@ const classifyCompletion = async (model: FloatModel, exits: readonly Flow[]): Pr
 
 const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) => {
   const allocated = new Map<object, Value>()
+  const encoding: unknown[] = []
+  let slot = 0
+  const ids = new Map<object, number>()
   const lower = (item: BranchInput): Value => {
+    // Preserve aliases, cycles, negative zero, non-finite numbers and
+    // undefined without ever inspecting a user-defined serialization hook.
+    if (item === null || item === undefined || typeof item === "number" || typeof item === "string" || typeof item === "boolean") {
+      encoding.push([typeof item, Object.is(item, -0) ? "-0" : String(item)])
+    }
     if (item === undefined) return UNDEF
     if (item === null) return NULL
     if (typeof item === "boolean") return bool(item)
@@ -92,7 +103,12 @@ const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) 
     if (typeof item !== "object" || Object.getPrototypeOf(item) !== (array ? Array.prototype : Object.prototype))
       throw new TypeError("Branch inputs require plain objects, arrays or scalar values")
     const old = allocated.get(item)
-    if (old) return old
+    if (old) {
+      encoding.push(["alias", ids.get(item)])
+      return old
+    }
+    ids.set(item, slot++)
+    encoding.push([array ? "array" : "record", array ? item.length : null])
     const target = array ? m.allocate(s, "array", "replay array", { length: literal(item.length) }) : m.allocate(s, "record", "replay object")
     allocated.set(item, target)
     if (target.kind !== "ref") throw new Error("Missing replay store")
@@ -102,14 +118,17 @@ const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) 
       const prop = Object.getOwnPropertyDescriptor(item, key)
       if (typeof key !== "string" || !prop?.enumerable || !("value" in prop) || !prop.writable || !prop.configurable)
         throw new TypeError("Branch inputs require ordinary enumerable data properties")
+      encoding.push(["key", key])
       fields.set(key, lower(prop.value))
     }
     if (array) {
       for (let i = 0; i < item.length; i++) if (!fields.has(String(i))) throw new TypeError("Branch inputs require dense arrays")
     }
+    encoding.push(["end"])
     return target
   }
-  return args.map(lower)
+  const values = args.map(lower)
+  return { values, digest: createHash("sha256").update(JSON.stringify(encoding)).digest("hex") }
 }
 
 const resolveEntry = (prog: DataflowProgram, file: TsSourceFile, name: string): Fn => {
@@ -151,13 +170,17 @@ export const replayBranchInputs = async (
     if (!file) throw new TypeError("Unknown branch entry file: " + input.file)
     const fn = resolveEntry(program, file, input.exportName)
     const exits: Flow[] = []
+    let invocation: string | undefined
     const module = program.checker.getSymbolAtLocation(file)!
     const model = lowerReplay(program, link(file), options, {
       exits,
       fn,
       prepare(m, s) {
         if (!directEntry(ts, namespaceField(m, s, module, input.exportName), fn)) return
-        return materialize(m, s, input.args)
+        const { values, digest } = materialize(m, s, input.args)
+        invocation = JSON.stringify(input.file) + " export " + JSON.stringify(input.exportName) + " case " + caseIndex + " arguments " + digest
+        s.notes.push(invocation)
+        return values
       },
     })
     const calls = await recursiveCalls(model, paths)
@@ -166,6 +189,7 @@ export const replayBranchInputs = async (
     opts.signal?.throwIfAborted()
     traces.push({
       caseIndex,
+      ...(invocation ? { invocation } : {}),
       recursiveCalls: calls,
       completion,
       reached: evidence.filter((e) => e.status === "reachable"),
