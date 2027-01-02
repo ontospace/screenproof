@@ -259,6 +259,31 @@ const callWith = async (rt: FlowRuntime, s: FlowState, callee: Datum, node: TS.C
       })
   )
 
+const taggedTemplate = async (rt: FlowRuntime, s: FlowState, node: TS.TaggedTemplateExpression): Promise<readonly Outcome[]> => {
+  const { ts } = rt.program
+  const template = node.template
+  const cooked: string[] = ts.isNoSubstitutionTemplateLiteral(template) ? [template.text] : [template.head.text, ...template.templateSpans.map((span) => span.literal.text)]
+  const exprs: readonly TS.Expression[] = ts.isNoSubstitutionTemplateLiteral(template) ? [] : template.templateSpans.map((span) => span.expression)
+  return await flatMapAsync(
+    await rt.evaluate(s, node.tag),
+    async (tag) =>
+      await flatMapAsync(await sequence(rt, tag.state, exprs), async ({ state, value: values }) => {
+        const strings = rt.alloc(
+          state,
+          true,
+          cooked.map((part, index) => [String(index), literal(part)])
+        )
+        const args: readonly Datum[] = [strings, ...values]
+        if (tag.value.kind === "function") return await rt.invoke(state, tag.value, args)
+        if (tag.value.kind === "api") {
+          const outcome = await rt.hooks.call?.(tag.value, args, state, node)
+          if (outcome !== undefined) return outcome
+        }
+        return opaque(rt, state, node, `Call to ${describe(tag.value)} has no effect model`)
+      })
+  )
+}
+
 const jsx = async (rt: FlowRuntime, s: FlowState, node: JsxNode): Promise<readonly Outcome[]> => {
   const { ts } = rt.program
   const start = ts.isJsxElement(node) ? node.openingElement : ts.isJsxFragment(node) ? undefined : node
@@ -422,6 +447,7 @@ export const evaluateExpression = async (rt: FlowRuntime, s: FlowState, raw: TS.
       )
     })
   }
+  if (ts.isTaggedTemplateExpression(e)) return await taggedTemplate(rt, s, e)
   if (ts.isVoidExpression(e)) return (await rt.evaluate(s, e.expression)).map(({ state }) => ({ state, value: empty }))
   return opaque(rt, s, e, `Unsupported expression ${ts.SyntaxKind[e.kind]}`)
 }

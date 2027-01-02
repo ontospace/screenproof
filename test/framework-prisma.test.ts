@@ -651,4 +651,109 @@ describe("Prisma ORM framework plugin", () => {
       expect(res.backendUsed).toBe("native")
     }, 45_000)
   })
+
+  describe("Prisma P2-13 regressions (set-literal lowering, line numbers, opaque destructuring)", () => {
+    const schema34 = [
+      "datasource db {",
+      '  provider = "postgresql"',
+      "}",
+      "model Account {",
+      "  id Int @id",
+      "  password String",
+      ...Array.from({ length: 32 }, (_, i) => `  col${i} String`),
+      "}",
+    ].join("\n")
+
+    test("34-field model collapses constant fields into a set literal and finishes fast", async () => {
+      const leaky = [
+        'import { PrismaClient } from "@prisma/client"',
+        "const db = new PrismaClient()",
+        "export async function loadAccount(id: number) {",
+        "  const row = await db.account.findFirst({ where: { id } })",
+        "  return { row }",
+        "}",
+      ].join("\n")
+      const safe = [
+        'import { PrismaClient } from "@prisma/client"',
+        "const db = new PrismaClient()",
+        "export async function loadAccount(id: number) {",
+        "  const row = await db.account.findFirst({ where: { id }, omit: { password: true } })",
+        "  return { row }",
+        "}",
+      ].join("\n")
+      const t0 = performance.now()
+      const leakyOut = await prismaFrameworkPlugin.verify({
+        codeFiles: [{ path: "src/leaky.ts", code: leaky }],
+        tsxFiles: [],
+        allProjectPaths: ["prisma/schema.prisma", "src/leaky.ts"],
+        project: { rootDir: "/virtual", files: ["prisma/schema.prisma", "src/leaky.ts"], readFile: (p) => (p.endsWith(".prisma") ? schema34 : leaky) },
+        enabledRuleIds: new Set(["prisma/sensitive-field-leak"]),
+        bayleafBackend: "native",
+      })
+      const elapsed = performance.now() - t0
+      expect(elapsed).toBeLessThan(20_000)
+      expect(leakyOut.findings).toMatchObject([{ code: "prisma/sensitive-field-leak", severity: "warning", level: "smt-proved" }])
+      expect(leakyOut.findings[0]?.counterexample).toContain("password")
+
+      const safeOut = await prismaFrameworkPlugin.verify({
+        codeFiles: [{ path: "src/safe.ts", code: safe }],
+        tsxFiles: [],
+        allProjectPaths: ["prisma/schema.prisma", "src/safe.ts"],
+        project: { rootDir: "/virtual", files: ["prisma/schema.prisma", "src/safe.ts"], readFile: (p) => (p.endsWith(".prisma") ? schema34 : safe) },
+        enabledRuleIds: new Set(["prisma/sensitive-field-leak"]),
+        bayleafBackend: "native",
+      })
+      expect(safeOut.findings).toEqual([])
+      expect(safeOut.proved).toMatchObject([{ ruleId: "prisma/sensitive-field-leak", level: "smt-proved" }])
+    }, 45_000)
+
+    test("unsupported ForStatement reports 1-based line number rather than char offset", async () => {
+      const code = [
+        'import { PrismaClient } from "@prisma/client"',
+        "const db = new PrismaClient()",
+        "export async function runSeed() {",
+        "  const existing = await db.account.findFirst({ where: { id: 1 } })",
+        "  if (existing) return",
+        "  // padding comment to ensure character offset far exceeds line number",
+        "  for (let i = 0; i < 3; i++) {",
+        "    await db.account.findFirst({ where: { id: i } })",
+        "  }",
+        "}",
+      ].join("\n")
+      const out = await prismaFrameworkPlugin.verify({
+        codeFiles: [{ path: "src/seed.ts", code }],
+        tsxFiles: [],
+        allProjectPaths: ["prisma/schema.prisma", "src/seed.ts"],
+        project: { rootDir: "/virtual", files: ["prisma/schema.prisma", "src/seed.ts"], readFile: (p) => (p.endsWith(".prisma") ? schema34 : code) },
+        enabledRuleIds: new Set(["prisma/sensitive-field-leak"]),
+        bayleafBackend: "native",
+      })
+      const inc = out.findings.find((f) => f.severity === "inconclusive" && f.message.includes("ForStatement"))
+      expect(inc?.message).toContain("ForStatement at line 7")
+      expect(inc?.message).not.toMatch(/at \d{3,}/)
+    }, 30_000)
+
+    test("object destructuring of an opaque helper preserves clean proof on unrelated guarded lookup", async () => {
+      const code = [
+        'import { PrismaClient } from "@prisma/client"',
+        "declare function createPair(): Promise<{ user: { id: number }; team: { id: number } }>",
+        "const db = new PrismaClient()",
+        "export async function initAccount() {",
+        "  const existing = await db.account.findFirst({ where: { id: 1 } })",
+        "  if (existing) return",
+        "  const { user, team } = await createPair()",
+        "  return { userId: user.id, teamId: team.id }",
+        "}",
+      ].join("\n")
+      const out = await prismaFrameworkPlugin.verify({
+        codeFiles: [{ path: "src/init.ts", code }],
+        tsxFiles: [],
+        allProjectPaths: ["prisma/schema.prisma", "src/init.ts"],
+        project: { rootDir: "/virtual", files: ["prisma/schema.prisma", "src/init.ts"], readFile: (p) => (p.endsWith(".prisma") ? schema34 : code) },
+        enabledRuleIds: new Set(["prisma/sensitive-field-leak"]),
+        bayleafBackend: "native",
+      })
+      expect(out.findings.some((f) => f.message.includes("unsupported destructuring"))).toBe(false)
+    }, 30_000)
+  })
 })

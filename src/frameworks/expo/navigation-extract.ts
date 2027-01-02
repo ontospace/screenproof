@@ -139,6 +139,46 @@ const createRuntime = (program: DataflowProgram, origin: string | undefined): Fl
         if (api.names[0] === "useCallback") return one(state, callback)
         return (await runtime.invoke(state, callback, [])).map((outcome) => (api.names[0] === "useMemo" ? outcome : { state: outcome.state, value: empty }))
       }
+      if (api.module === "react" && (api.names[0] === "useState" || (api.names[0] === "default" && api.names[1] === "useState"))) {
+        const init = args[0]
+        const initOutcomes = init?.kind === "function" ? await runtime.invoke(state, init, []) : one(state, init ?? empty)
+        return initOutcomes.map((outcome) => {
+          const current = runtime.input(node, "useState")
+          const cell = runtime.alloc(outcome.state, false, [["value", current]])
+          const setter: Datum = { ...external("react-state", "setState"), recv: cell }
+          const tuple = runtime.alloc(outcome.state, true, [
+            ["0", current],
+            ["1", setter],
+          ])
+          return { state: outcome.state, value: tuple }
+        })
+      }
+      if (api.module === "react-state" && api.names[0] === "setState") {
+        const cell = api.recv?.kind === "object" ? state.heap.get(api.recv.id) : undefined
+        const current = cell?.fields.get("value") ?? empty
+        const next = args[0]
+        if (next?.kind === "function") {
+          return (await runtime.invoke(state, next, [current])).map((outcome) => {
+            const target = api.recv?.kind === "object" ? outcome.state.heap.get(api.recv.id) : undefined
+            if (target !== undefined) target.fields.set("value", runtime.input(node, "useState:updated"))
+            return { state: outcome.state, value: empty }
+          })
+        }
+        if (cell !== undefined) cell.fields.set("value", runtime.input(node, "useState:updated"))
+        return one(state, empty)
+      }
+      if ((api.module === "@lingui/react" || api.module === "@lingui/react/macro") && api.names[0] === "useLingui") {
+        return one(
+          state,
+          runtime.alloc(state, false, [
+            ["t", external("@lingui/core", "t")],
+            ["_", external("@lingui/core", "_")],
+          ])
+        )
+      }
+      if ((api.module === "@lingui/core" || api.module === "@lingui/core/macro") && (api.names[0] === "t" || api.names[0] === "_")) {
+        return one(state, runtime.input(node, "i18n"))
+      }
       return undefined
     },
     allowOpaqueCall: (_node, args, callee) => allowedHook(callee, args),

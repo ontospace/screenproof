@@ -429,4 +429,84 @@ describe("Next.js three-valued auth semantics and guard soundness", () => {
     expect(out.findings[0]?.level).toBe("smt-proved")
     expect(out.proved.filter((p) => p.ruleId === "nextjs/cache-tenant-isolation" && p.level === "smt-proved").length).toBe(1)
   }, 45_000)
+
+  test("wrapped action builders and HOF route wrappers verify actual guard bodies without trusting names (P1-9)", async () => {
+    const safeAction = [
+      '"use server"',
+      'import { createSafeActionClient } from "next-safe-action"',
+      "/** @screenproof-identity */ declare function getSession(): Promise<{ userId: string } | null>",
+      STORE,
+      "const safeClient = createSafeActionClient().use(async ({ next }) => {",
+      "  const session = await getSession()",
+      '  if (!session) throw new Error("unauthorized")',
+      "  return next({ ctx: { userId: session.userId } })",
+      "})",
+      "export const updateItem = safeClient.inputSchema({}).action(async ({ parsedInput }) => {",
+      "  await db.item.update(parsedInput)",
+      "})",
+    ].join("\n")
+
+    const fakeAuthAction = [
+      '"use server"',
+      'import { createSafeActionClient } from "next-safe-action"',
+      STORE,
+      "const authActionClient = createSafeActionClient().use(async ({ next }) => {",
+      "  return await next({ ctx: {} })",
+      "})",
+      "export const deleteItem = authActionClient.inputSchema({}).action(async ({ parsedInput }) => {",
+      "  await db.item.update(parsedInput)",
+      "})",
+    ].join("\n")
+
+    const safeRoute = [
+      "/** @screenproof-identity */ declare function getSession(): Promise<{ userId: string } | null>",
+      STORE,
+      "const guard = (fn: (req: Request) => Promise<Response>) => async (req: Request) => {",
+      "  const session = await getSession()",
+      '  if (!session) return new Response("no", { status: 401 })',
+      "  return await fn(req)",
+      "}",
+      "export const POST = guard(async (req: Request) => {",
+      "  await db.item.update(req)",
+      '  return new Response("ok")',
+      "})",
+    ].join("\n")
+
+    const fakeAuthRoute = [
+      STORE,
+      "const withWorkspace = (fn: (req: Request) => Promise<Response>) => async (req: Request) => {",
+      "  return await fn(req)",
+      "}",
+      "export const POST = withWorkspace(async (req: Request) => {",
+      "  await db.item.update(req)",
+      '  return new Response("ok")',
+      "})",
+    ].join("\n")
+
+    const externalWrapperRoute = [
+      'import { withOpaqueAuth } from "external-auth-pkg"',
+      STORE,
+      "export const POST = withOpaqueAuth(async (req: Request) => {",
+      "  await db.item.update(req)",
+      '  return new Response("ok")',
+      "})",
+    ].join("\n")
+
+    const out = await verifyFiles([
+      { path: "app/safe-action.ts", code: safeAction },
+      { path: "app/fake-action.ts", code: fakeAuthAction },
+      { path: "app/api/safe/route.ts", code: safeRoute },
+      { path: "app/api/fake/route.ts", code: fakeAuthRoute },
+      { path: "app/api/ext/route.ts", code: externalWrapperRoute },
+    ])
+    expect(out.proved.some((p) => p.ruleId === "nextjs/server-action-auth" && p.subject === "updateItem" && p.level === "smt-proved")).toBe(true)
+    expect(out.proved.some((p) => p.ruleId === "nextjs/route-handler-auth" && p.subject === "POST" && p.file === "app/api/safe/route.ts" && p.level === "smt-proved")).toBe(true)
+    expect(
+      out.findings.some((f) => f.code === "nextjs/server-action-auth" && f.severity === "error" && f.level === "smt-proved" && f.location.startsWith("app/fake-action.ts:"))
+    ).toBe(true)
+    expect(
+      out.findings.some((f) => f.code === "nextjs/route-handler-auth" && f.severity === "warning" && f.level === "smt-proved" && f.location.startsWith("app/api/fake/route.ts:"))
+    ).toBe(true)
+    expect(out.findings.some((f) => f.code === "nextjs/route-handler-auth" && f.severity === "inconclusive" && f.location.startsWith("app/api/ext/route.ts:"))).toBe(true)
+  }, 60_000)
 })

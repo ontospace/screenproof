@@ -54,7 +54,7 @@ export type NativeCall = (
   api: Extract<Datum, { kind: "api" }>,
   args: readonly Datum[],
   state: FlowState,
-  site: TS.CallExpression | TS.NewExpression
+  site: TS.CallExpression | TS.NewExpression | TS.TaggedTemplateExpression
 ) => Promise<readonly Outcome[] | undefined>
 export type NativeRead = (base: Datum, key: string, state: FlowState, site: TS.Node) => Datum | undefined
 

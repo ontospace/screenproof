@@ -293,3 +293,99 @@ describe("Expo offline mutation source model", () => {
     expect(unacknowledged.findings).toMatchObject([{ code: offlineRule, severity: "error", level: "smt-proved" }])
   }, 60_000)
 })
+
+describe("Expo useState and TaggedTemplateExpression lowering (P1-7)", () => {
+  const routes = ["app/index.tsx", "app/home.tsx"]
+  const checkNav = async (code: string) => await expoFrameworkPlugin.verify(makeContext({ "app/screen.tsx": code }, navigationRule, routes))
+
+  test("models useState setter without leaving state stuck at initial literal", async () => {
+    const safe = `
+      import { useState } from "react";
+      import { useRouter } from "expo-router";
+      export default function Screen() {
+        const [opened, setOpened] = useState(false);
+        const router = useRouter();
+        const go = () => {
+          setOpened(true);
+          if (opened) router.push("/home");
+        };
+        return <button onPress={go} />;
+      }
+    `
+    const good = await checkNav(safe)
+    expect(good.findings).toEqual([])
+    expect(good.proved).toMatchObject([{ ruleId: navigationRule, level: "smt-proved" }])
+
+    const buggy = safe.replace('"/home"', '"/missing-page"')
+    const bad = await checkNav(buggy)
+    expect(bad.findings).toMatchObject([{ code: navigationRule, severity: "error", level: "smt-proved" }])
+
+    const renamed = buggy.replaceAll("opened", "flag").replaceAll("setOpened", "toggle")
+    const badRenamed = await checkNav(renamed)
+    expect(badRenamed.findings).toMatchObject([{ code: navigationRule, severity: "error", level: "smt-proved" }])
+  }, 45_000)
+
+  test("evaluates functional updater callbacks passed to useState setter", async () => {
+    const code = `
+      import React from "react";
+      import { useRouter } from "expo-router";
+      export default function Screen() {
+        const [, setStep] = React.useState(0);
+        const router = useRouter();
+        const next = () => setStep((prev) => {
+          router.push("/missing-step");
+          return prev;
+        });
+        return <button onPress={next} />;
+      }
+    `
+    const bad = await checkNav(code)
+    expect(bad.findings).toMatchObject([{ code: navigationRule, severity: "error", level: "smt-proved" }])
+  }, 45_000)
+
+  test("lowers Lingui tagged templates and preserves side effects inside substitutions", async () => {
+    const safe = `
+      import { useLingui } from "@lingui/react/macro";
+      import { useRouter } from "expo-router";
+      export default function Screen() {
+        const { t: l } = useLingui();
+        const router = useRouter();
+        const label = l\`Open home\`;
+        return <button label={label} onPress={() => router.push("/home")} />;
+      }
+    `
+    const good = await checkNav(safe)
+    expect(good.findings).toEqual([])
+    expect(good.proved).toMatchObject([{ ruleId: navigationRule, level: "smt-proved" }])
+
+    const badSub = `
+      import { useLingui } from "@lingui/react/macro";
+      import { useRouter } from "expo-router";
+      export default function Screen() {
+        const { t: l } = useLingui();
+        const router = useRouter();
+        const label = l\`Go \${router.push("/missing-sub")}\`;
+        return <button label={label} />;
+      }
+    `
+    const bad = await checkNav(badSub)
+    expect(bad.findings).toMatchObject([{ code: navigationRule, severity: "error", level: "smt-proved" }])
+  }, 45_000)
+
+  test("invokes local tag functions with cooked strings and substitutions", async () => {
+    const safe = `
+      import { useRouter } from "expo-router";
+      const routeTag = (strings: TemplateStringsArray, id: string) => strings[0] + id;
+      export default function Screen() {
+        const router = useRouter();
+        return <button onPress={() => router.push(routeTag\`/home\${""}\`)} />;
+      }
+    `
+    const good = await checkNav(safe)
+    expect(good.findings).toEqual([])
+    expect(good.proved).toMatchObject([{ ruleId: navigationRule, level: "smt-proved" }])
+
+    const bad = await checkNav(safe.replace("/home", "/unknown"))
+    expect(bad.findings).toMatchObject([{ code: navigationRule, severity: "error", level: "smt-proved" }])
+  }, 45_000)
+})

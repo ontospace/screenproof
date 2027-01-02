@@ -106,19 +106,25 @@ export const lowerProjectionFlow = async (ctx: ExtractCtx, fn: FnNode, tx?: { re
       const key = await binding(name)
       return key === undefined ? fail(s, "unresolved database value binding")[0]!.state : { ...s, store: { ...s.store, bindings: new Map([...s.store.bindings, [key, v]]) } }
     }
-    if (!ts.isObjectBindingPattern(name) || (v.kind !== "record" && v.kind !== "client")) return fail(s, "unsupported destructuring of a database value")[0]!.state
+    if (!ts.isObjectBindingPattern(name) || (v.kind !== "record" && v.kind !== "client" && v.kind !== "opaque"))
+      return fail(s, "unsupported destructuring of a database value")[0]!.state
     const dropped = new Set<string>()
     let next = s
     for (const el of name.elements) {
-      const name = el.propertyName ?? el.name!
-      if ((!ts.isIdentifier(name) && !ts.isStringLiteralLike(name)) || el.initializer !== undefined)
+      const propName = el.propertyName ?? el.name!
+      if ((!ts.isIdentifier(propName) && !ts.isStringLiteralLike(propName)) || el.initializer !== undefined)
         return fail(next, "computed key or default in database object destructuring")[0]!.state
       if (el.dotDotDotToken !== undefined) {
-        if (v.kind !== "record") return fail(next, "unresolved client rest alias")[0]!.state
-        next = await bind(next, el.name!, { ...v, mode: "destructure", fields: new Map([...v.fields].filter(([key]) => !dropped.has(key))) })
+        if (v.kind === "client") return fail(next, "unresolved client rest alias")[0]!.state
+        next = await bind(
+          next,
+          el.name!,
+          v.kind === "opaque" ? { kind: "opaque", key: `${v.key}.$rest` } : { ...v, mode: "destructure", fields: new Map([...v.fields].filter(([key]) => !dropped.has(key))) }
+        )
       } else {
-        next = await bind(next, el.name!, property(v, name.text) ?? EMPTY)
-        dropped.add(name.text)
+        const bound = v.kind === "opaque" ? ({ kind: "opaque", key: `${v.key}.${propName.text}` } as const) : (property(v, propName.text) ?? EMPTY)
+        next = await bind(next, el.name!, bound)
+        dropped.add(propName.text)
       }
     }
     return next

@@ -72,7 +72,9 @@ const lowerStatement = (ts: TsModule, stmt: Statement): readonly FlowStmt[] => {
     ]
   }
   if (ts.isEmptyStatement(stmt) || ts.isFunctionDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) return []
-  return [{ kind: "unsupported", reason: `unsupported control flow: ${ts.SyntaxKind[stmt.kind]} at ${stmt.getStart()}` }]
+  const sf = stmt.getSourceFile()
+  const loc = sf !== undefined ? sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1 : stmt.getStart()
+  return [{ kind: "unsupported", reason: `unsupported control flow: ${ts.SyntaxKind[stmt.kind]} at line ${loc}` }]
 }
 
 const PATH_LIMIT = 64

@@ -13,6 +13,7 @@ import { fileOfSite, isFunction, lineOfNode, siteOf, type FlowFunction, type Ser
 import { collectNextCache } from "./cache-flow"
 import { NEXTJS_RULE_IDS, type NextjsAuthOptions, type NextjsObligation, type NextjsRuleId, type NextjsSignalKind } from "./extract-helpers"
 import { collectNextSignals, signalServerSpec } from "./signal-flow"
+import { evaluateGuardAuth, matchWrappedExport, type WrappedAuthTarget } from "./wrapped-auth"
 import { collectImportedProjectFiles } from "../../verify/auth-guard-imports"
 
 export { NEXTJS_RULE_IDS, type NextjsAuthOptions, type NextjsObligation, type NextjsRuleId, type NextjsSignalKind }
@@ -32,19 +33,32 @@ const directive = (ts: TsModule, stmts: readonly ts.Statement[], text: string): 
   return false
 }
 
-const exportBindings = async (prog: DataflowProgram, sf: TsSourceFile): Promise<readonly { readonly name: string; readonly fn: FlowFunction }[]> => {
+interface ExportBinding {
+  readonly name: string
+  readonly fn?: FlowFunction
+  readonly initializer?: ts.Expression
+}
+
+const exportBindings = async (prog: DataflowProgram, sf: TsSourceFile): Promise<readonly ExportBinding[]> => {
   const { ts } = prog
   const symbol = await prog.checker.getSymbolAtLocation(sf)
   if (symbol === undefined) return []
-  return await flatMapAsync(await prog.checker.getExportsOfModule(symbol), async (binding) => {
+  return await flatMapAsync(await prog.checker.getExportsOfModule(symbol), async (binding): Promise<readonly ExportBinding[]> => {
     const resolved = (binding.flags & ts.SymbolFlags.Alias) === 0 ? binding : await prog.checker.getAliasedSymbol(binding)
     const declaration = resolved.valueDeclaration ?? resolved.declarations?.[0]
     if (declaration === undefined) return []
     let source: FlowFunction | undefined
+    let initializer: ts.Expression | undefined
     if (isFunction(ts, declaration)) source = declaration
-    else if (ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) source = await resolveSourceFn(prog, declaration.initializer)
-    else if (ts.isExportAssignment(declaration)) source = await resolveSourceFn(prog, declaration.expression)
-    return source?.body === undefined ? [] : [{ name: binding.name, fn: source }]
+    else if (ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) {
+      initializer = declaration.initializer
+      source = await resolveSourceFn(prog, declaration.initializer)
+    } else if (ts.isExportAssignment(declaration)) {
+      initializer = declaration.expression
+      source = await resolveSourceFn(prog, declaration.expression)
+    }
+    if (source?.body !== undefined) return [{ name: binding.name, fn: source }]
+    return initializer !== undefined ? [{ name: binding.name, initializer }] : []
   })
 }
 
@@ -131,12 +145,114 @@ export const extractNextjsObligations = async (
       ...(evidence.counterexample === undefined ? {} : { counterexample: evidence.counterexample }),
     })
   }
-  for (const { name, fn } of exports) {
-    if (fileServer) {
-      await analyze(fn, name, "nextjs/server-action-auth")
-      actionFns.add(fn)
+  const analyzeWrapped = async (target: WrappedAuthTarget, name: string, ruleId: "nextjs/server-action-auth" | "nextjs/route-handler-auth"): Promise<void> => {
+    const route = ruleId === "nextjs/route-handler-auth"
+    const kind = route ? "Route Handler" : "Server Action"
+    const hasWrite = await writeCandidate(prog, target.handler)
+    if (!hasWrite) return
+    for (const guard of target.guards) {
+      const guardEvidence = await evaluateGuardAuth(prog, guard, argsFor(prog, guard, route), spec, target.isHandlerArg)
+      if (guardEvidence?.status === "proved") {
+        obs.push({
+          ruleId,
+          file: fileOfSite(filePath, guardEvidence.site ?? siteOf(guard)),
+          line: guardEvidence.line ?? lineOfNode(guard),
+          subject: name,
+          safe: true,
+          authVerdict: "safe",
+          authFlow: guardEvidence,
+          message: `${kind} "${name}" verifies caller identity in its wrapper before every modeled persistent write.`,
+        })
+        return
+      }
     }
-    if (ROUTE_FILE_RE.test(filePath.replaceAll("\\", "/")) && MUTATING_HTTP_METHODS.has(name)) await analyze(fn, name, "nextjs/route-handler-auth")
+    const actionCtxId = target.kind === "action-builder" && target.handler.parameters[0] !== undefined ? `action-ctx:${target.handler.parameters[0].pos}` : undefined
+    const handlerArgs: readonly Value[] =
+      actionCtxId !== undefined ? [{ kind: "host", id: actionCtxId, role: "action-ctx" }, ...argsFor(prog, target.handler, route).slice(1)] : argsFor(prog, target.handler, route)
+    const handlerSpec: ServerFlowSpec =
+      actionCtxId !== undefined
+        ? {
+            unknownIdentity: spec.unknownIdentity,
+            binding: spec.binding,
+            call: spec.call,
+            member: async (receiver, prop, state, node) => {
+              if (receiver.kind === "host" && receiver.id === actionCtxId) {
+                return { kind: "input", id: `${actionCtxId}.${prop}`, label: node.getText() }
+              }
+              return await spec.member?.(receiver, prop, state, node)
+            },
+          }
+        : spec
+    const flow = await executeServerFunction(prog, target.handler, handlerArgs, handlerSpec)
+    const evidence = summarizeAuthFlow(flow, true)
+    if (evidence === undefined) return
+    if (evidence.status === "proved") {
+      obs.push({
+        ruleId,
+        file: fileOfSite(filePath, evidence.site ?? siteOf(target.handler)),
+        line: evidence.line ?? lineOfNode(target.handler),
+        subject: name,
+        safe: true,
+        authVerdict: "safe",
+        authFlow: evidence,
+        message: `${kind} "${name}" verifies caller identity before every modeled persistent write.`,
+      })
+      return
+    }
+    if (target.unresolvedGuard !== undefined) {
+      const reason = `wrapper "${target.unresolvedGuard}" cannot be resolved locally`
+      obs.push({
+        ruleId,
+        file: fileOfSite(filePath, evidence.site ?? siteOf(target.handler)),
+        line: evidence.line ?? lineOfNode(target.handler),
+        subject: name,
+        safe: false,
+        authVerdict: "inconclusive",
+        authFlow: { ...evidence, status: "inconclusive", reason },
+        incompleteReason: reason,
+        message: `Caller identity before persistent writes in ${kind} "${name}" could not be verified.`,
+      })
+      return
+    }
+    const verdict = evidence.status === "refuted" ? "error" : "inconclusive"
+    obs.push({
+      ruleId,
+      file: fileOfSite(filePath, evidence.site ?? siteOf(target.handler)),
+      line: evidence.line ?? lineOfNode(target.handler),
+      subject: name,
+      safe: false,
+      authVerdict: verdict,
+      authFlow: evidence,
+      message:
+        verdict === "error"
+          ? `${kind} "${name}" can write persistent state before caller identity is verified.`
+          : `Caller identity before persistent writes in ${kind} "${name}" could not be verified.`,
+      ...(evidence.reason === undefined ? {} : { incompleteReason: evidence.reason }),
+      ...(evidence.counterexample === undefined ? {} : { counterexample: evidence.counterexample }),
+    })
+  }
+  const isRouteFile = ROUTE_FILE_RE.test(filePath.replaceAll("\\", "/"))
+  for (const { name, fn, initializer } of exports) {
+    if (fn !== undefined) {
+      if (fileServer) {
+        await analyze(fn, name, "nextjs/server-action-auth")
+        actionFns.add(fn)
+      }
+      if (isRouteFile && MUTATING_HTTP_METHODS.has(name)) await analyze(fn, name, "nextjs/route-handler-auth")
+      continue
+    }
+    if (initializer === undefined) continue
+    if (fileServer) {
+      const wrapped = await matchWrappedExport(prog, initializer, false)
+      if (wrapped !== undefined) {
+        await analyzeWrapped(wrapped, name, "nextjs/server-action-auth")
+        actionFns.add(wrapped.handler)
+      }
+    }
+    if (isRouteFile && MUTATING_HTTP_METHODS.has(name)) {
+      const wrapped = await matchWrappedExport(prog, initializer, true)
+      if (wrapped !== undefined) await analyzeWrapped(wrapped, name, "nextjs/route-handler-auth")
+    }
   }
   const visit = async (node: ts.Node): Promise<void> => {
     if (isFunction(ts, node) && node.body !== undefined && ts.isBlock(node.body) && directive(ts, node.body.statements, "use server") && !actionFns.has(node)) {

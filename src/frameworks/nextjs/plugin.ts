@@ -99,6 +99,11 @@ const combineSignalSites = (obligations: readonly NextjsObligation[]): NextjsObl
   return [...results, ...signals.values()]
 }
 
+const withImports = (f: FrameworkSourceFile): { readonly path: string; readonly code: string; readonly imports?: ReadonlyMap<string, string> } => {
+  const imports = (f as FrameworkSourceFile & { readonly imports?: ReadonlyMap<string, string> }).imports
+  return imports !== undefined ? { path: f.path, code: f.code, imports } : { path: f.path, code: f.code }
+}
+
 const collectObligations = async (
   ctx: FrameworkVerifyContext,
   ts: typeof import("../../lang/ts"),
@@ -106,7 +111,7 @@ const collectObligations = async (
 ): Promise<NextjsObligation[]> => {
   const allFiles = uniqueSourceFiles(ctx)
   const authFunctions = readAuthFunctions(ctx)
-  const projectFiles = allFiles.map((f) => ({ path: f.path, code: f.code }))
+  const projectFiles = allFiles.map(withImports)
   const authOpts = { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles }
   const extracted = (
     await flatMapAsync(

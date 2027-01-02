@@ -68,12 +68,24 @@ export const buildPrismaSourceMethod = (name: string, ob: PrismaObligation): str
       lines.push(`      var operations: seq<TxSourceOp> := [${seq}];`, "      safe := safe && AllSourceOpsScoped(operations);")
     }
     if (ob.ruleId === "prisma/sensitive-field-leak") {
-      lines.push("      var exposed: set<nat> := {};")
+      const alwaysExposed: number[] = []
+      const conditionalByGuard = new Map<string, { readonly test: RaceBool; readonly cols: number[] }>()
       for (const origin of path.fields) {
         const column = fields.indexOf(origin.column)
         if (origin.site !== ob.projectionSite || column === -1) continue
-        lines.push(`      if ${emit(origin.present, labels, false)} { exposed := exposed + {${column}}; }`)
+        if (origin.present.kind === "constant") {
+          if (origin.present.value && !alwaysExposed.includes(column)) alwaysExposed.push(column)
+          continue
+        }
+        const cond = emit(origin.present, labels, false)
+        const group = conditionalByGuard.get(cond)
+        if (group === undefined) conditionalByGuard.set(cond, { test: origin.present, cols: [column] })
+        else if (!group.cols.includes(column)) group.cols.push(column)
       }
+      const initSet = `{${alwaysExposed.join(", ")}}`
+      const condTerms = [...conditionalByGuard.entries()].map(([cond, { cols }]) => `(if ${cond} then {${cols.join(", ")}} else {})`)
+      const exposedExpr = condTerms.length === 0 ? initSet : alwaysExposed.length === 0 ? condTerms.join(" + ") : `${initSet} + ${condTerms.join(" + ")}`
+      lines.push(`      var exposed: set<nat> := ${exposedExpr};`)
       lines.push(`      safe := safe && ExcludesSensitive(${fieldSet(fields)}, ${fieldSet(ob.sensitiveFields ?? [])}, Select(exposed));`)
     }
     lines.push("    }")
