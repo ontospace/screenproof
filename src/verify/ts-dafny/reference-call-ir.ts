@@ -183,6 +183,14 @@ export const visitDistinctExpressions = (expr: IrExpr, visit: (e: IrExpr) => voi
   walk(expr)
 }
 
+export const transferredCalls = (fn: IrFunction) => {
+  const targets = new Set<string>()
+  visitStatements(fn.body, (s) => {
+    if (s.kind === "varDecl" && s.mapResult && s.effects?.length && s.init?.kind === "call") targets.add(s.init.name)
+  })
+  return targets
+}
+
 export const visitStatements = (stmts: readonly IrStmt[], visit: (s: IrStmt) => void): void => {
   for (const stmt of stmts) {
     visit(stmt)

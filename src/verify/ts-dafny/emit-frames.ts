@@ -3,6 +3,7 @@ import { bindFrame, type FrameCapture as Capture } from "./frame-bindings"
 import { withEmitBindings, type EmitCtx } from "./emit-scope"
 import { collectExprsFromStmts } from "./lower-soundness-helpers"
 import { formatIrType } from "./lower-types"
+import { rank, term } from "./number-order"
 import { mapOperands, visitStatements, visitDistinctExpressions } from "./reference-call-ir"
 import type { IrExpr, IrStmt, IrModule, IrFunction, IrType, IrCallFrame } from "./types"
 
@@ -63,6 +64,7 @@ const contract = async (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Cap
   const requires = new Set<string>(),
     ensures = new Set<string>()
   const hidden = new Set<string>()
+  const ranked = new Set<string>()
   for (const [k, p] of fn.params.entries()) {
     const name = frame.args[k]
     if (!name) {
@@ -70,6 +72,7 @@ const contract = async (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Cap
       continue
     }
     inputs.set(p.name, entry.get(name)!)
+    if (frame.rankArguments?.includes(k)) ranked.add(p.name)
     post.set(p.name, name)
   }
   const names = new Map(inputs)
@@ -86,7 +89,7 @@ const contract = async (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Cap
       if (node.kind === "var") {
         if (hidden.has(node.name)) valid = false
         const name = bindings.get(node.name)
-        if (name) return variable(name)
+        if (name) return ranked.has(node.name) ? rank(term(variable(name), "integer")) : variable(name)
       }
       return await mapOperands(node, subst)
     }
@@ -203,8 +206,8 @@ export const extractFrames = (mod: IrModule, reserved: Set<string>, methods: Map
 }
 
 // The generated methods form the suffix of the program. Check every
-// ordinary dependency together, then each method and the original caller
-// in the complete program. Only the caller can use these fresh methods.
+// ordinary dependency together, then each method and its callers in the
+// complete program. Only those roots can use these fresh methods.
 export const frameProofParts = (
   prefix: readonly string[],
   body: readonly string[],
@@ -214,10 +217,17 @@ export const frameProofParts = (
   if (!methods?.size) return {}
   const frameMembers = new Set(methods.keys())
   const startMethods = body.length - methods.size
-  if (roots.size !== 1 || ![...methods.values()].every((code, i) => code === body[startMethods + i])) return { frameMembers }
-  const [root, [start, end]] = [...roots][0]!
-  const source = [...prefix, ...body.slice(0, start), ...body.slice(end, startMethods), "}", ""].join("\n")
-  const scope = root.slice(0, root.lastIndexOf(".") + 1)
-  const checks = [...Array.from(frameMembers, (name) => scope + name), root]
+  if (!roots.size || ![...methods.values()].every((code, i) => code === body[startMethods + i])) return { frameMembers }
+  const dependencies = [...prefix]
+  let start = 0
+  for (const [lo, hi] of roots.values()) {
+    if (lo < start || hi <= lo || hi > startMethods) return { frameMembers }
+    dependencies.push(...body.slice(start, lo))
+    start = hi
+  }
+  const source = [...dependencies, ...body.slice(start, startMethods), "}", ""].join("\n")
+  const first = [...roots.keys()][0]!
+  const scope = first.slice(0, first.lastIndexOf(".") + 1)
+  const checks = [...Array.from(frameMembers, (name) => scope + name), ...roots.keys()]
   return { frameMembers, frameDependency: { checks, source } }
 }

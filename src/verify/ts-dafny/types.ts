@@ -260,6 +260,8 @@ export interface IrParam {
 export interface IrCallFrame {
   readonly callee: string
   readonly args: readonly string[]
+  /** Positions where an exact integer local binds a number-order parameter. */
+  readonly rankArguments?: readonly number[]
   readonly slot: string
   readonly ready: string
   /** Propose checked postconditions for the recursive owner's scalar Map. */

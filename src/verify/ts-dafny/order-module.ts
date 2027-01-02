@@ -11,7 +11,7 @@ import { createNumberDomainGuard } from "./number-domain-guard"
 import { collectionOperation } from "./order-map-keys"
 import { aggregateCall, aggregateValue, carriedRecordBounds, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
 import { nativeFloatDecl, nativeFloatType, nativeValueType } from "./native-float"
-import { numericForm, numericMode, numericRank, signedIndex, signedPostconditions } from "./order-signed"
+import { frameRanks, numericForm, numericMode, numericRank, signedIndex, signedPostconditions } from "./order-signed"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
 import { cannotEncode, term, type Form, type Term, orderedUtf16Arguments } from "./number-order"
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
@@ -395,7 +395,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return { ...s, value: target.type && base(target.type)?.kind === "option" ? select(target.type, v) : as(target.form, v) }
           }
           case "block":
-            return { ...s, stmts: await statements(s.stmts) }
+            return { ...s, ...(signedZero && s.frame ? frameRanks(s.frame, vars, available, physical) : {}), stmts: await statements(s.stmts) }
           case "if":
             return { ...s, cond: await expression(s.cond), thenBranch: await statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: await statements(s.elseBranch) } : {}) }
           case "while": {

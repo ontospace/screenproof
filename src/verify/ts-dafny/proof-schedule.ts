@@ -1,5 +1,5 @@
 import { rootId, type NativeBatch } from "./native-batch"
-import { visitStatements } from "./reference-call-ir"
+import { transferredCalls, visitStatements } from "./reference-call-ir"
 import type { IrFunction, IrModule, TsDafnyVerifyOptions } from "./types"
 
 type Check = (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions) => Promise<readonly NativeBatch[]>
@@ -20,13 +20,25 @@ export const proofStages = (roots: readonly IrFunction[]): IrFunction[][] => {
     visitStatements(fn.body, (stmt) => {
       if (stmt.kind === "while") iterative = true
     })
-    if (!iterative && !fn.expandedCalls?.length) {
+    const calls = transferredCalls(fn)
+    const direct = calls.size === 1 ? byName.get([...calls][0]!) : undefined
+    if (!iterative && !fn.expandedCalls?.length && !direct) {
       leaf.push(fn)
       return
     }
     for (const dependency of fn.expandedCalls ?? []) {
       const child = byName.get(dependency)
       if (child) visit(child)
+    }
+    if (direct && direct !== fn && direct.recursiveMap) {
+      // The consumer must retain this exact declaration in its proof. When
+      // both are ready, emit their closure once, with separate checked roots.
+      visit(direct)
+      const prior = callers.at(-1)
+      if (prior?.[0] === direct && fn.isMethod && direct.isMethod) {
+        prior.push(fn)
+        return
+      }
     }
     // Each expanded frame contains a separate copy of the transitive body.
     // Do not give an unrelated caller the remainder of another one's budget.
@@ -61,11 +73,12 @@ export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[
     // loops can instead establish their claims for arbitrary shadow IDs.
     let throughLoop = false
     const direct: string[] = []
-    if (modular && stage.length === 1)
-      visitStatements(stage[0]!.body, (stmt) => {
-        if (stmt.kind === "while" && !stage[0]!.valueLoopFrames) throughLoop = true
-        if (stmt.kind === "block" && stmt.frame) direct.push(stmt.frame.callee)
-      })
+    if (modular && (stage.length === 1 || stage[0]?.recursiveMap))
+      for (const fn of stage)
+        visitStatements(fn.body, (stmt) => {
+          if (stmt.kind === "while" && !fn.valueLoopFrames) throughLoop = true
+          if (stmt.kind === "block" && stmt.frame) direct.push(stmt.frame.callee)
+        })
     const summarize = !throughLoop && direct.length > 1 && direct.some((name) => frames.get(name)?.expandedCalls?.some((key) => frames.get(key)?.expandedCalls?.length))
     const batches = await check({ ...mod, functions, ...(summarize ? { proofFrames: frames } : {}) }, current, opts)
     results.push(...batches)

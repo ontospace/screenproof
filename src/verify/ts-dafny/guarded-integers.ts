@@ -3,16 +3,8 @@ import { checkSignedRefutation } from "./checked-refutation"
 import { replaySourceFailure } from "./contract-findings"
 import { createOrderCompiler } from "./order-module"
 import { verifyScheduled } from "./proof-schedule"
-import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
+import { functionExpressions, transferredCalls, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import type { IrFunction, IrModule, TsDafnyVerifyOptions } from "./types"
-
-const transferredCalls = (fn: IrFunction) => {
-  const targets = new Set<string>()
-  visitStatements(fn.body, (s) => {
-    if (s.kind === "varDecl" && s.mapResult && s.effects?.length && s.init?.kind === "call") targets.add(s.init.name)
-  })
-  return targets
-}
 
 // This IR scan only schedules an alternative proof. A guard may be on the
 // wrong branch or test an unrelated value. Bayleaf must establish exact
