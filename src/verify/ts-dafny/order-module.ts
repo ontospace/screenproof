@@ -234,8 +234,9 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return term(e.op === "/" ? { ...expr, division: "bigint" } : expr, "bigint", PRIM_BIGINT)
           }
           if (l.form === "integer" && r.form === "integer") {
-            if (signedZero && (e.op === "%" || e.op === "*") && !e.referenceId) return cannotEncode()
-            if (fp && e.op === "*" && !e.referenceId) return compare(e.op, l, r)
+            if (e.referenceId) return num(expr)
+            if (signedZero && (e.op === "%" || e.op === "*")) return cannotEncode()
+            if (fp && e.op === "*") return compare(e.op, l, r)
             if (e.op === "/" || e.op === "%") {
               if (fp) return compare(e.op, l, r)
               const divisor = r.expr.kind === "unop" && r.expr.op === "-" ? r.expr.expr : r.expr
@@ -245,9 +246,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
               if (e.op === "%" && divisor.kind === "int" && divisor.raw === undefined && Number.isSafeInteger(divisor.value) && divisor.value !== 0) return num(expr)
               return cannotEncode()
             }
-            // Mathematical IDs never flow into user arithmetic. For actual
-            // Number operands even a pair of safe integers can lose precision.
-            if (e.referenceId || (l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
+            // Even a pair of safe JS integers can lose precision.
+            if ((l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
             return num({ kind: "call", name: "SpIntegralNumber", args: [expr] })
           }
           if (l.form !== "other" || r.form !== "other") return cannotEncode()
@@ -362,6 +362,11 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     }
     const expression = (e: IrExpr) => raw(value(e))
     const measure = (e: IrExpr): IrExpr => {
+      // Both the cursor conversion and the exact difference are checked.
+      if ((signedZero || fp) && e.kind === "binop" && e.op === "-" && e.left.kind === "len") {
+        const cursor = value(e.right)
+        if (cursor.form === "rank") return { kind: "call", name: "SpExactNumber", args: [{ ...e, left: expression(e.left), right: index(cursor) }] }
+      }
       const v = value(e)
       // The order embedding is strictly increasing on finite numbers.
       // Do not use the unsigned bits of a float, or round away a step.

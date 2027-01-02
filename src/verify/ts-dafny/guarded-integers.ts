@@ -100,13 +100,17 @@ const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[],
   const [batch] = batches
   if (only && candidates.length === 1 && batches.length === 1 && batch?.status === "sat" && !batch.verifiedCount && batch.failedCount === 1 && batch.findings.length === 1) {
     const [witness] = batch.counterexamples
+    // Loop witnesses point to the invariant clause, which can be several
+    // lines below the declaration. Identify the failed member by its fully
+    // qualified name and require every error to belong to that very root.
+    const errors = batch.members.filter((m) => m.outcome === "Errors")
     if (
       witness?.confirmedObligation &&
       witness.replayed &&
       witness.functionName === only.name &&
       witness.filePath === only.filePath &&
-      witness.line === only.line &&
-      batch.members.some((m) => m.outcome === "Errors" && m.name === mod.name + "." + only.dafnyName)
+      errors.length &&
+      errors.every((m) => m.name === mod.name + "." + only.dafnyName)
     ) {
       covered.add(rootId(only))
       return batches

@@ -6,7 +6,7 @@ import { preservedSnapshots, referenceDefinedness } from "./reference-definednes
 import { bindScope, referenceExpressions, type Scope } from "./reference-expressions"
 import { propagateHeapWrite } from "./reference-heap"
 import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
-import { collectAssignments, referenceLastUse } from "./reference-last-use"
+import { checkedInputViews, collectAssignments, referenceLastUse } from "./reference-last-use"
 import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-invariants"
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { referenceTagProvenance } from "./reference-provenance"
@@ -429,9 +429,10 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
             if (ctx.typeEnv) {
               // These values may be havoced at the loop head. Re-establish
               // their source payload domains on every actual back edge.
+              const inputs = checkedInputViews(s.body)
               for (const [name, ref] of scope.refs) {
                 if (!writtenVar(ref.value)) continue
-                for (const refinement of modelTypeRefinements(ref.value, scope.types.get(name)!, ctx.typeEnv, fresh)) {
+                for (const refinement of modelTypeRefinements(ref.value, scope.types.get(name)!, ctx.typeEnv, fresh, new Set(), inputs.has(name))) {
                   shapeInvariants.push(ref.ready ? binary("==>", variable(ref.ready), refinement) : refinement)
                 }
               }

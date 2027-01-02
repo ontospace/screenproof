@@ -15,10 +15,16 @@ export const binary = (op: Extract<IrExpr, { kind: "binop" }>["op"], left: IrExp
 export const allocationId = (counter: string): IrExpr => ({
   kind: "binop",
   op: "-",
-  left: binary("*", integer(2), variable(counter)),
+  left: { kind: "binop", op: "*", left: integer(2), right: variable(counter), referenceId: true },
   right: integer(1),
   referenceId: true,
 })
+// Loop allocations use odd negative mathematical IDs. Neither the
+// allocation arithmetic nor the parity check is JavaScript arithmetic.
+export const dynamicAllocationTag = (tag: IrExpr): IrExpr => {
+  const parity: IrExpr = { kind: "binop", op: "%", left: tag, right: integer(2), referenceId: true }
+  return binary("&&", binary("<", tag, nullId), binary("!=", parity, integer(0)))
+}
 export const choose = (cond: IrExpr, thenExpr: IrExpr, elseExpr: IrExpr): IrExpr => ({ kind: "ternary", cond, thenExpr, elseExpr })
 export const call = (name: string, ...args: IrExpr[]): IrExpr => ({ kind: "call", name, args })
 export const seq = (elems: readonly IrExpr[]): IrExpr => ({ kind: "seq", elems })

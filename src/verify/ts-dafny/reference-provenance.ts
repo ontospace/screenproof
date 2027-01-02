@@ -1,5 +1,5 @@
 import { childrenOf } from "./ir-children"
-import { binary, integer, type ReferenceShape, type Snapshot } from "./reference-shapes"
+import { binary, dynamicAllocationTag, integer, type ReferenceShape, type Snapshot } from "./reference-shapes"
 import type { IrExpr, IrStmt } from "./types"
 
 type Domain =
@@ -172,7 +172,7 @@ export const referenceTagProvenance = (
     // checked on entry and on all back edges, under its presence guard.
     const cases = domain.negative.filter((value) => value < -2).map((value) => binary("==", tag, integer(value)))
     if (domain.input) cases.push(binary(">=", tag, integer(0)))
-    if (domain.dynamic) cases.push(binary("&&", binary("<", tag, integer(-2)), binary("!=", binary("%", tag, integer(2)), integer(0))))
+    if (domain.dynamic) cases.push(dynamicAllocationTag(tag))
     return cases.length ? cases.reduce((left, right) => binary("||", left, right)) : undefined
   }
 }
