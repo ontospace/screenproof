@@ -21,9 +21,32 @@ const modelScalars = (raw: string | undefined): (number | bigint)[] => {
   return values
 }
 
+// A diagonal samples equal values for two numeric cursors. Before the
+// Cartesian tail, try each sampled string/array with a single cursor at
+// its end and other parameters at their base values. Keep the original
+// domains and shared budget. Replay checks every source precondition.
+const lengthBoundaries = function* (sets: readonly Value[][], base: Value[]): Generator<Value[]> {
+  for (const [i, domain] of sets.entries()) {
+    const tried = new Set<number>()
+    for (const value of domain) {
+      if (typeof value !== "string" && !Array.isArray(value)) continue
+      const n = value.length
+      if (!n || tried.has(n)) continue
+      tried.add(n)
+      for (const [j, other] of sets.entries()) {
+        if (i === j || !other.includes(n)) continue
+        const tuple = [...base]
+        tuple[i] = value
+        tuple[j] = n
+        yield tuple
+      }
+    }
+  }
+}
+
 /** Diagonal enumeration ensures that a large last domain cannot hide a
  * single-parameter counterexample. Incomplete search never establishes safety. */
-const products = function* (sets: readonly Value[][], limit: number, finite: ReadonlySet<number> = new Set()): Generator<Value[]> {
+const products = function* (sets: readonly Value[][], limit: number, finite: ReadonlySet<number> = new Set(), alignLengths = false): Generator<Value[]> {
   if (sets.some((s) => s.length === 0)) return
   const base = sets.map((s) => s[0])
   yield base
@@ -39,6 +62,12 @@ const products = function* (sets: readonly Value[][], limit: number, finite: Rea
       if (i >= s.length) continue
       if (--budget < 0) return
       yield base.map((v, k) => (k === j ? s[i] : v))
+    }
+  }
+  if (alignLengths) {
+    for (const pair of lengthBoundaries(sets, base)) {
+      if (--budget < 0) return
+      yield pair
     }
   }
   // Cycle finite selectors before advancing a large numeric domain. Otherwise
@@ -84,7 +113,9 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
     }
     for (const child of childrenOf(e)) collect(child)
   }
-  for (const expr of [...fn.requires, ...fn.ensures, ...collectExprsFromStmts(fn.body)]) collect(expr)
+  for (const expr of fn.requires) collect(expr)
+  const lengthGuard = [...seen].some((e) => e.kind === "len")
+  for (const expr of [...fn.ensures, ...collectExprsFromStmts(fn.body)]) collect(expr)
   const numbers = new Set<number>([0, 1, -1, 2])
   for (const x of [NaN, Infinity, -Infinity, -0.5, 0.5, -0, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Number.MIN_VALUE]) numbers.add(x)
   const bigints = new Set<bigint>([0n, 1n, -1n, 2n])
@@ -262,6 +293,7 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
       return [...preferred, ...others]
     }),
     2048,
-    new Set(await flatMapAsync(fn.params, async (p, i) => ((await finiteTypeValues(p.type, env)) !== undefined ? [i] : [])))
+    new Set(await flatMapAsync(fn.params, async (p, i) => ((await finiteTypeValues(p.type, env)) !== undefined ? [i] : []))),
+    lengthGuard
   )
 }
