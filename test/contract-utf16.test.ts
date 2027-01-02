@@ -288,8 +288,8 @@ describe("UTF-16 lowering through Bayleaf", () => {
     expect(result.findings).toContainEqual(expect.objectContaining({ functionName: "custom", severity: "inconclusive" }))
   }, 30_000)
 
-  it("withholds proof when a write or a join can feed a non-integral Number into string indexing", async () => {
-    const source = String.raw`
+  it("refutes or proves fractional UTF-16 indexing under Float64 and withholds proof when Float64 fallback is unavailable", async () => {
+    const unguarded = String.raw`
       //@ ensures \result
       export function sibling(): boolean { return "😀".length === 2; }
 
@@ -300,20 +300,79 @@ describe("UTF-16 lowering through Bayleaf", () => {
         return text.charAt(position);
       }
     `
-    const result = await check("fractional-write-reaches-index", source)
-    expect(result.status).toBe("unknown")
+    const result = await check("fractional-write-reaches-index", unguarded)
+    expect(result.status).toBe("sat")
     expect(result.verifiedFunctions).toEqual(["sibling"])
     expect(result.receipt).toBeUndefined()
     expect(result.findings).toContainEqual(
       expect.objectContaining({
         functionName: "firstUnit",
+        ruleId: "ts/contract-violation",
+        severity: "error",
+      })
+    )
+
+    const charAtSafe = String.raw`
+      //@ requires text === "abc" && index >= 0 && index < 1
+      //@ ensures \result === "a"
+      export function firstUnitBounded(text: string, index: number, changed: boolean): string {
+        let position = 0;
+        if (changed) position = index;
+        return text.charAt(position);
+      }
+    `
+    const bounded = await check("fractional-charat-bounded", charAtSafe)
+    expect(bounded.status).toBe("verified")
+    expect(bounded.verifiedFunctions).toContain("firstUnitBounded")
+    expect(bounded.verifiedCount).toBe(1)
+    expect(bounded.findings).toEqual([])
+    expect(bounded.receipt).toMatchObject({ engine: "smt", ruleId: "ts-dafny/fp-probe", status: "verified" })
+
+    const bracketBad = String.raw`
+      //@ requires text === "abc" && index >= 0 && index < 1
+      //@ ensures \result === "a"
+      export function firstBracketBounded(text: string, index: number, changed: boolean): string | undefined {
+        let position = 0;
+        if (changed) position = index;
+        return text[position];
+      }
+    `
+    const refuted = await check("fractional-bracket-bounded", bracketBad)
+    expect(refuted.status).toBe("sat")
+    expect(refuted.findings).toContainEqual(
+      expect.objectContaining({
+        ruleId: "ts/contract-violation",
+        functionName: "firstBracketBounded",
+        filePath: refuted.filePath,
+        severity: "error",
+        level: "property-checked",
+        counterexample: expect.stringContaining("result = undefined"),
+      })
+    )
+
+    const unsupported = String.raw`
+      //@ requires out.length > 0 && text === "abc" && index >= 0 && index < 1
+      //@ ensures \result === "a"
+      export function mutateAndRead(out: number[], text: string, index: number, changed: boolean): string {
+        out[0] = 1;
+        let position = 0;
+        if (changed) position = index;
+        return text.charAt(position);
+      }
+    `
+    const fallback = await check("fractional-write-unsupported-heap", unsupported)
+    expect(fallback.status).toBe("unknown")
+    expect(fallback.receipt).toBeUndefined()
+    expect(fallback.findings).toContainEqual(
+      expect.objectContaining({
+        functionName: "mutateAndRead",
         severity: "inconclusive",
         message: expect.stringContaining("outside the established safe-integer domain"),
       })
     )
     expect("abc".charAt(0.75)).toBe("a")
     expect("abc"[0.75]).toBeUndefined()
-  }, 16_000)
+  }, 30_000)
 
   it("leaves unguarded projection of NaN to an integer and interrupted checking inconclusive", async () => {
     const source = String.raw`

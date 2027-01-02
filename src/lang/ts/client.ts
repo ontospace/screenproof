@@ -159,7 +159,7 @@ export const closeApiBounded = async (api: API, graceMs = DEFAULT_CLOSE_GRACE_MS
       activeChildren.delete(child)
       finish()
     }, graceMs)
-    timer.unref?.()
+    // Keep this bounded grace timer ref'd so worker threads finish closing and post results before exiting.
     child.once?.("exit", finish)
     // Re-check after subscribing in case it exited between checks.
     if (child.exitCode !== null || child.signalCode !== null) {

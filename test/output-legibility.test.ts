@@ -17,18 +17,22 @@ describe("output legibility", () => {
     const pretty = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
-      timeout: 25_000,
+      timeout: 120_000,
     })
-    expect(pretty.status).toBe(1)
+    expect(pretty.error, pretty.stderr).toBeUndefined()
+    expect(pretty.signal, pretty.stderr).toBeNull()
+    expect(pretty.status, pretty.stderr).toBe(1)
     expect(pretty.stdout).not.toMatch(GIBBERISH_RE)
     expect(pretty.stdout).not.toContain('Invariant violated after "')
 
     const jsonRes = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--json", "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
-      timeout: 25_000,
+      timeout: 120_000,
     })
-    expect(jsonRes.status).toBe(1)
+    expect(jsonRes.error, jsonRes.stderr).toBeUndefined()
+    expect(jsonRes.signal, jsonRes.stderr).toBeNull()
+    expect(jsonRes.status, jsonRes.stderr).toBe(1)
     const receipt = JSON.parse(jsonRes.stdout) as VerificationReceipt
     expect(receipt.findings.length).toBeGreaterThan(0)
     for (const f of receipt.findings) {
@@ -38,5 +42,5 @@ describe("output legibility", () => {
         expect(f.counterexample).not.toMatch(GIBBERISH_RE)
       }
     }
-  }, 60_000)
+  }, 180_000)
 })

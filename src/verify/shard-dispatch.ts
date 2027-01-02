@@ -150,8 +150,7 @@ const runWorker = (workerUrl: URL, input: ShardWorkerInput, signal: AbortSignal 
     worker.once("error", finishErr)
     worker.once("exit", (code) => {
       if (!settled) {
-        if (code === 0) finishOk(emptyWorkerOutput(input.kind))
-        else finishErr(new Error(`Shard worker (${input.kind}) exited with code ${code}`))
+        finishErr(new Error(`Shard worker (${input.kind}) exited with code ${code} without reporting results`))
       }
     })
   })

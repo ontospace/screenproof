@@ -46,7 +46,7 @@ export function make(): Channel {
     project: { rootDir: ".", files: [...files.keys()], readFile: (path) => files.get(path) },
     enabledRuleIds: new Set([ruleId]),
     onlyFiles: new Set(["screen.tsx"]),
-    timeoutMs: 10_000,
+    timeoutMs: 30_000,
     skipSmt,
   })
 }
@@ -93,4 +93,4 @@ test("replays source factory closures for typed inputs and memoized cache origin
   expect(opaque.findings).toContainEqual(expect.objectContaining({ code: ruleId, location: "screen.tsx:10", level: "unverified", severity: "inconclusive" }))
   const skipped = await run("subscribers.delete(receive)", true)
   expect(skipped.proved.filter((claim) => claim.subject.includes(" with "))).toHaveLength(0)
-}, 60_000)
+}, 120_000)

@@ -223,7 +223,8 @@ const opaqueCall = async (rt: Runtime, s: RunState, n: TsNode, target: Value, ar
       break
     }
   }
-  if (s.events !== undefined && hasCapability) gap(s, n, "callable implementation is unresolved", undefined, true)
+  // Event-trace projections (`s.events !== undefined`) cannot treat an unresolved external call as a no-op.
+  if (s.events !== undefined) gap(s, n, "callable implementation is unresolved", undefined, true)
   if (hasCapability) {
     for (const rule of [
       "react/hook-order",

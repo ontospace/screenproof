@@ -1,6 +1,11 @@
 import { afterAll, expect, spyOn, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Worker } from "node:worker_threads"
 import * as langTs from "../src/lang/ts"
 import { closeCompiler, CompilerAbortedError, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
+import { resolveWorkerUrl } from "../src/verify/shard-dispatch"
 import { makeReactPlugin } from "../src/plugins/react-source"
 import { syntax } from "../src/standard/syntax"
 import { createAstCache, loadTypeScript, type AstCache } from "../src/verify/ast-utils"
@@ -226,3 +231,42 @@ test("syntax.inspect converts CompilerLostError to explicit cancellation when si
     parseSpy.mockRestore()
   }
 })
+
+test("extract shard worker delivers its result message after closeCompiler()", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "sp-worker-close-"))
+  try {
+    writeFileSync(
+      join(cwd, "discard.ts"),
+      "export function discard(parent: HTMLElement) {\n  const nodes = parent.children\n  for (let i = 0; i < nodes.length; i += 1) parent.removeChild(nodes[i])\n}\n"
+    )
+    const workerUrl = resolveWorkerUrl()
+    expect(workerUrl).toBeDefined()
+    const worker = new Worker(workerUrl!, {
+      workerData: {
+        kind: "extract",
+        rootDir: cwd,
+        files: ["discard.ts"],
+        features: { frameworks: [], capabilities: {} },
+        enabledRuleIds: ["web/live-collection-mutation-loop"],
+        deepEnabledRuleIds: [],
+        skipSmt: true,
+        runExtract: true,
+      },
+    })
+    const messages: unknown[] = []
+    const errors: unknown[] = []
+    const exitCode = await new Promise<number>((resolveExit) => {
+      worker.on("message", (msg) => messages.push(msg))
+      worker.on("error", (err) => errors.push(err))
+      worker.on("exit", (code) => resolveExit(code))
+    })
+    expect(errors).toEqual([])
+    expect(exitCode).toBe(0)
+    expect(messages).toHaveLength(1)
+    const payload = messages[0] as { readonly kind: string; readonly extractResult?: { readonly findings: readonly { readonly code: string }[] } }
+    expect(payload.kind).toBe("extract")
+    expect(payload.extractResult?.findings).toContainEqual(expect.objectContaining({ code: "web/live-collection-mutation-loop" }))
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+}, 30_000)
