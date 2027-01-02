@@ -1,5 +1,5 @@
 import { PRIM_INT } from "./lower-types"
-import { fpBinary, fpConstant, fpExtremum, fpSameValue, fpUnary, fpValue } from "./native-float"
+import { FP_TYPE, fpBinary, fpConstant, fpExtremum, fpSameValue, fpUnary, fpValue } from "./native-float"
 import { bin, cannotEncode, orderOperators, type Term, type Form, term } from "./number-order"
 import { callDefinedness } from "./reference-definedness"
 import type { IrBinOp, IrCallFrame, IrExpr, IrFunction, IrType } from "./types"
@@ -15,6 +15,9 @@ export const coalesceZero = (value: IrExpr): IrExpr => ({ kind: "call", name: "S
 export const numericRank = (input: Term): Term => (input.form === "rank" ? { ...input, expr: coalesceZero(input.expr) } : input)
 export const signedIndex = (value: Term): IrExpr => ({ kind: "call", name: "SpBigIntOfRank", args: [coalesceZero(value.expr)] })
 export const numericForm = (type: IrType | undefined, fp: boolean): Form => {
+  // An inferred optional payload can already carry the compiler's native
+  // Float64 type. Only recognize the generated type, never a user's name.
+  if (fp && type === FP_TYPE) return "rank"
   if (type?.kind === "literal" && typeof type.value === "number") return "rank"
   if (type?.kind !== "prim") return "other"
   if (type.runtime === "bigint") return "bigint"

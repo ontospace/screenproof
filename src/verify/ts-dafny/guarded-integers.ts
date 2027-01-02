@@ -49,7 +49,7 @@ export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFun
     const names = new Map(group.map((fn) => [rootId(fn), fn.dafnyName]))
     // A failed conversion only invalidates this encoding. Keep the IEEE
     // fallback and the precise source replay for every remaining root.
-    for (const proof of await certifiedSubset(compiler!.compiledModule(), group, opts, new Set(), false)) {
+    for (const proof of await certifiedSubset(compiler!.compiledModule(), group, opts, new Set(), "none")) {
       if (
         proof.status !== "verified" ||
         !proof.receipt ||
@@ -91,6 +91,66 @@ const signedCandidate = (fn: IrFunction): boolean => {
   return false
 }
 
+const replayBatch = async (source: IrModule, fn: IrFunction, opts: TsDafnyVerifyOptions, checkResult: boolean): Promise<NativeBatch | undefined> => {
+  const start = Date.now()
+  const failure = await replaySourceFailure(source, fn, checkResult)
+  if (!failure || opts.signal?.aborted) return
+  return {
+    filePath: fn.filePath,
+    status: "sat",
+    verifiedCount: 0,
+    verifiedFunctions: [],
+    verifiedRootIds: [],
+    failedCount: 1,
+    members: [],
+    findings: [failure],
+    trustBoundary: [],
+    dfySource: "",
+    durationMs: Date.now() - start,
+    counterexamples: [
+      {
+        functionName: fn.name,
+        line: fn.line,
+        filePath: fn.filePath,
+        replayed: true,
+        confirmedObligation: true,
+        message: failure.message,
+        ...(failure.counterexample ? { bindings: failure.counterexample } : {}),
+      },
+    ],
+  }
+}
+
+// Some loop proofs only need a rounded sum to be deterministic. Prove
+// each such loop for every possible addition table. A model of an
+// arbitrary table cannot refute JavaScript. Require an independent
+// execution of the original code to attribute a violation.
+const verifySumLoops = async (source: IrModule, active: ReadonlySet<string>, covered: Set<string>, opts: TsDafnyVerifyOptions) => {
+  const candidates: IrFunction[] = []
+  const refutations: NativeBatch[] = []
+  let compiler: ReturnType<typeof createOrderCompiler> | undefined
+  for (const fn of source.functions) {
+    const id = rootId(fn)
+    if (opts.signal?.aborted || !active.has(id) || covered.has(id)) continue
+    let inductive = false
+    visitStatements(fn.body, (stmt) => {
+      if (stmt.kind === "while" && stmt.invariants.length) inductive = true
+    })
+    if (!inductive) continue
+    compiler ??= createOrderCompiler(source, false, false, "arbitrary-sums")
+    const lowered = await compiler.lower(fn)
+    if (!lowered || !compiler.sumUsers.has(fn.dafnyName)) continue
+    const failure = await replayBatch(source, fn, opts, true)
+    if (failure) {
+      covered.add(id)
+      refutations.push(failure)
+    } else candidates.push(lowered)
+  }
+  if (!compiler || !candidates.length) return refutations
+  const batches = await verifyScheduled(compiler.compiledModule(), candidates, opts, async (mod, stage, options) => certifiedSubset(mod, stage, options, covered, "replay"))
+  return [...refutations, ...batches]
+}
+
 // Keep the original FP closure available. A rank conversion is a partial
 // operation. Even a single unproved conversion in a dependency invalidates
 // that alternative, and a signed-rank countermodel may use a non-IEEE code.
@@ -107,6 +167,8 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
   const covered = new Set<string>()
   const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, async (mod, stage, options) => certifiedSubset(mod, stage, options, covered), true)
   for (const batch of ranked) for (const id of batch.verifiedRootIds) covered.add(id)
+  const sums = await verifySumLoops(source, active, covered, opts)
+  for (const batch of sums) for (const id of batch.verifiedRootIds) covered.add(id)
   // A direct method can fail one of its own recursive edges. Before the
   // full floating-point fallback, look for an actual source execution in
   // each unproved caller. A witness refutes only that caller's execution.
@@ -114,37 +176,14 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
   for (const fn of candidates) {
     if (opts.signal?.aborted || covered.has(rootId(fn))) continue
     if (!transferredCalls(fn).size) continue
-    const start = Date.now()
-    const failure = await replaySourceFailure(source, fn)
-    if (!failure || opts.signal?.aborted) continue
+    const failure = await replayBatch(source, fn, opts, false)
+    if (!failure) continue
     covered.add(rootId(fn))
-    refutations.push({
-      filePath: fn.filePath,
-      status: "sat",
-      verifiedCount: 0,
-      verifiedFunctions: [],
-      verifiedRootIds: [],
-      failedCount: 1,
-      members: [],
-      findings: [failure],
-      trustBoundary: [],
-      dfySource: "",
-      durationMs: Date.now() - start,
-      counterexamples: [
-        {
-          functionName: fn.name,
-          line: fn.line,
-          filePath: fn.filePath,
-          replayed: true,
-          confirmedObligation: true,
-          message: failure.message,
-          ...(failure.counterexample ? { bindings: failure.counterexample } : {}),
-        },
-      ],
-    })
+    refutations.push(failure)
   }
   return [
     ...ranked,
+    ...sums,
     ...refutations,
     ...(await verifyScheduled(
       floats,
@@ -163,9 +202,9 @@ const certifiedSubset = async (
   candidates: readonly IrFunction[],
   opts: TsDafnyVerifyOptions,
   covered: Set<string>,
-  refute = true
+  refute: "signed" | "replay" | "none" = "signed"
 ): Promise<readonly NativeBatch[]> => {
-  if (refute && candidates.length === 1) {
+  if (refute === "signed" && candidates.length === 1) {
     const root = candidates[0]!
     const refuted = await checkSignedRefutation(mod, root, opts)
     if (refuted) {
@@ -180,7 +219,7 @@ const certifiedSubset = async (
   const [only] = candidates
   const [batch] = batches
   if (
-    refute &&
+    refute !== "none" &&
     only &&
     candidates.length === 1 &&
     batches.length === 1 &&
@@ -203,6 +242,7 @@ const certifiedSubset = async (
       errors.every((m) => m.name === mod.name + "." + only.dafnyName)
     ) {
       covered.add(rootId(only))
+      if (refute === "replay") return [{ ...batch, findings: batch.findings.map((finding) => ({ ...finding, level: "property-checked" as const })) }]
       return batches
     }
   }

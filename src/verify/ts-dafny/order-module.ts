@@ -16,7 +16,8 @@ import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from 
 import { cannotEncode, term, type Form, type Term, orderedUtf16Arguments } from "./number-order"
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
 import { floatUtf16Arguments, numericUtf16Comparison } from "./utf16-fp"
-import { numberText, numberTextInputs } from "./order-number-text"
+import { numberText } from "./order-number-text"
+import { orderTables } from "./order-tables"
 type Binding = { readonly form: Form; readonly type?: IrType }
 interface Signature {
   readonly paramForms: readonly Form[]
@@ -33,7 +34,9 @@ const bool = (expr: IrExpr): Term => term(expr, "other", PRIM_BOOL)
 /** Translate a dependency closure as a unit. Unsupported arithmetic must go
  * to the Float64 solver. Arithmetic on array indices remains mathematical
  * integer arithmetic, separated from the ordered elements they select. */
-export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic = false, signedZero = false) => {
+export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic = false, mode: boolean | "arbitrary-sums" = false) => {
+  if (fp && mode === "arbitrary-sums") return cannotEncode()
+  const signedZero = !!mode
   const { rank, literal, compare, unary, extremum, same } = numericMode(fp, checkedArithmetic, signedZero)
   const typed = (t: IrType, form: Form): IrType => (fp ? nativeValueType(t, form) : t)
   const as = (expected: Form, v: Term): IrExpr => {
@@ -42,7 +45,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     return cannotEncode()
   }
   const guard = createNumberDomainGuard(mod)
-  const textInputs = numberTextInputs(mod)
+  const tables = orderTables(mod, mode === "arbitrary-sums")
   const decls = new Map(mod.types.map((d) => [d.name, d]))
   const base = (t?: IrType) => (t ? resolveTypeAlias(t, decls) : undefined)
   const constants = new Map(mod.consts.map((c) => [c.name, c.value]))
@@ -80,7 +83,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     }
   }
   const translate = async (fn: IrFunction): Promise<Compiled> => {
-    const table = textInputs.get(fn.dafnyName)
+    const table = tables.text.get(fn.dafnyName)
     const mixed = fn.trustNotes.some((n) => n.kind === "mixed-numeric")
     let used = fp || mixed || !!table || guard.needs(fn)
     // Check every inlined helper in the same numeric and collection domains.
@@ -222,6 +225,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           }
           if (l.form === "rank" || r.form === "rank") {
             used = true
+            if (mode === "arbitrary-sums" && e.op === "+") return tables.sum(fn.dafnyName, l, r)
             return compare(e.op, l, r)
           }
           if ((l.form === "bigint") !== (r.form === "bigint")) return cannotEncode()
@@ -286,11 +290,9 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             const sig: Signature = callee === fn && result ? { paramForms, result, used } : await build(callee)
             if (args.length !== sig.paramForms.length) return cannotEncode()
             used ||= sig.used || sig.paramForms.includes("rank")
-            const passed = args.map((v, i) => as(sig.paramForms[i]!, v))
-            if (textInputs.has(callee.dafnyName)) {
-              if (!table) return cannotEncode()
-              passed.push({ kind: "var", name: table.name })
-            }
+            // Unwrap a nullable Number only with a checked Some projection.
+            const passed = args.map((v, i) => (sig.paramForms[i] === "rank" ? select(callee.params[i]!.type, v) : as(sig.paramForms[i]!, v)))
+            passed.push(...tables.argumentsFor(fn.dafnyName, callee.dafnyName))
             return term({ ...e, args: passed }, sig.result.form, sig.result.type)
           }
           if (!fp && e.name === "MathFloor" && args.length === 1) {
@@ -460,7 +462,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     const postconditions = signedZero ? signedPostconditions : (clauses: IrExpr[]) => clauses
     const mapped = {
       ...fn,
-      params: [...fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })), ...(table ? [table] : [])],
+      params: [...fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })), ...tables.parameters(fn.dafnyName)],
       returnType: typed(fn.returnType, form),
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
       requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context, context.recordReads)), ...requires],
@@ -493,5 +495,5 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       ...(mod.helperFunctions ? { helperFunctions: mod.helperFunctions.map(compiled) } : {}),
     }
   }
-  return { lower, compiledModule, needsNumberModel: guard.needs, needsNumberText: (fn: IrFunction) => textInputs.has(fn.dafnyName) }
+  return { lower, compiledModule, needsNumberModel: guard.needs, needsNumberText: (fn: IrFunction) => tables.text.has(fn.dafnyName), sumUsers: tables.used }
 }

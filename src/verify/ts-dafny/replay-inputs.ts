@@ -44,6 +44,24 @@ const lengthBoundaries = function* (sets: readonly Value[][], base: Value[]): Ge
   }
 }
 
+// Keep the same product budget, but pair nonempty record collections
+// with each finite selector and a nonzero numeric point. Otherwise all
+// booleans can advance in lockstep while a required amount stays zero.
+const collectionSelectors = function* (sets: readonly Value[][], finite: ReadonlySet<number>) {
+  const selectors = new Set(finite)
+  for (const [i, values] of sets.entries()) if (values.every((v) => typeof v === "boolean")) selectors.add(i)
+  if (!selectors.size) return
+  const base = sets.map((values) => (values.includes(1) ? 1 : values[0]))
+  for (const [i, domain] of sets.entries()) {
+    for (const value of domain) {
+      if (!Array.isArray(value) || !value.some((item) => item !== null && typeof item === "object")) continue
+      const row = base.with(i, value)
+      yield row
+      for (const j of selectors) if (i !== j) for (const selector of sets[j]!) if (!Object.is(row[j], selector)) yield row.with(j, selector)
+    }
+  }
+}
+
 /** Diagonal enumeration ensures that a large last domain cannot hide a
  * single-parameter counterexample. Incomplete search never establishes safety. */
 const products = function* (sets: readonly Value[][], limit: number, finite: ReadonlySet<number> = new Set(), alignLengths = false): Generator<Value[]> {
@@ -69,6 +87,10 @@ const products = function* (sets: readonly Value[][], limit: number, finite: Rea
       if (--budget < 0) return
       yield pair
     }
+  }
+  for (const tuple of collectionSelectors(sets, finite)) {
+    if (--budget < 0) return
+    yield tuple
   }
   // Cycle finite selectors before advancing a large numeric domain. Otherwise
   // several integer parameters can exhaust the product before the second
@@ -166,7 +188,24 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
     const absentProperty = Object.freeze({})
     const source = logicalFields(fields)
     const fieldsByType = await mapAsync(source, async (f) => (f.optional ? [absentProperty, ...(await samples(f.type, depth))] : await samples(f.type, depth)))
-    return Array.from(products(fieldsByType, 32), (values) => Object.fromEntries(source.flatMap((f, i) => (values[i] === absentProperty ? [] : [[f.name, values[i]]]))))
+    const rows = Array.from(products(fieldsByType, 32))
+    // A wide record exhausts a short array-element sample on variations
+    // of its first fields. Include the diagonal IEEE boundaries without
+    // changing the record or array budgets.
+    const numeric = fieldsByType.find((values) => values.includes(NaN))
+    if (numeric && rows.length > 2) {
+      let pos = 2
+      for (const n of [2, NaN, Infinity, -Infinity, Number.MIN_VALUE, Number.MAX_VALUE]) {
+        const i = numeric.findIndex((v) => Object.is(v, n))
+        if (i < 0) continue
+        const edge = fieldsByType.map((values) => (values.includes(n) ? n : values[i % values.length]))
+        const existing = rows.findIndex((values) => values.every((v, j) => Object.is(v, edge[j])))
+        if (existing >= 0 && existing < pos) continue
+        if (existing >= 0) rows.splice(existing, 1)
+        rows.splice(pos++, 0, edge)
+      }
+    }
+    return rows.slice(0, 32).map((values) => Object.fromEntries(source.flatMap((f, i) => (values[i] === absentProperty ? [] : [[f.name, values[i]]]))))
   }
   const requiredConstructors = new Map<string, string>()
   const collectConstructor = (requirement: IrExpr): void => {
