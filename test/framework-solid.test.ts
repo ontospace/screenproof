@@ -94,6 +94,52 @@ export const SplitCard = (rawProps: { label: string; class?: string }) => {
 }`
     )
     expect(helpers.obligations.filter((o) => o.ruleId === "solid/props-destructure-reactivity-loss" && !o.ok)).toEqual([])
+
+    const spreadSafe = await extract(
+      "src/SpreadSafe.tsx",
+      `import { createMemo } from "solid-js"
+export const SpreadCard = (props: { disabled?: boolean }) => {
+  const dataset = createMemo(() => ({ "data-disabled": props.disabled ? "" : undefined }))
+  return <div {...dataset()} />
+}`
+    )
+    const spreadSafeObs = spreadSafe.obligations.filter((o) => o.ruleId === "solid/props-destructure-reactivity-loss")
+    expect(spreadSafeObs.length).toBe(1)
+    expect(spreadSafeObs[0]!.ok).toBe(true)
+
+    const spreadBad = await extract(
+      "src/SpreadBad.tsx",
+      `import { createMemo } from "solid-js"
+export const SpreadCardBad = (props: { disabled?: boolean }) => {
+  const dataset = createMemo(() => ({ "data-disabled": props.disabled ? "" : undefined }))
+  const snap = dataset()
+  return <div {...snap} />
+}`
+    )
+    expect(spreadBad.obligations.some((o) => o.ruleId === "solid/props-destructure-reactivity-loss" && !o.ok && o.detailKind === "top-level-signal")).toBe(true)
+
+    const stateMachine = await extract(
+      "src/StateMachine.tsx",
+      `import { createSignal } from "solid-js"
+const states = {
+  Reading(props: { title: string }, next: { Editing: (p: { title: string }) => void }) {
+    const { title } = props
+    const [ok] = createSignal(true)
+    return <div onClick={() => next.Editing(props)}>{ok() ? title : ""}</div>
+  }
+}`
+    )
+    expect(stateMachine.obligations.filter((o) => o.ruleId === "solid/props-destructure-reactivity-loss")).toEqual([])
+
+    const componentBad = await extract(
+      "src/RealCompBad.tsx",
+      `import { createSignal } from "solid-js"
+export const View = ({ label }: { label: string }) => {
+  const [n] = createSignal(0)
+  return <div>{label}:{n()}</div>
+}`
+    )
+    expect(componentBad.obligations.some((o) => o.ruleId === "solid/props-destructure-reactivity-loss" && !o.ok && o.detailKind === "destructured-param")).toBe(true)
   })
 
   test("Rule 2: createEffect direct cycle, 2-node SCC cycle, and guarded/untracked safe cases", async () => {

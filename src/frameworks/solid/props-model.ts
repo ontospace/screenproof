@@ -25,7 +25,8 @@ const functionName = (program: ReactiveProgram, fn: Fn): string | undefined => {
   return ts.isVariableDeclaration(owner) && ts.isIdentifier(owner.name) ? owner.name.getText(sf) : undefined
 }
 
-const component = (program: ReactiveProgram, fn: Fn): boolean => fn.body !== undefined && functionName(program, fn) !== undefined && containsView(program, fn)
+const component = (program: ReactiveProgram, fn: Fn): boolean =>
+  !program.bindings.ts.isMethodDeclaration(fn) && fn.parameters.length <= 1 && fn.body !== undefined && functionName(program, fn) !== undefined && containsView(program, fn)
 
 export const extractSolidPropModels = async (ctx: ExtractCtx, program: ReactiveProgram): Promise<void> => {
   const { ts, sf, api, callback, constant, key } = program.bindings
@@ -91,7 +92,7 @@ export const extractSolidPropModels = async (ctx: ExtractCtx, program: ReactiveP
         if (trackedCallbacks.has(nested) && nested.body !== undefined) await visit(nested.body, true)
         return
       }
-      const site = tracking || ts.isJsxExpression(node) ? "ReactiveTracking" : "TopLevelBody"
+      const site = tracking || ts.isJsxExpression(node) || ts.isJsxSpreadAttribute(node) ? "ReactiveTracking" : "TopLevelBody"
       if (ts.isVariableDeclaration(node) && node.initializer !== undefined && ts.isObjectBindingPattern(node.name) && (await readPropSource(node.initializer))) {
         for (const member of node.name.elements) record(member, { access: site === "ReactiveTracking" ? "TrackedPropAccess" : "DestructuredParam", site }, member.name!.getText(sf))
       }
