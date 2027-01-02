@@ -1,12 +1,13 @@
 import { term, type Term } from "./number-order"
+import { coalesceZero } from "./order-signed"
 import type { NumericContext } from "./order-collections"
 import { PRIM_BOOL } from "./lower-types"
 import type { IrExpr, IrType } from "./types"
 
-// Ordered numbers already identify all NaNs and both zeros. For native
-// Float64, canonicalize the key only. The stored value still has its sign.
+// Canonicalize the key only. The stored value still has its sign.
 export const collectionKey = (t: IrType, v: Term, ctx: NumericContext): IrExpr => {
   const expr = ctx.select(t, v)
+  if (ctx.signedZero && ctx.physical(t) === "rank") return coalesceZero(expr)
   return ctx.fp && ctx.physical(t) === "rank" ? { kind: "call", name: "SpFpKey", args: [expr] } : expr
 }
 

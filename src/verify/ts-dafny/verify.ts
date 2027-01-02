@@ -1,4 +1,4 @@
-import { verifyGuardedIntegers } from "./guarded-integers"
+import { verifyFloatBatches, verifyGuardedIntegers } from "./guarded-integers"
 import { proveArrayCoverage } from "./slot-domain"
 import { observesMaterializedSlots } from "./slot-materialization"
 import { createOrderCompiler } from "./order-module"
@@ -183,7 +183,10 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
       }
       const heapResult = fn.resultIdentity !== undefined || !!fn.postStateOutputs?.length || returnsArray
       const [probe] = await probeFloat64Contracts([fn], probeOptions)
-      if (probe && probe.verdict !== "inconclusive" && (!heapResult || probe.failureKind === "definedness")) {
+      // A scalar proof cannot establish a heap result. A replayed SMT
+      // counterexample already refutes the concrete postcondition, though.
+      const refuted = probe?.verdict === "refuted" && probe.finding?.level === "smt-proved"
+      if (probe && probe.verdict !== "inconclusive" && (!heapResult || probe.failureKind === "definedness" || refuted)) {
         slotAttempts.push(probe)
         slotProbed.add(fn.dafnyName)
         continue
@@ -287,12 +290,12 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
     ...guarded.batches,
     ...(await verifyNativeBatches(mod, nativeFns, opts)),
     ...(await verifyNativeBatches(orderedMod, orderedFns, opts)),
-    ...(await verifyNativeBatches(ieee.compiledModule(), ieeeFns, opts)),
+    ...(await verifyFloatBatches(mod, ieee.compiledModule(), ieeeFns, opts)),
   ]
   if (sparse && sparseOrder) {
     batches.push(...(await verifyNativeBatches(sparse, sparseNative, opts)), ...(await verifyNativeBatches(sparseOrder.compiledModule(), sparseOrdered, opts)))
   }
-  if (sparseIeee && sparseFloats.length) batches.push(...(await verifyNativeBatches(sparseIeee.compiledModule(), sparseFloats, opts)))
+  if (sparse && sparseIeee && sparseFloats.length) batches.push(...(await verifyFloatBatches(sparse, sparseIeee.compiledModule(), sparseFloats, opts)))
   // A concrete refutation always wins, even if a separate abstraction
   // proves the contract. Keep the native explanation if it found it too.
   for (const [name, probe] of slotMisses) {

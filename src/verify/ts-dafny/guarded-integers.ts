@@ -39,3 +39,48 @@ export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFun
   }
   return { accepted, batches }
 }
+
+const signedCandidate = (fn: IrFunction): boolean => {
+  if (!fn.ensuresText?.length) return false
+  let sameValue = false
+  let safe = false
+  let indexed = false
+  for (const part of functionExpressions(fn)) {
+    visitDistinctExpressions(part, (e) => {
+      if (e.kind === "call" && e.name === "JsSameValue") sameValue = true
+      if (e.kind === "call" && e.name === "IsSafeInt") safe = true
+      if (e.kind === "index" || e.kind === "indexUpdate") indexed = true
+    })
+    if (sameValue || (safe && indexed)) return true
+  }
+  return false
+}
+
+// Keep the original FP closure available. A rank conversion is a partial
+// operation. Even a single unproved conversion in a dependency invalidates
+// that alternative, and a signed-rank countermodel may use a non-IEEE code.
+export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<readonly TsDafnyVerifyResult[]> => {
+  if (!roots.length || opts.signal?.aborted) return verifyNativeBatches(floats, roots, opts)
+  const active = new Set(roots.map((fn) => fn.dafnyName))
+  const compiler = createOrderCompiler(source, false, false, true)
+  const candidates: IrFunction[] = []
+  for (const fn of source.functions) {
+    if (!active.has(fn.dafnyName) || !signedCandidate(fn)) continue
+    const compiled = compiler.lower(fn)
+    if (compiled) candidates.push(compiled)
+  }
+  if (!candidates.length) return verifyNativeBatches(floats, roots, opts)
+  const ranked = await verifyNativeBatches(compiler.compiledModule(), candidates, opts)
+  const certified = ranked.flatMap((batch) => batch.verifiedFunctions ?? [])
+  const complete = ranked.every((batch) => batch.status === "verified" && batch.receipt && !batch.failedCount && !batch.findings.length && !batch.counterexamples.length)
+  if (!complete || certified.length !== candidates.length || candidates.some((fn) => !certified.includes(fn.name))) return verifyNativeBatches(floats, roots, opts)
+  const covered = new Set(candidates.map((fn) => fn.dafnyName))
+  return [
+    ...ranked,
+    ...(await verifyNativeBatches(
+      floats,
+      roots.filter((fn) => !covered.has(fn.dafnyName)),
+      opts
+    )),
+  ]
+}

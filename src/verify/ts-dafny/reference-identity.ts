@@ -2,7 +2,7 @@
 import { childrenOf } from "./ir-children"
 import type { ExprLowerCtx } from "./lower-expr"
 import { modelTypeRefinements } from "./lower-type-refinements"
-import { referenceDefinedness } from "./reference-definedness"
+import { preservedSnapshots, referenceDefinedness } from "./reference-definedness"
 import { bindScope, referenceExpressions, type Scope } from "./reference-expressions"
 import { propagateHeapWrite } from "./reference-heap"
 import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
@@ -119,6 +119,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   const bodyPrelude: IrStmt[] = []
   const postStateOutputs: IrParam[] = []
   const postAssignments: IrStmt[] = []
+  const frames = new Map<string, IrExpr>()
   const immutableEntryShadows = new Set(extraParams.map((param) => param.name))
   let bodyEntry: Scope = { ...entry, entryOnly: false }
   let postEntry: Scope = { ...entry, entryOnly: false }
@@ -145,6 +146,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     const metaOut = fresh()
     postStateOutputs.push({ name: dataOut, type }, { name: metaOut, type: ref.shape.metadata })
     postAssignments.push(assign(dataOut, observer.value), assign(metaOut, observer.metadata))
+    if (observer.value.kind === "var") frames.set(observer.value.name, { kind: "binop", op: "==", left: variable(dataOut), right: ref.value, snapshotEquality: true })
     postEntry = bindScope(postEntry, source, type, { ...ref, value: variable(dataOut), metadata: variable(metaOut) })
   }
 
@@ -484,7 +486,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
       params: [...fn.params, ...extraParams],
       // Unobserved aliases are arbitrary, retaining every concrete input.
       requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
-      ensures,
+      ensures: [...preservedSnapshots(frames, loweredBody), ...ensures],
       decreases,
       body: [...(loopAllocations ? [local(allocationCounter, intType, integer(-2), true)] : []), ...bodyPrelude, ...loweredBody, ...(voidResult ? postAssignments : [])],
       hasReferenceModel: true,

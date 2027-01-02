@@ -10,6 +10,7 @@ export interface NumericContext {
   readonly recordReads: Set<string>
   readonly decls: ReadonlyMap<string, IrTypeDecl>
   readonly fp: boolean
+  readonly signedZero?: boolean
   readonly base: (t?: IrType) => IrType | undefined
   readonly physical: (t?: IrType) => Form
   readonly select: (t: IrType, v: Term) => IrExpr
@@ -171,7 +172,7 @@ export const aggregateCall = (e: Call, args: readonly Term[], ctx: NumericContex
   if (ctx.physical(type) !== "rank") return term(call, includes ? "other" : "integer", includes ? PRIM_BOOL : PRIM_INT)
   // NaN is a match under SameValueZero (includes) but never under
   // strict equality (indexOf). The order encoding canonicalizes ±0.
-  if (ctx.fp) return cannotEncode()
+  if (ctx.fp || ctx.signedZero) return cannotEncode()
   if (includes) return term(call, "other", PRIM_BOOL)
   const isNaN = bin("==", payload, { kind: "int", value: Number(NUMBER_ORDER_NAN), raw: NUMBER_ORDER_NAN.toString() })
   const nan = present ? bin("&&", present, isNaN) : isNaN
