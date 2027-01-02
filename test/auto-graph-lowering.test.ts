@@ -82,3 +82,46 @@ test("the selected caller retains nested callee witnesses without unrelated modu
   expect(errors).not.toContainEqual([div, path + ":5"])
   expect(result.proved).toContainEqual(expect.objectContaining({ ruleId: div, subject: path + ":5" }))
 })
+
+const termination = "ts/non-termination"
+const selected = { onlyFiles: new Set([path]), enabledRuleIds: new Set([termination, div]) }
+const importedLoop = (shared: string, main: string) => [
+  { path: "src/shared.ts", code: "export function count(n:number) {" + shared + "}" },
+  { path, code: 'import {count} from "./shared"\nexport function run(n:number){\n ' + main + "\n}" },
+]
+
+test("retain a foreign induction relation without keeping the callee heap for ranking", async () => {
+  const files = importedLoop("let i = 0; while (i<n) i++; return i", "return 1/count(n)")
+  const ts = (await loadTypeScript())!
+  const prog = await createDataflowProgram(ts, files)
+  const all = files.map((input) => prog.getSourceFile(input.path)!)
+  const { studies } = await lowerProgram(prog, all, new Set([all[1]!]), selected)
+  expect(studies.length).toBeGreaterThan(0)
+  for (const work of studies) {
+    expect(work.kind).toBe("safety")
+    if (work.kind === "safety") {
+      expect(work.study.initial.heap.size).toBe(0)
+      expect(work.study.step.back.length).toBeGreaterThan(0)
+      expect(work.study.tracked.some((t) => work.study.step.back.some((state) => t.get(state) !== undefined))).toBe(true)
+    }
+  }
+})
+
+test("nested calls in a loop body and guard still require termination, even without an exit", async () => {
+  for (const body of ["for(let i=0;i<1;i++) count(n)", "while(count(n)){}"]) {
+    const spin = await runAutoProofs(importedLoop("while(true){} return false", body), selected)
+    expect(spin.findings).toContainEqual(
+      expect.objectContaining({ location: path + ":3", code: termination, severity: "inconclusive", message: expect.stringContaining("nested loop") })
+    )
+    const finite = await runAutoProofs(importedLoop("for(let j=0;j<3;j++){} return false", body), selected)
+    expect(finite.proved).toContainEqual(expect.objectContaining({ subject: path + ":3", ruleId: termination, level: "static-ir-proved" }))
+  }
+})
+
+test("an imported loop still determines a safe quotient and a reachable zero", async () => {
+  const shared = "let i=0; while(i<10)i++; return i"
+  const safe = await runAutoProofs(importedLoop(shared, "return 50/count(n)"), selected)
+  expect(safe.proved).toContainEqual(expect.objectContaining({ subject: path + ":3", ruleId: div, level: "static-ir-proved" }))
+  const bad = await runAutoProofs(importedLoop(shared, "return 50/(count(n)-10)"), selected)
+  expect(bad.findings).toContainEqual(expect.objectContaining({ location: path + ":3", code: div, severity: "error" }))
+})

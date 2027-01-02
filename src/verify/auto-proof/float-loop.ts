@@ -41,7 +41,7 @@ export type Induction = Pick<LoopStudy, "initial" | "facts" | "tracked" | "write
 // Retain only the transition relation for safety analysis. A projected
 // backedge stores the successor of each tracked component, including
 // missing successors. It cannot be used for ranking or recurrence replay.
-const induction = ({ initial, facts, step, tracked, writes }: LoopStudy): Induction => {
+export const induction = ({ initial, facts, step, tracked, writes }: LoopStudy): Induction => {
   const back = step.back.map(snapshotObligation)
   const exits = step.exits.map((e) => ({ state: snapshotObligation(e.state), completion: e.completion }))
   return {

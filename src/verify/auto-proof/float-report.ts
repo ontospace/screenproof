@@ -308,29 +308,20 @@ export const reportFloatProgram = async (
       else dependents.set(loop, [item])
     }
   }
-  // Children are appended before their parent. Mark imported child studies
-  // first, including loops with no exit edge to carry their facts forward.
   for (const study of m.safetyLoops) {
     if (m.opts.signal?.aborted) break
     if (usedLoopFacts.has(study.facts)) await proveLoopSafety(m, study, dependents.get(study.facts) ?? [])
   }
-  const needsRanking = new Set<LoopFacts>()
-  if (terminationEnabled)
-    for (const study of studies.toReversed()) {
-      if (!files.has(study.node.getSourceFile()) && !needsRanking.has(study.facts)) continue
-      needsRanking.add(study.facts)
-      for (const child of study.nested) needsRanking.add(child)
-    }
-  for (const study of studies) {
+  for (const work of studies) {
     if (m.opts.signal?.aborted) break
-    const obligations = dependents.get(study.facts) ?? []
-    if (!needsRanking.has(study.facts)) {
-      if (usedLoopFacts.has(study.facts)) await proveLoopSafety(m, study, obligations)
+    const obligations = dependents.get(work.study.facts) ?? []
+    if (work.kind === "safety") {
+      if (usedLoopFacts.has(work.study.facts)) await proveLoopSafety(m, work.study, obligations)
       continue
     }
-    const result = await proveLoop(m, study, obligations)
-    if (study.initial.startupProjection) startup.add(result)
-    if (terminationEnabled) termResults.push(result)
+    const result = await proveLoop(m, work.study, obligations)
+    if (work.startup) startup.add(result)
+    termResults.push(result)
   }
   if (terminationEnabled) {
     for (const group of groups) {

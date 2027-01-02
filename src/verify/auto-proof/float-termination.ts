@@ -208,8 +208,12 @@ export const proveLoopSafety = async (m: FloatModel, original: Induction, depend
   await proveInvariants(m, study, storageCandidates(original))
 }
 
-export const proveLoop = async (m: FloatModel, original: LoopStudy, dependents: readonly import("./float-model").Obligation[]): Promise<TerminationResult> => {
-  const result = await wholeLoop(m, original, dependents)
+export const proveLoop = async (
+  m: FloatModel,
+  original: LoopStudy | import("./float-loop-work").BlockedLoop,
+  dependents: readonly import("./float-model").Obligation[]
+): Promise<TerminationResult> => {
+  const result = "gap" in original ? verdict(original.node, "inconclusive", original.gap) : await wholeLoop(m, original, dependents)
   // A cut-point ranking over all admissible calendar states is
   // independent of feasibility of the prefix before the allocation.
   if (result.verdict !== "inconclusive") return result

@@ -24,7 +24,7 @@ import type { DataflowProgram } from "../ts-dataflow"
 import { compress } from "./float-summary"
 import { joinPaths } from "./float-join"
 import { one } from "./float-expr"
-import { lowerLoop, type LoopStudy } from "./float-loop"
+import { loopWork, type LoopWork } from "./float-loop-work"
 import {
   cloneFlow,
   emptyFlow,
@@ -65,7 +65,7 @@ const lowerGraph = async (
   runtimeRoot?: Fn,
   compact = false,
   replay?: ReplayEntry
-): Promise<{ model: FloatModel; studies: LoopStudy[]; groups: RecGroup[]; sources: readonly TsSourceFile[] }> => {
+): Promise<{ model: FloatModel; studies: LoopWork[]; groups: RecGroup[]; sources: readonly TsSourceFile[] }> => {
   // Termination checks need the full set of dependent foreign obligations.
   const local = opts.enabledRuleIds && !opts.enabledRuleIds.has("ts/non-termination")
   const m = new FloatModel(prog, opts, runtimeRoot !== undefined, local && files.size < allFiles.length ? files : undefined)
@@ -81,7 +81,7 @@ const lowerGraph = async (
   const groupOf = new Map(groups.flatMap((g) => g.functions.map((f) => [f, g] as const)))
   const plan = await entryPlan(m, files, roots, groupOf)
   for (const fn of replay ? all : plan.privateCalls.keys()) m.directHelpers.add(fn)
-  const studies: LoopStudy[] = []
+  const { studies, lower } = loopWork(files)
   const moduleState = emptyFlow()
   await hoistNamespaces(m, moduleState, allFiles)
   m.hasCommonJs = allFiles.some((sf) => isCommonJs(ts, sf))
@@ -98,9 +98,9 @@ const lowerGraph = async (
   const host: StatementHost = {
     model: m,
     load: async (sf, s) => await loadCommonJs(host, sf, s),
-    loop: async (node, s, frame, label) => await lowerLoop(host, studies, node, s, frame, label),
+    loop: async (node, s, frame, label) => await lower(host, node, s, frame, label),
     staticBlock: async (node, s, lexical, frame) => {
-      const scoped: StatementHost = { ...host, lexical, loop: async (n, st, f, label) => await lowerLoop(scoped, studies, n, st, f, label) }
+      const scoped: StatementHost = { ...host, lexical, loop: async (n, st, f, label) => await lower(scoped, n, st, f, label) }
       const code = await runStatements(scoped, node.body.statements, s, frame)
       return code.map((p) => ({
         state: p.state,
