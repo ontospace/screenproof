@@ -7,6 +7,7 @@ const VALID_DIRECTIVES = new Set<ContractKind>([
   "requires",
   "ensures",
   "may-throw",
+  "throws-iff",
   "invariant",
   "decreases",
   "assert",

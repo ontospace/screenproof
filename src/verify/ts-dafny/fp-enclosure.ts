@@ -25,6 +25,15 @@ export class FpEnclosures {
     const z = result.text
     if (this.bounds.has(z)) return
     const clauses: string[] = this.monotone.track(op, x, y, z)
+    if (op === "/" && b) {
+      // A finite numerator divided by a strictly positive denominator
+      // is ordered, even if the quotient overflows or underflows. Use
+      // ordered comparisons so that either sign of zero is admissible.
+      const positive = `(and ${finite(a)} (fp.gt ${b} ${zero}))`
+      clauses.push(rule(positive, `(not (fp.isNaN ${z}))`))
+      clauses.push(rule(`(and ${positive} ${le(zero, a)})`, le(zero, z)))
+      clauses.push(rule(`(and ${positive} ${le(a, zero)})`, le(z, zero)))
+    }
     if (op === "*" && y && b) {
       this.products.set(z, [x, y])
       for (const [lhs, rhs] of [
@@ -64,7 +73,10 @@ export class FpEnclosures {
     } else if (op === "-" && b) {
       clauses.push(rule(`(and ${finite(a)} ${range(b, a)})`, range(z, a)))
     } else if (op === "MathFloor" || op === "MathTrunc") {
-      clauses.push(rule(`(and ${finite(a)} ${le(zero, a)})`, range(z, a)))
+      // Both rounds preserve nonnegative order through positive
+      // infinity. Only floor is a lower bound for negative inputs.
+      clauses.push(rule(le(zero, a), range(z, a)))
+      if (op === "MathFloor") clauses.push(rule(`(not (fp.isNaN ${a}))`, le(z, a)))
     } else if (op === "MathRound") {
       clauses.push(rule(`(and ${finite(a)} ${le(zero, a)})`, `(and ${le(zero, z)} ${fpPredicate.IsInteger!.smt(z)})`))
       // Any fixed, integral upper bound on the operand is preserved by rounding.

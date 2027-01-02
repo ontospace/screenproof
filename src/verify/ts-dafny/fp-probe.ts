@@ -331,8 +331,9 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
     evidence.push(proof)
   }
 
-  const feasibility = await query(program, [program.precondition])
-  if (feasibility.result.status === "unsat") return inconclusive(fn, "vacuous contract rejected: preconditions are unsatisfiable.")
+  const feasibility = await query(program, [program.normalDomain])
+  if (feasibility.result.status === "unsat")
+    return inconclusive(fn, root.exceptional ? "vacuous contract rejected: no normal completion domain." : "vacuous contract rejected: preconditions are unsatisfiable.")
   if (feasibility.result.status !== "sat") return inconclusive(fn, errorReason(feasibility.result, "precondition satisfiability check"))
   const feasibleModel = floatModel(feasibility.result.model)
   if (!replay.feasible(feasibleModel) && sampleFloatBindings(program, (values) => (replay.feasible(values) ? true : undefined), feasibleModel, 512, limits.stop) !== true) {

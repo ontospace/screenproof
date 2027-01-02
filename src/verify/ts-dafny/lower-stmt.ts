@@ -4,6 +4,7 @@ import { lineOf, type TsModule, type TsSourceFile } from "./../ast-utils"
 import { extractPureReturn } from "./fp-control"
 import { specializeLiteralFlatMaps, type FlatMapProjection } from "./literal-flat-map"
 import type { ImportBindings } from "./cross-module"
+import { simpleThrow } from "./abrupt-helpers"
 import { createModuleContext } from "./module-context"
 import { constantIntegerBounds } from "./module-constants"
 import { observationSite, observationParam, bindObservation } from "./lower-observation"
@@ -96,7 +97,7 @@ export const lowerTsModule = async (
     const line = lineOf(sf, leadNode)
     const isSkip = directives.some((d) => d.kind === "skip")
     const externDir = directives.find((d) => d.kind === "extern")
-    const contractDirs = directives.filter((d) => d.kind === "requires" || d.kind === "ensures" || d.kind === "decreases" || d.kind === "may-throw")
+    const contractDirs = directives.filter((d) => d.kind === "requires" || d.kind === "ensures" || d.kind === "decreases" || d.kind === "may-throw" || d.kind === "throws-iff")
     const typeDirs = directives.filter((d) => d.kind === "type")
     parsed.markRead([...contractDirs, ...directives.filter((d) => d.kind === "verify" || d.kind === "skip" || d.kind === "extern")])
 
@@ -123,7 +124,13 @@ export const lowerTsModule = async (
     const ioReason = hasAsyncModifier(ts, fn)
       ? "async function"
       : !abruptOnly && fn.body !== undefined
-        ? await detectMixedIo(ts, fn.body, scope.unresolvedThrows, intrinsics.resolve)
+        ? await detectMixedIo(
+            ts,
+            fn.body,
+            scope.unresolvedThrows,
+            intrinsics.resolve,
+            contractDirs.some((d) => d.kind === "throws-iff") ? (e) => simpleThrow(ts, e, intrinsics) : undefined
+          )
         : undefined
     if (externDir !== undefined) {
       markBodyDirectivesRead()
@@ -352,7 +359,7 @@ export const lowerTsModule = async (
       fnTrust.push(note)
       trustNotes.push(note)
     }
-    const exceptionDirs = contractDirs.filter((d) => d.kind === "may-throw")
+    const exceptionDirs = contractDirs.filter((d) => d.kind === "may-throw" || d.kind === "throws-iff")
     const exceptional = exceptionDirs.length
       ? exceptionalDomain(exceptionDirs, params, ensuresText, enss, await substExpr(await parseContractExpr(exceptionDirs[0]!.expr, exprCtx)))
       : undefined
@@ -394,7 +401,9 @@ export const lowerTsModule = async (
         dafnyName,
         line,
         filePath: sf.fileName,
-        reason: "A may-throw clause needs one input-only predicate and one ensures implication with a pure input guard.",
+        reason: exceptionDirs.some((d) => d.kind === "throws-iff")
+          ? "Use one throws-iff clause with a pure input predicate and at least one postcondition."
+          : "A may-throw clause needs one input-only predicate and one ensures implication with a pure input guard.",
       })
     const semantics: IrFunction = {
       ...(abruptOnly ? { abruptOnly: true as const } : {}),

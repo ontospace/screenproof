@@ -21,10 +21,8 @@ export interface EmitDafnyOptions {
   readonly treeShake?: boolean
   readonly isolateAssertions?: boolean
 }
-
 const STRING_PRELUDE_CALL_RE =
   /^(?:Str(?:Trim|TrimLeft|TrimRight|Slice|Substring|CharAt|Repeat|PadStart|PadEnd|Join|JoinSlots|ToLower|ToUpper)|IntToString|NatToString|DigitToString|BoolToString)$/
-
 const inferIrType = (e: IrExpr, ctx: EmitCtx): IrType | undefined => {
   switch (e.kind) {
     case "string":
@@ -95,9 +93,7 @@ const inferIrType = (e: IrExpr, ctx: EmitCtx): IrType | undefined => {
 
 /** Pattern matching placeholder tokens emitted for unlowered TS types, expressions, or records. */
 export const UNLOWERED_DFY_RE = /__UnresolvedType__|__Unlowerable__|__UnlowerableRecord__|\/\*\s*(?:unlowerable|unsupported-)/
-
 const isOptIr = (e: IrExpr, ctx: EmitCtx): boolean => resolveTypeAlias(inferIrType(e, ctx) ?? { kind: "unknown" }, ctx.env.typeDecls, true).kind === "option"
-
 const wrapOpt = (e: IrExpr, ctx: EmitCtx): IrExpr => {
   if (e.kind === "null" || (e.kind === "call" && e.name === "Some") || isOptIr(e, ctx)) return e
   if (e.kind === "ternary") return { ...e, thenExpr: wrapOpt(e.thenExpr, ctx), elseExpr: wrapOpt(e.elseExpr, ctx) }
@@ -326,6 +322,8 @@ const emitStmt = async (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: bool
           : `result, ${ctx.resultIdentity} := ${await emitExpr(val, ctx, retIsReal)}, ${await emitExpr(s.identity, ctx)};`
       return [`${indent}${assignment}`, `${indent}return;`]
     }
+    case "throw":
+      return [`${indent}__Unlowerable__;`]
     case "break":
       return [`${indent}break;`]
     case "continue":

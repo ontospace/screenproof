@@ -48,8 +48,10 @@ const renderFile = (file: ContractFileResult): readonly string[] => {
   const flags = `${file.cached ? " · cached" : ""}${file.isolateAssertions ? " · isolated assertions" : ""}`
   return [
     `${file.filePath} [${file.status}] ${counts}${flags}${receipt}${reason}`,
-    ...(file.exceptionalCompletions ?? []).map(
-      (scope) => `  ${scope.functionName} (line ${scope.line}) may throw only if (${scope.mayThrow}). It must return when the premise holds in ensures ${scope.ensures}`
+    ...(file.exceptionalCompletions ?? []).map((scope) =>
+      scope.throwsIff !== undefined
+        ? `  ${scope.functionName} (line ${scope.line}) throws if and only if (${scope.throwsIff}). On return it must satisfy ${scope.ensures}`
+        : `  ${scope.functionName} (line ${scope.line}) may throw only if (${scope.mayThrow}). It must return when the premise holds in ensures ${scope.ensures}`
     ),
     ...file.findings.map((finding) => `  ${finding.filePath}:${finding.line}:${finding.column} ${finding.ruleId} ${finding.message}`),
     ...file.counterexamples.map(

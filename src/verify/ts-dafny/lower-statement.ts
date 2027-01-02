@@ -181,6 +181,8 @@ export const lowerStmt = async (
 
   const lowerOrdinary = async (stmt: TsStatement, ctx: ExprLowerCtx, scope: FlowScope): Promise<readonly IrStmt[]> => {
     if (ts.isBlock(stmt)) return await sequence(stmt.statements, ctx, scope, proofEnd(stmt))
+    // Mixed-I/O analysis has checked the pure operand and its constructor binding.
+    if (ts.isThrowStatement(stmt)) return [{ kind: "throw" }]
     if (ts.isReturnStatement(stmt)) return [stmt.expression ? { kind: "return", value: await lowerReturn(stmt.expression, ctx) } : { kind: "return" }]
     if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) return [lowerTransfer(stmt, ctx, scope, fresh)]
     if (ts.isVariableStatement(stmt)) {

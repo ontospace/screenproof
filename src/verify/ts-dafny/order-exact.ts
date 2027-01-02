@@ -164,6 +164,7 @@ const block = async (list: readonly IrStmt[], facts: Facts): Promise<IrStmt[]> =
         return { ...s, expr: await rewrite(s.expr) }
       case "return":
         return s.value ? { ...s, value: await rewrite(s.value) } : s
+      case "throw":
       case "break":
       case "continue":
         return s

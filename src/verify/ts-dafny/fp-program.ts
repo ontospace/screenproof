@@ -18,6 +18,8 @@ export class FpProgram {
   readonly candidates: FpCandidate[] = []
   readonly loops: FpLoop[] = []
   readonly precondition: FpBool
+  readonly normalDomain: FpBool
+  private readonly permittedThrow: FpBool
   readonly preObligations: number
   readonly expressions: FpExpressions
   private fuel = 30_000
@@ -45,6 +47,11 @@ export class FpProgram {
     )
     const scope: FpScope = { vars: this.inputs.initial, initial: this.inputs.initial, stack: [root.dafnyName] }
     this.precondition = this.requires(root, scope, TRUE, false)
+    // Evaluate the exception contract once on the original inputs. A
+    // throw consumes its path, so it cannot reach a later postcondition.
+    const normal = root.exceptional ? this.bool(root.exceptional.normal, scope, this.precondition) : TRUE
+    this.normalDomain = this.terms.and(this.precondition, normal)
+    this.permittedThrow = root.exceptional ? this.terms.and(this.bool(root.exceptional.allowed, scope, this.precondition), this.terms.not(normal)) : FALSE
     this.preObligations = this.obligations.length
     const entry: Flow = { scope, under: this.precondition, flow: "normal" }
     // Returning paths are disjoint. A single SSA join retains all return
@@ -59,6 +66,7 @@ export class FpProgram {
     }
     if (!returned.length) return
     const reached = this.terms.or(...returned.map((exit) => exit.under))
+    if (root.exceptional?.exact) this.check("definedness", reached, normal, "returned normally when a throw was required")
     let result = returned.at(-1)!.value
     for (let i = returned.length - 2; i >= 0; i--) {
       const exit = returned[i]!
@@ -123,6 +131,10 @@ export class FpProgram {
     const fn = this.callees.get(name)
     if (fn) this.inlinedCalls++
     if (fn === undefined) return undefined
+    if (fn.abruptOnly) {
+      this.check("unsupported", under, FALSE, "a throwing call needs exceptional control flow")
+      return UNKNOWN
+    }
     if (
       stack.includes(name) ||
       stack.length >= 48 ||
@@ -200,6 +212,10 @@ export class FpProgram {
     const value = (expr: IrExpr): FpValue => this.expressions.evaluate(expr, path.scope, path.under)
     const bind = (name: string, expression: FpValue): readonly Flow[] => [{ ...path, scope: { ...path.scope, vars: new Map(path.scope.vars).set(name, expression) } }]
     switch (stmt.kind) {
+      case "throw":
+        if (path.scope.inCall) this.check("unsupported", path.under, FALSE, "a throwing call needs exceptional control flow")
+        else this.check("definedness", path.under, this.permittedThrow, "throw outside the permitted domain")
+        return []
       case "return":
         return [{ ...path, flow: "return", value: stmt.value === undefined ? UNDEFINED : value(stmt.value) }]
       case "break":

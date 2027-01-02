@@ -5,26 +5,56 @@ import type { ContractDirective, IrExpr, IrFunction, IrParam, IrStmt, IrType, Tr
 
 /** The domain must denote inputs, independent of the returned value or
  * heap at exit. Keep the fragment total: no calls, indexing or division. */
-const inputExpression = (expr: IrExpr, params: readonly IrParam[]): boolean => {
-  const check = (e: IrExpr) => inputExpression(e, params)
+type InputKind = "number" | "string" | "bool"
+const inputKind = (expr: IrExpr, params: readonly IrParam[]): InputKind | undefined => {
+  const check = (e: IrExpr) => inputKind(e, params)
+  const param = (e: IrExpr) => (e.kind === "var" ? params.find((p) => p.name === e.name)?.type : undefined)
+  const primitive = (t?: IrType): InputKind | undefined => {
+    if (t?.kind !== "prim" || t.name === "unit" || t.runtime === "bigint") return
+    return t.name === "string" || t.name === "bool" ? t.name : "number"
+  }
   switch (expr.kind) {
     case "var":
-      return params.some((p) => p.name === expr.name && p.type.kind === "prim")
+      return primitive(param(expr))
+    case "field": {
+      const type = param(expr.target)
+      // This projection comes from option lowering. Its Some guard is
+      // checked by the same definedness machinery as the postconditions.
+      return expr.unwrapOption && expr.field === "value" && type?.kind === "option" ? primitive(type.inner) : undefined
+    }
+    case "call": {
+      if (expr.args.length !== 1) return
+      const arg = expr.args[0]!
+      if (expr.name === "OptionIsSome") return param(arg)?.kind === "option" ? "bool" : undefined
+      return ["IsFinite", "IsNaN", "IsSafeInt", "IsInteger"].includes(expr.name) && check(arg) === "number" ? "bool" : undefined
+    }
+    case "isVariant": {
+      const t = param(expr.target)
+      return ["None", "Null", "Some"].includes(expr.ctorName) && t?.kind === "option" && primitive(t.inner) ? "bool" : undefined
+    }
     case "int":
+    case "real":
+      return "number"
     case "string":
     case "bool":
-    case "real":
-      return true
+      return expr.kind
     case "len":
-      return expr.target.kind === "var" && check(expr.target)
+      return check(expr.target) === "string" ? "number" : undefined
     case "unop":
-      return expr.op === "!" && check(expr.expr)
-    case "binop":
-      return ["&&", "||", "<", "<=", ">", ">=", "==", "!="].includes(expr.op) && check(expr.left) && check(expr.right)
+      return expr.op === "!" && check(expr.expr) === "bool" ? "bool" : undefined
+    case "binop": {
+      const left = check(expr.left)
+      if (!left || left !== check(expr.right)) return
+      if (["==", "!="].includes(expr.op)) return "bool"
+      if (left === "bool" && ["&&", "||"].includes(expr.op)) return "bool"
+      if (left === "number" && ["<", "<=", ">", ">="].includes(expr.op)) return "bool"
+      return
+    }
     default:
-      return false
+      return
   }
 }
+const inputExpression = (expr: IrExpr, params: readonly IrParam[]) => inputKind(expr, params) === "bool"
 
 export const exceptionalDomain = (
   dirs: readonly ContractDirective[],
@@ -33,6 +63,10 @@ export const exceptionalDomain = (
   ensures: readonly IrExpr[],
   allowed: IrExpr
 ): IrFunction["exceptional"] => {
+  if (dirs.length === 1 && dirs[0]!.kind === "throws-iff") {
+    if (!ensuresText.length || !inputExpression(allowed, params)) return
+    return { allowed, normal: { kind: "unop", op: "!", expr: allowed }, text: dirs[0]!.expr, exact: true }
+  }
   const post = ensures.at(-1)
   if (dirs.length !== 1 || ensuresText.length !== 1 || post?.kind !== "binop" || post.op !== "==>") return
   if (!inputExpression(allowed, params) || !inputExpression(post.left, params)) return
@@ -80,7 +114,7 @@ export const lowerCompletions = async (
       notes.push(note)
       return { ...fn, trustNotes: [...fn.trustNotes, note] }
     }
-    if (!["named", "prim", "seq"].includes(fn.returnType.kind) || fn.typeParams.length || fn.unresolvedCallParameters || fn.isRecursive) {
+    if (!["named", "prim", "seq", "option"].includes(fn.returnType.kind) || fn.typeParams.length || (fn.unresolvedCallParameters && !fn.inertDefaultBindings) || fn.isRecursive) {
       return reject("The exceptional completion has an unsupported result type or call boundary.")
     }
     if (deferredCleanup.has(fn.dafnyName)) return reject("Abrupt completion through a handler or cleanup needs exception propagation through that block.")
@@ -122,6 +156,8 @@ export const lowerCompletions = async (
             { ...s, init: { kind: "field", target: local, field: "value", unwrapOption: true } },
           ]
         }
+        case "throw":
+          return { kind: "return", value: { kind: "null", isUndefined: true } }
         case "return": {
           if (!s.value) return s
           if (s.value.kind === "call" && names.has(s.value.name)) {
@@ -150,20 +186,37 @@ export const lowerCompletions = async (
     }
     if (escapes) return reject("A value-consuming call needs a proof of normal completion before its result can be used.")
     const { bodyExpr: _expression, ...base } = fn
-    const restriction: IrExpr = fn.exceptional
-      ? {
-          kind: "binop",
-          op: "||",
-          left: normal,
-          right: {
+    const restriction: IrExpr = fn.exceptional?.exact
+      ? { kind: "binop", op: "==", left: normal, right: fn.exceptional.normal }
+      : fn.exceptional
+        ? {
             kind: "binop",
-            op: "&&",
-            left: fn.exceptional.allowed,
-            right: { kind: "unop", op: "!", expr: fn.exceptional.normal },
-          },
-        }
-      : normal
+            op: "||",
+            left: normal,
+            right: {
+              kind: "binop",
+              op: "&&",
+              left: fn.exceptional.allowed,
+              right: { kind: "unop", op: "!", expr: fn.exceptional.normal },
+            },
+          }
+        : normal
     const checks = await mapAsync(fn.ensures, async (e): Promise<IrExpr> => ({ kind: "binop", op: "==>", left: normal, right: await unpack(e) }))
     return { ...base, isMethod: true, returnType, body, ensures: [restriction, ...checks] }
   })
 }
+
+export const describeCompletions = (verifiedRoots: readonly IrFunction[]) =>
+  verifiedRoots.flatMap((fn) =>
+    fn.exceptional
+      ? [
+          {
+            functionName: fn.name,
+            line: fn.line,
+            mayThrow: fn.exceptional.text,
+            ...(fn.exceptional.exact ? { throwsIff: fn.exceptional.text } : {}),
+            ensures: fn.ensuresText!.length === 1 ? fn.ensuresText![0]! : fn.ensuresText!.map((s) => "(" + s + ")").join(" && "),
+          },
+        ]
+      : []
+  )

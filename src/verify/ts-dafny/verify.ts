@@ -1,3 +1,4 @@
+import { describeCompletions } from "./exceptional-completions"
 import { CompilerLostError, syntaxErrorsOf } from "../../lang/ts"
 import { filterAsync } from "../../lang/ts/async"
 import { verifyFloatBatches, verifyGuardedIntegers } from "./guarded-integers"
@@ -400,9 +401,7 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
   for (const attempt of [...fp, ...slotMisses.values()]) if (attempt.verdict === "refuted") verified.delete(rootId(attempt))
   const verifiedRoots = [...verified].flatMap((id) => roots.get(id) ?? [])
   const verifiedFunctions = verifiedRoots.map((fn) => fn.name)
-  const exceptionalCompletions = verifiedRoots.flatMap((fn) =>
-    fn.exceptional ? [{ functionName: fn.name, line: fn.line, mayThrow: fn.exceptional.text, ensures: fn.ensuresText![0]! }] : []
-  )
+  const exceptionalCompletions = describeCompletions(verifiedRoots)
   const verifiedCount = verifiedFunctions.length
   const counterexamples = [...fpCounterexamples, ...batches.flatMap((b) => b.counterexamples)]
   const firstCe = counterexamples[0]?.message

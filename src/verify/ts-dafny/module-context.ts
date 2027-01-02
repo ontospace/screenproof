@@ -131,6 +131,7 @@ export const createModuleContext = async (
     const e = unwrapExpr(ts, target)
     if (isExportTarget(ts, e)) return
     if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      await intrinsics.recordGlobalWrite(e)
       const site = await symbols.expression(e)
       if (site && functionBindings.has(site)) writtenFunctions.add(site)
     } else if (ts.isArrayLiteralExpression(e)) {

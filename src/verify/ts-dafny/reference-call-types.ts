@@ -153,6 +153,7 @@ export const instantiateReferenceFunction = async (fn: IrFunction, bindings: Rea
           }
         case "block":
           return { ...s, stmts: await statements(s.stmts) }
+        case "throw":
         case "break":
         case "continue":
           return s

@@ -13,6 +13,7 @@ export interface IntrinsicRef {
   readonly member?: string
 }
 
+const ERROR_CONSTRUCTORS = new Set(["Error", "RangeError", "TypeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"])
 const GLOBALS = new Set(["Math", "Number", "BigInt", "Object", "String", "Symbol", "Array", "Map", "Set", "Infinity", "NaN", "undefined"])
 const SCALAR_GLOBALS = new Set(["Infinity", "NaN", "undefined"])
 const SCALAR_NUMBER_MEMBERS: Readonly<Record<string, number>> = {
@@ -144,5 +145,21 @@ export const createIntrinsicResolver = (ts: TsModule, entry: TsSourceFile, extra
     })
   }
 
-  return { resolve, resolveContract, isAliasDeclaration, sourceBinding, symbols: createModuleSymbols(ts, ast) }
+  // Exclude direct replacements of host constructors in the analyzed
+  // modules. An assignment to a local with the same name is unrelated.
+  const replaced = new Set<string>()
+  const recordGlobalWrite = async (e: TsExpression) => {
+    if (ts.isIdentifier(e)) {
+      if (!ERROR_CONSTRUCTORS.has(e.text)) return
+      const symbol = await sourceBinding(e)
+      if ((symbol?.declarations ?? []).every((d) => d.getSourceFile().fileName === SYNTHETIC_LIB_PATH)) replaced.add(e.text)
+    } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      const base = unwrapExpr(ts, e.expression)
+      if (!ts.isIdentifier(base) || base.text !== "globalThis") return
+      const key = ts.isPropertyAccessExpression(e) ? e.name.text : ts.isStringLiteral(e.argumentExpression) ? e.argumentExpression.text : "*"
+      replaced.add(key)
+    }
+  }
+  const builtinError = (name: string) => ERROR_CONSTRUCTORS.has(name) && !replaced.has(name) && !replaced.has("*")
+  return { recordGlobalWrite, builtinError, resolve, resolveContract, isAliasDeclaration, sourceBinding, symbols: createModuleSymbols(ts, ast) }
 }

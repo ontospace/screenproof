@@ -106,7 +106,7 @@ const replay = async (
           "recursive-progress": progress,
           definedness,
         }
-        if (!confirmed[failed.kind] && !(post && failed.uncaught)) continue
+        if (!confirmed[failed.kind] && !(post && failed.completion)) continue
         const bindings = displayArguments(
           fn.params.map((p) => p.name),
           saved

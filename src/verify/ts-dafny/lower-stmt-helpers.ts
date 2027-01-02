@@ -122,7 +122,13 @@ const enumeratedMember = async (ts: TsModule, n: TsNode, resolve: ResolveIntrins
 }
 
 /** Detect await, I/O calls, throws, or calls to known-throwing helpers that mark a function as outside the pure subset. */
-export const detectMixedIo = async (ts: TsModule, node: TsNode, throwingFns?: ReadonlySet<string>, resolve?: ResolveIntrinsic): Promise<string | undefined> => {
+export const detectMixedIo = async (
+  ts: TsModule,
+  node: TsNode,
+  throwingFns?: ReadonlySet<string>,
+  resolve?: ResolveIntrinsic,
+  permittedThrow?: (operand: TsExpression) => Promise<boolean>
+): Promise<string | undefined> => {
   let hit: string | undefined
   const visit = async (n: TsNode): Promise<void> => {
     if (hit !== undefined) return
@@ -144,6 +150,7 @@ export const detectMixedIo = async (ts: TsModule, node: TsNode, throwingFns?: Re
       }
     }
     if (ts.isThrowStatement(n)) {
+      if (permittedThrow && (await permittedThrow(n.expression))) return
       hit = "throw statement"
       return
     }

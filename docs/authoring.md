@@ -48,7 +48,23 @@ export function bounded(text: string): string {
 
 Screenproof checks that every throw satisfies `may-throw` and that every input satisfying the premise of `ensures` returns normally with the promised result. Returning normally on a longer input is permitted. Moving the throw to length 64 fails the proof. A caller must account for a possible throw before relying on the returned value.
 
-The current lowering accepts one `may-throw` and one implication in `ensures`. Both input predicates must use primitive arguments, their string lengths, comparisons and Boolean operations. The supported throw helper has a single terminal throw with a side-effect-free operand. A handler, cleanup block or unsupported value use can make verification inconclusive. The CLI prints the restriction under the file verdict and includes it in `exceptionalCompletions` in JSON.
+The permission form accepts one `may-throw` and one implication in `ensures`. Both input predicates must use primitive arguments, their string lengths, comparisons and Boolean operations. The supported throw helper has a single terminal throw with a side-effect-free operand. A handler, cleanup block or unsupported value use can make verification inconclusive. The CLI prints the restriction under the file verdict and includes it in `exceptionalCompletions` in JSON.
+
+Use `//@ throws-iff` when rejection is mandatory. This contract covers every binary64 input, including NaN and both infinities.
+
+```ts
+export function finiteScore(score: number): number {
+  //@ throws-iff !Number.isFinite(score)
+  //@ ensures \result === score
+  //@ ensures Number.isFinite(\result)
+  if (!Number.isFinite(score)) throw new RangeError("Expected a finite score")
+  return score
+}
+```
+
+The verifier checks the predicate on the original inputs. True requires a throw. False requires a normal return that satisfies every postcondition. Screenproof checks that the normal domain has a witness. A nullable return is a normal result. The exception contract specifies the control transfer only, so it makes no promise about the error message or class.
+
+Use one exception clause and at least one postcondition. The exact form supports primitive inputs, null checks, string lengths, Boolean operations, comparisons and numeric predicates such as `Number.isFinite`. The direct throw above uses a standard error constructor with a literal argument. An effectful operand or cleanup handler can make the proof inconclusive. In JSON, `exceptionalCompletions[].throwsIff` records the exact predicate.
 
 ## 2. Custom proof rules (`defineRule` / `definePlugin`)
 

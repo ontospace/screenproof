@@ -415,8 +415,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           case "return": {
             if (!s.value) return s
             const v = await value(s.value, fn.returnType)
-            // Reference shadows can repeat the bindings used by a spread.
-            // Keep payload locals in FP64 but identity tokens mathematical.
+            // Preserve mathematical identity tokens when a spread reuses FP64 bindings.
             const resultStmt = fp && s.identity ? { ...s, identity: (await value(s.identity, fn.resultIdentityType)).expr } : s
             returns.set(resultStmt, v)
             return resultStmt
@@ -425,6 +424,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           case "assert":
             return { ...s, expr: await expression(s.expr) }
           case "continue":
+          case "throw":
           case "break":
             return s
           case "havoc":

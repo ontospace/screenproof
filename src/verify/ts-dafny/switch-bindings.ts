@@ -118,6 +118,7 @@ const lowerAccesses = async (slots: ReadonlyMap<string, Slot>, checkedReads: Wea
         case "expr":
         case "ghost":
           return [{ ...stmt, expr: await access(stmt.expr) }]
+        case "throw":
         case "break":
         case "continue":
         case "havoc":

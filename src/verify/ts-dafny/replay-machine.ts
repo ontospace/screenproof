@@ -9,7 +9,7 @@ type Flow = { kind: "return"; value: Value } | { kind: "continue" | "break" | "a
 export interface Refutation {
   readonly kind: "postcondition" | "assertion" | "invariant" | "precondition" | "cycle" | "progress" | "recursive-progress" | "definedness"
   readonly detail?: string
-  readonly uncaught?: true
+  readonly completion?: "normal" | "throw"
   readonly before?: readonly number[]
   readonly after?: readonly number[]
   readonly previousIteration?: number
@@ -323,6 +323,8 @@ export const createReplay = (mod: IrModule) => {
             case "assign":
               assign(s)
               break
+            case "throw":
+              throw new AbruptCompletion(fn.name)
             case "return":
               return { kind: "return", value: s.value ? evalExpr(s.value) : undefined }
             case "continue":
@@ -408,7 +410,7 @@ export const createReplay = (mod: IrModule) => {
       } catch (error) {
         if (!(error instanceof AbruptCompletion) || depth !== 0 || !domainEstablished) throw error
         if (fn.exceptional && truth(evalExpr(fn.exceptional.allowed, initial)) && !truth(evalExpr(fn.exceptional.normal, initial))) return { value: undefined }
-        throw new FailedCall({ kind: "definedness", uncaught: true, detail: "uncaught throw from " + error.callee })
+        throw new FailedCall({ kind: "definedness", completion: "throw", detail: "uncaught throw from " + error.callee })
       }
       if (flow?.kind === "invariant") return { value: undefined, failure: flow }
       if (flow?.kind === "assertion") return { value: undefined, failure: { kind: "assertion" } }
@@ -416,6 +418,8 @@ export const createReplay = (mod: IrModule) => {
       output = flow?.kind === "return" ? flow.value : undefined
       returned = true
       if (depth !== 0) return { value: output }
+      if (fn.exceptional?.exact && truth(evalExpr(fn.exceptional.allowed, initial)))
+        throw new FailedCall({ kind: "definedness", completion: "normal", detail: "returned normally when a throw was required" })
       // Parameter rebinding is local. Externally visible writes are reflected
       // in the same objects the caller passed in.
       const post = new Map([...bindings, ...initial])

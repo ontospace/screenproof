@@ -150,6 +150,7 @@ export const renameCallBody = async (list: readonly IrStmt[], initial: Names, fr
         }
       case "block":
         return { ...s, stmts: await body(s.stmts) }
+      case "throw":
       case "break":
       case "continue":
         return s

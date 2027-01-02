@@ -36,9 +36,21 @@ const pure = (ts: TsModule, e: TsExpression, names: ReadonlySet<string>): boolea
 }
 
 const builtin = async (ts: TsModule, e: TsNode, resolver: Resolver) => {
-  if (!ts.isIdentifier(e) || !["Error", "RangeError", "TypeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"].includes(e.text)) return false
+  if (!ts.isIdentifier(e) || !resolver.builtinError(e.text)) return false
   const sym = await resolver.sourceBinding(e)
   return !sym || !!sym.declarations?.every((d) => d.getSourceFile().fileName === SYNTHETIC_LIB_PATH)
+}
+
+// Direct throws in a contract may allocate a standard error, but cannot
+// evaluate user code while constructing it. A reference to a shadowed
+// constructor is not the global Error intrinsic.
+export const simpleThrow = async (ts: TsModule, operand: TsExpression, resolver: Resolver): Promise<boolean> => {
+  const expr = unwrapExpr(ts, operand)
+  const none = new Set<string>()
+  if (pure(ts, expr, none)) return true
+  return (
+    ts.isNewExpression(expr) && (expr.arguments?.length ?? 0) <= 1 && (expr.arguments ?? []).every((arg) => pure(ts, arg, none)) && (await builtin(ts, expr.expression, resolver))
+  )
 }
 
 const errorClass = async (ts: TsModule, cls: Class, resolver: Resolver): Promise<boolean> => {
