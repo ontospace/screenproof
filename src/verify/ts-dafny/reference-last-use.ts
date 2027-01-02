@@ -96,6 +96,7 @@ export const referenceLastUse = (fn: IrFunction) => {
             const step = s.step ? walk(s.step, head, { exit: live, step: head }) : head
             union(head, walk(s.body, step, { exit: live, step }))
           } while (size !== head.size)
+          observed.set(s, union(observed.get(s) ?? new Set(), head))
           live = head
           break
         }

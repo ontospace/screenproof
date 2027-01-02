@@ -60,9 +60,19 @@ export const sourceWitness = async (mod: IrModule, root: IrFunction): Promise<re
 
 export const hasSourceWitness = async (mod: IrModule, root: IrFunction): Promise<boolean> => (await sourceWitness(mod, root)) !== undefined
 
+interface Input {
+  readonly values: readonly Value[]
+  readonly clause: number
+}
 /** A failed VC can reflect a weak invariant or a missing extensionality
  * lemma. Replay an actual input before calling it a contract violation. */
-const replay = async (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, checkResult = false): Promise<TranslatedCounterexample | undefined> => {
+const replay = async (
+  mod: IrModule,
+  fn: IrFunction,
+  m?: BayleafMemberOutcome,
+  checkResult = false,
+  capture?: (input: Input) => void
+): Promise<TranslatedCounterexample | undefined> => {
   const failure = m?.failures ?? []
   const post = checkResult || failure.some((f) => f.includes("postcondition could not be proved"))
   const assertion = failure.some((f) => f.includes("assertion might not hold") || f.includes("assertion could not be proved"))
@@ -107,6 +117,7 @@ const replay = async (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, c
                   : text
                     ? "ensures " + humanizeContractExpr(text)
                     : "return type refinement"
+        if (failed.kind === "postcondition" && failed.index !== undefined) capture?.({ values: saved, clause: failed.index })
         return {
           functionName: fn.name,
           filePath: fn.filePath,
@@ -123,6 +134,18 @@ const replay = async (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, c
     }
   }
   return undefined
+}
+
+/** Preserve actual values and aliases for a separate solver check. Never
+ * reconstruct a heap by parsing the human-readable bindings. */
+export const replayedPostcondition = async (mod: IrModule, root: IrFunction) => {
+  const fn = mod.sourceFunctions?.get(root.dafnyName)
+  if (!fn || fn.filePath !== root.filePath || fn.line !== root.line) return
+  let input: Input | undefined
+  const witness = await replay(mod, fn, undefined, true, (captured) => {
+    input = captured
+  })
+  if (witness && input) return { witness, input }
 }
 
 /** A source execution can refute a definedness or explicit result

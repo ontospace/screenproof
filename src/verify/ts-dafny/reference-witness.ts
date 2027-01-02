@@ -1,4 +1,5 @@
 import { sourceWitness } from "./contract-findings"
+import { numberOrderCode } from "./number-order"
 import { observesKeyOrder } from "./reference-key-order"
 import { instDecl } from "./lower-type-shapes"
 import { owned, ownProperty, unowned } from "./record-own-properties"
@@ -9,10 +10,10 @@ import type { IrExpr, IrField, IrFunction, IrModule, IrStmt, IrType } from "./ty
 
 /** Construct the actual payload and shadow arguments of one realizable heap.
  * The emitted witness must discharge every lowered requirement of the root. */
-export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: string): Promise<IrModule | undefined> => {
+export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: string, signedInput?: readonly Value[]): Promise<IrModule | undefined> => {
   const source = mod.sourceFunctions?.get(fn.dafnyName)
   if (!source || fn.typeParams.length || source.params.length >= fn.params.length) return undefined
-  let values = await sourceWitness(mod, fn)
+  let values = signedInput ?? (await sourceWitness(mod, fn))
   if (!values) {
     for (const candidate of await replayInputs(mod, source)) {
       values = candidate
@@ -51,6 +52,12 @@ export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: stri
       if (typeof value === "string" && (t.kind === "literal" || t.name === "string")) return { kind: "string", value }
       if (typeof value === "boolean" && (t.kind === "literal" || t.name === "bool")) return { kind: "bool", value }
       if (typeof value === "bigint" && t.kind === "prim" && t.runtime === "bigint") return { kind: "int", value: Number(value), raw: String(value) }
+      // Only payload numbers carry ranks. Allocation IDs, indices and
+      // mathematical integers retain their separate integer domains.
+      if (signedInput && typeof value === "number" && (t.kind === "literal" || (t.name === "int" && !t.mathematical && t.runtime !== "bigint"))) {
+        const rank = Object.is(value, -0) ? -1n : numberOrderCode(value)
+        return { kind: "int", value: Number(rank), raw: String(rank) }
+      }
       if (typeof value !== "number" || !Number.isSafeInteger(value)) return undefined
       if (t.kind === "prim" && (t.runtime === "bigint" || (t.name === "nat" && value < 0) || !["int", "nat", "real"].includes(t.name))) return undefined
       return t.kind === "prim" && t.name === "real" ? { kind: "real", value } : integer(value)

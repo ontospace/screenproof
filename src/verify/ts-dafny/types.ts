@@ -282,6 +282,8 @@ export interface IrFunction {
   readonly requiresText?: readonly string[]
   readonly ensures: readonly IrExpr[]
   readonly ensuresText?: readonly string[]
+  /** Position of each source clause after inserting compiler-generated obligations. */
+  readonly sourcePostconditions?: readonly number[]
   readonly decreases: readonly IrExpr[]
   readonly body: readonly IrStmt[]
   readonly bodyExpr?: IrExpr

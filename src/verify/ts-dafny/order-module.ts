@@ -4,6 +4,7 @@ import { JS_VALUE_PRELUDE } from "./js-value-model"
 import { safeIntegerInput, scalarConversion } from "./order-bigint"
 import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
 import { withSlotObligations } from "./slot-invariants"
+import { insertPostconditionChecks } from "./postcondition-map"
 import { specializeExact, withResultEquation } from "./order-exact"
 import { inferCounterBounds, withRankMeasure } from "./order-loop-induction"
 import { createNumberDomainGuard } from "./number-domain-guard"
@@ -43,7 +44,6 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     if (expected === v.form) return v.expr
     return cannotEncode()
   }
-
   const guard = createNumberDomainGuard(mod)
   const decls = new Map(mod.types.map((d) => [d.name, d]))
   const base = (t?: IrType) => (t ? resolveTypeAlias(t, decls) : undefined)
@@ -467,7 +467,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
       requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context, context.recordReads)), ...requires],
       body: inferCounterBounds(body.map(finalize), new Set([...vars.keys(), ...constants.keys(), ...available.keys()])),
-      ensures: postconditions(withSlotObligations(await mapAsync(fn.ensures, expression))),
+      ...insertPostconditionChecks(fn, await mapAsync(fn.ensures, expression), (e) => postconditions(withSlotObligations([e]))),
       decreases: await mapAsync(fn.decreases, measure),
       ...(bodyValue ? { bodyExpr: finalizeValue(bodyValue) } : {}),
     }

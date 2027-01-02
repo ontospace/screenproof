@@ -54,12 +54,16 @@ export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[
     })
     // A single forwarding call benefits from its caller's exact arguments.
     // Summaries are useful when subsequent frames depend on earlier ones.
+    // Inlined loops retain their exact incoming alias metadata, including
+    // fresh reference IDs from earlier allocations on the same path.
+    let throughLoop = false
     const direct: string[] = []
     if (modular && stage.length === 1)
       visitStatements(stage[0]!.body, (stmt) => {
+        if (stmt.kind === "while") throughLoop = true
         if (stmt.kind === "block" && stmt.frame) direct.push(stmt.frame.callee)
       })
-    const summarize = direct.length > 1 && direct.some((name) => frames.get(name)?.expandedCalls?.some((key) => frames.get(key)?.expandedCalls?.length))
+    const summarize = !throughLoop && direct.length > 1 && direct.some((name) => frames.get(name)?.expandedCalls?.some((key) => frames.get(key)?.expandedCalls?.length))
     const batches = await check({ ...mod, functions, ...(summarize ? { proofFrames: new Map(frames) } : {}) }, current, opts)
     results.push(...batches)
     for (const batch of batches) {

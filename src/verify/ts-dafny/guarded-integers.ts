@@ -1,4 +1,5 @@
 import { rootId, verifyNativeBatches, type NativeBatch } from "./native-batch"
+import { checkSignedRefutation } from "./checked-refutation"
 import { createOrderCompiler } from "./order-module"
 import { verifyScheduled } from "./proof-schedule"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
@@ -42,7 +43,6 @@ export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFun
 }
 
 const signedCandidate = (fn: IrFunction): boolean => {
-  if (!fn.ensuresText?.length) return false
   let sameValue = false
   let safe = false
   let indexed = false
@@ -50,6 +50,9 @@ const signedCandidate = (fn: IrFunction): boolean => {
   visitStatements(fn.body, (s) => {
     if (s.kind === "while" && s.invariants.length) inductive = true
   })
+  // An invariant is a proof obligation even on a helper with no ensures.
+  // Apply the exact same checked conversions on entry and on every edge.
+  if (!inductive && !fn.ensuresText?.length) return false
   for (const part of functionExpressions(fn)) {
     visitDistinctExpressions(part, (e) => {
       if (e.kind === "call" && e.name === "JsSameValue") sameValue = true
@@ -92,6 +95,14 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
 // the Float64 path. Recheck the smaller closure to obtain its own receipt.
 // Partial member results only schedule work, never certify a root.
 const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[], opts: TsDafnyVerifyOptions, covered: Set<string>): Promise<readonly NativeBatch[]> => {
+  if (candidates.length === 1) {
+    const root = candidates[0]!
+    const refuted = await checkSignedRefutation(mod, root, opts)
+    if (refuted) {
+      covered.add(rootId(root))
+      return [refuted]
+    }
+  }
   const batches = await verifyNativeBatches(mod, candidates, opts)
   // An abstract countermodel alone proves nothing about the source. A
   // confirmed concrete execution of that very member refutes its contract

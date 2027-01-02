@@ -1,5 +1,7 @@
 // Keep JavaScript identity separate from Dafny value equality.
 import { mapAsync } from "../../lang/ts/async"
+import { loopObservers, loopRecordFrames } from "./reference-loop-frames"
+import { insertPostconditionChecks } from "./postcondition-map"
 import { childrenOf } from "./ir-children"
 import type { ExprLowerCtx } from "./lower-expr"
 import { modelTypeRefinements } from "./lower-type-refinements"
@@ -414,13 +416,13 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
             const allocationFloor = loopAllocations ? allocationId(allocationCounter) : undefined
             const written = new Set([...collectAssignments(body), ...collectAssignments(step ?? [])].map((write) => write.target))
             const writtenVar = (expr: IrExpr) => expr.kind === "var" && written.has(expr.name)
-            // Dafny retains the state of locals outside the loop's write set.
-            // A stable shadow can still need a freshness relation when the
-            // loop reserves new IDs. Only an unchanged entry view has no
-            // dynamic IDs anywhere in its metadata.
+            // Only an unchanged entry shadow is guaranteed to contain no
+            // dynamic IDs. Other live views need freshness across allocations.
             const reservesIds = written.has(allocationCounter)
+            const observed = loopObservers([...body, ...(step ?? [])])
             const tracked = [...scope.refs.values()].filter((ref) => {
               if (writtenVar(ref.value) || writtenVar(ref.metadata) || (ref.ready && written.has(ref.ready))) return true
+              if (ref.value.kind === "var" && deadView(s, ref.value.name) && !observed(ref)) return false
               const entryView = (entryPristine && ref.origin === "entry") || (ref.metadata.kind === "var" && immutableEntryShadows.has(ref.metadata.name))
               return reservesIds && !entryView
             })
@@ -438,6 +440,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
                 }
               }
             }
+            if (fn.expandedCalls?.length) loopRecordFrames([...body, ...(step ?? [])], scope.refs.values(), fresh, result, shapeInvariants)
             const loweredInvariants = [...shapeInvariants, ...invariants]
             if (sites.length) loopTags.push({ sites, invariants: loweredInvariants, afterShape: shapeInvariants.length })
             result.push({ ...s, cond, invariants: loweredInvariants, decreases, body, ...(step ? { step } : {}) })
@@ -471,7 +474,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
     }
   }
   if (resultShape) outputTypes.set(resultIdentity, resultShape.metadata)
-  const ensures = loweredEnsures.flatMap((expr) => [...referenceDefinedness(expr, (part) => ex.typeOf(part, outputScope), ex.resolve), expr])
+  const checks = (expr: IrExpr) => [...referenceDefinedness(expr, (part) => ex.typeOf(part, outputScope), ex.resolve), expr]
   const { bodyExpr: _bodyExpr, ...original } = fn
   const voidResult = fn.returnType.kind === "prim" && fn.returnType.name === "unit"
   const input = trackKeyOrder && !observesReferenceIdentity && entryPristine ? { mapValueReads: ex.mapValueReads, orderReads: ex.orderReads } : true
@@ -482,7 +485,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
       params: [...fn.params, ...extraParams],
       // Unobserved aliases are arbitrary, retaining every concrete input.
       requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
-      ensures: [...preservedSnapshots(frames, loweredBody), ...ensures],
+      ...insertPostconditionChecks(fn, loweredEnsures, checks, preservedSnapshots(frames, loweredBody)),
       decreases,
       body: [...(loopAllocations ? [local(allocationCounter, intType, integer(-2), true)] : []), ...bodyPrelude, ...loweredBody, ...(voidResult ? postAssignments : [])],
       hasReferenceModel: true,
