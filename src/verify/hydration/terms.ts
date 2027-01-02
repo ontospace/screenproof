@@ -206,7 +206,34 @@ export const encode = (term: Term): string => {
   }
 }
 
-export const equalTerms = (a: Term, b: Term): boolean => a === b || (a.sort === b.sort && encode(a) === encode(b))
+// Compare lowered expressions without expanding shared subterms into
+// SMT text. A render loop can share the prior guard on both sides of a
+// conditional, so unfolding it just to compare two guards is exponential.
+export const equalTerms = (a: Term, b: Term): boolean => {
+  if (a === b) return true
+  if (a.kind !== b.kind || a.sort !== b.sort) return false
+  const seen = new Map<Operation, Set<Operation>>()
+  const pairs: [Term, Term][] = [[a, b]]
+  while (pairs.length) {
+    const [left, right] = pairs.pop()!
+    if (left === right) continue
+    if (left.sort !== right.sort) return false
+    if (left.kind === "constant") {
+      if (right.kind !== "constant" || !Object.is(left.value, right.value)) return false
+    } else if (left.kind === "variable") {
+      // Variable IDs are local to a Terms instance. Two independent
+      // executions may both allocate v0 for different source inputs.
+      return false
+    } else {
+      if (right.kind !== "operation" || left.code !== right.code || left.args.length !== right.args.length) return false
+      const prior = seen.get(left)
+      if (prior?.has(right)) continue
+      seen.set(left, (prior ?? new Set()).add(right))
+      for (let i = left.args.length - 1; i >= 0; i--) pairs.push([left.args[i]!, right.args[i]!])
+    }
+  }
+  return true
+}
 
 export const collectTerms = (roots: readonly Term[]): { readonly variables: readonly Variable[]; readonly operations: readonly Operation[] } => {
   const visited = new Set<Term>()
