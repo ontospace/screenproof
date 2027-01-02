@@ -1,7 +1,10 @@
+import type { CalcFor_DimensionPercentageFor_LengthValue, CalcFor_Length, DimensionPercentageFor_LengthValue } from "lightningcss"
+import { typedValue } from "../../lang/css/declaration"
+import { authoredNumbers, typedNumbers, type AuthoredNumbers } from "../../lang/css/math"
 import { lAdd, lConst, linearConstraint, lScale, lSub, lVar, normalizeExactExpr, type LinearConstraint, type LinearExpr } from "../../check/layout/constraints"
 import { cssExactNumber } from "./scalar"
 import { cssWide, invalid, unknown, unset, valueOf, type Reading } from "./cascade"
-import { cssText, isIdent, isSymbol, matchingEnd, splitCss, trimCss, type CssToken } from "./syntax"
+import { cssText, isIdent, type CssToken } from "./syntax"
 
 export interface LengthPiece {
   readonly expression: LinearExpr
@@ -33,9 +36,6 @@ const paired = (first: CssLength, second: CssLength, combine: (a: LengthPiece, b
 export const addLengths = (a: CssLength, b: CssLength): CssLength | undefined =>
   paired(a, b, (left, right) => [{ expression: lAdd(left.expression, right.expression), constraints: [...left.constraints, ...right.constraints] }])
 
-const subtractLengths = (a: CssLength, b: CssLength): CssLength | undefined =>
-  paired(a, b, (left, right) => [{ expression: lSub(left.expression, right.expression), constraints: [...left.constraints, ...right.constraints] }])
-
 export const boundLength = (first: CssLength, second: CssLength, mode: "min" | "max"): CssLength | undefined =>
   paired(first, second, (a, b) => {
     const { expression: aa } = a
@@ -52,71 +52,81 @@ export const boundLength = (first: CssLength, second: CssLength, mode: "min" | "
     ]
   })
 
-const readDimension = (tokens: readonly CssToken[], axis: "vw" | "vh", allowPercent: boolean, refs: LengthReferences): CssLength | undefined => {
-  const first = tokens[0]
-  const second = tokens[1]
-  if (first?.kind !== "number") return undefined
-  if (tokens.length === 1 && Number(first.value) === 0) return px(0)
-  if (tokens.length !== 2 || second?.gap === true) return undefined
-  if (isIdent(second, "px")) {
-    const magnitude = lengthNumber(first.value, 0)
+const scaledUnit = (lexeme: string, unit: string, axis: "vw" | "vh", allowPercent: boolean, refs: LengthReferences): CssLength | undefined => {
+  if (unit === "px") {
+    const magnitude = lengthNumber(lexeme, 0)
     return magnitude === undefined ? undefined : px(magnitude)
   }
-  const unit = second?.kind === "ident" ? second.value.toLowerCase() : undefined
-  if (unit === "em" || unit === "rem" || unit === "ch") {
-    const basis = refs[unit]
-    const factor = lengthNumber(first.value, 0)
-    return basis === undefined || factor === undefined ? undefined : [{ expression: lScale(factor, basis), constraints: [] }]
-  }
-  const reference = unit === "vw" || unit === "vh" ? (refs[unit] ?? lVar(unit)) : isSymbol(second, "%") && allowPercent ? (refs.percent ?? lVar(axis)) : undefined
-  const factor = lengthNumber(first.value, -2)
-  return reference === undefined || factor === undefined ? undefined : [{ expression: lScale(factor, reference), constraints: [] }]
+  const relative = unit === "em" || unit === "rem" || unit === "ch"
+  const basis = relative ? refs[unit] : unit === "vw" || unit === "vh" ? (refs[unit] ?? lVar(unit)) : unit === "%" && allowPercent ? (refs.percent ?? lVar(axis)) : undefined
+  const factor = lengthNumber(lexeme, relative ? 0 : -2)
+  return basis === undefined || factor === undefined ? undefined : [{ expression: lScale(factor, basis), constraints: [] }]
 }
 
-const parseCalc = (raw: readonly CssToken[], axis: "vw" | "vh", allowPercent: boolean, depth: number, refs: LengthReferences): CssLength | undefined => {
-  const tokens = trimCss(raw)
-  if (depth > 18 || tokens.length === 0 || tokens.length > 1024) return undefined
-  let start = 0
-  let last: CssLength | undefined
-  let operator: string | undefined
-  for (let i = 0; i <= tokens.length; i += 1) {
-    if (isSymbol(tokens[i], "(")) {
-      const end = matchingEnd(tokens, i)
-      if (end < 0) return undefined
-      i = end
-      continue
+/** One number token and its unit already carry the exact authored decimal. */
+const readDimension = (tokens: readonly CssToken[], axis: "vw" | "vh", allowPercent: boolean, refs: LengthReferences): CssLength | undefined => {
+  const [first, second] = tokens
+  if (first?.kind !== "number") return undefined
+  if (tokens.length === 1 && Number(first.value) === 0) return px(0)
+  return tokens.length !== 2 || second?.gap === true || second === undefined ? undefined : scaledUnit(first.value, second.value.toLowerCase(), axis, allowPercent, refs)
+}
+
+type TypedLength = DimensionPercentageFor_LengthValue
+type TypedMath = CalcFor_DimensionPercentageFor_LengthValue | CalcFor_Length
+
+export interface LengthContext {
+  readonly axis: "vw" | "vh"
+  readonly allowPercent: boolean
+  readonly refs: LengthReferences
+  readonly numbers: AuthoredNumbers
+}
+
+const typedDimension = (value: number, unit: string, { axis, allowPercent, refs, numbers }: LengthContext): CssLength | undefined => {
+  const lexeme = numbers.decimal(value, unit)
+  return lexeme === undefined ? undefined : scaledUnit(lexeme, unit, axis, allowPercent, refs)
+}
+
+const typedMath = (math: TypedMath, context: LengthContext): CssLength | undefined => {
+  const fold = (items: readonly TypedMath[], combine: (a: CssLength, b: CssLength) => CssLength | undefined): CssLength | undefined => {
+    const [first, ...rest] = items.map((item) => typedMath(item, context))
+    return rest.reduce((sum, item) => (sum === undefined || item === undefined ? undefined : combine(sum, item)), first)
+  }
+  switch (math.type) {
+    case "value":
+      return "type" in math.value ? typedLength(math.value as TypedLength, context) : undefined
+    case "sum":
+      return fold(math.value, addLengths)
+    case "product": {
+      const lexeme = context.numbers.decimal(math.value[0], "")
+      const factor = lexeme === undefined ? undefined : lengthNumber(lexeme, 0)
+      const operand = typedMath(math.value[1], context)
+      return factor === undefined ? undefined : operand?.map((piece) => ({ ...piece, expression: lScale(factor, piece.expression) }))
     }
-    if (i !== tokens.length && !(tokens[i - 1]?.kind === "space" && tokens[i + 1]?.kind === "space" && (isSymbol(tokens[i], "+") || isSymbol(tokens[i], "-")))) continue
-    const piece = readLength(trimCss(tokens.slice(start, i)), axis, allowPercent, depth + 1, refs)
-    if (piece === undefined) return undefined
-    last = last === undefined ? piece : operator === "+" ? addLengths(last, piece) : subtractLengths(last, piece)
-    if (last === undefined) return undefined
-    operator = tokens[i]?.value
-    start = i + 1
+    case "function": {
+      const call = math.value
+      if (call.type === "calc") return typedMath(call.value, context)
+      if (call.type === "min" || call.type === "max") return fold(call.value, (a, b) => boundLength(a, b, call.type as "min" | "max"))
+      if (call.type !== "clamp") return undefined
+      const [low, center, high] = call.value.map((item) => typedMath(item, context))
+      const capped = center === undefined || high === undefined ? undefined : boundLength(center, high, "min")
+      return low === undefined || capped === undefined ? undefined : boundLength(low, capped, "max")
+    }
+    default:
+      return undefined
   }
-  return last
 }
 
-const readLength = (tokens: readonly CssToken[], axis: "vw" | "vh", allowPercent: boolean, depth: number, refs: LengthReferences): CssLength | undefined => {
+/** Lower a typed length or percentage with the exact numbers of its component values. */
+export const typedLength = (length: TypedLength, context: LengthContext): CssLength | undefined => {
+  if (length.type === "dimension") return length.value.value === 0 ? px(0) : typedDimension(length.value.value, length.value.unit, context)
+  return length.type === "percentage" ? typedDimension(length.value, "%", context) : typedMath(length.value, context)
+}
+
+const readLength = (tokens: readonly CssToken[], axis: "vw" | "vh", allowPercent: boolean, refs: LengthReferences): CssLength | undefined => {
   const dimension = readDimension(tokens, axis, allowPercent, refs)
-  if (dimension !== undefined) return dimension
-  if (depth > 18 || tokens.length > 1024) return undefined
-  if (isSymbol(tokens[0], "(") && matchingEnd(tokens, 0) === tokens.length - 1) return parseCalc(tokens.slice(1, -1), axis, allowPercent, depth + 1, refs)
-  const first = tokens[0]
-  if (first?.kind !== "ident" || !isSymbol(tokens[1], "(") || matchingEnd(tokens, 1) !== tokens.length - 1) return undefined
-  const name = first.value.toLowerCase()
-  const inside = tokens.slice(2, -1)
-  if (name === "calc") return parseCalc(inside, axis, allowPercent, depth + 1, refs)
-  if (name !== "min" && name !== "max" && name !== "clamp") return undefined
-  const args = splitCss(inside, (token) => isSymbol(token, ",")).map((entry) => parseCalc(entry, axis, allowPercent, depth + 1, refs))
-  const firstArg = args[0]
-  if (args.some((item) => item === undefined) || firstArg === undefined) return undefined
-  if (name === "clamp") {
-    if (args.length !== 3) return undefined
-    const maxOperand = boundLength(args[1]!, args[2]!, "min")
-    return maxOperand === undefined ? undefined : boundLength(firstArg, maxOperand, "max")
-  }
-  return args.slice(1).reduce<CssLength | undefined>((acc, next) => (acc === undefined ? undefined : boundLength(acc, next!, name)), firstArg)
+  if (dimension !== undefined || tokens.length > 1024 || tokens[0]?.kind !== "ident") return dimension
+  const typed = typedValue("margin-left", cssText(tokens))
+  return typed?.type === "length-percentage" ? typedLength(typed.value, { axis, allowPercent, refs, numbers: authoredNumbers(tokens, typedNumbers(typed.value)) }) : undefined
 }
 
 export const cssLength = (tokens: readonly CssToken[], axis: "vw" | "vh", allowPercent: boolean, nonnegative = false, refs: LengthReferences = {}): Reading<Measure> => {
@@ -124,7 +134,7 @@ export const cssLength = (tokens: readonly CssToken[], axis: "vw" | "vh", allowP
   if (wide === "initial" || wide === "unset") return unset
   if (wide !== undefined) return unknown(`length '${wide}' needs the effective parent or origin value`)
   if (tokens.length === 1 && isIdent(tokens[0], "auto")) return valueOf("auto")
-  const length = readLength(tokens, axis, allowPercent, 0, refs)
+  const length = readLength(tokens, axis, allowPercent, refs)
   if (length !== undefined) {
     if (!nonnegative) return valueOf(length)
     if (tokens[0]?.kind === "number" && Number(tokens[0].value) < 0) return invalid

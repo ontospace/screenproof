@@ -1,5 +1,6 @@
+import { filterAsync, mapAsync, someAsync } from "../../../lang/ts/async"
 import { performance } from "node:perf_hooks"
-import type { FunctionLikeDeclaration, SourceFile, Type } from "typescript"
+import type { FunctionLikeDeclaration, SourceFile, Type } from "../../../lang/ts"
 import type { CssSource } from "../../../extract/css/syntax"
 import type { DomRule, Incomplete, Projection } from "./model"
 import type { SourceBatch } from "../../../standard/define"
@@ -26,7 +27,7 @@ interface Scenario {
   readonly alias?: boolean
 }
 
-const scenarios = (model: ProjectModel, plan: DomPlan, enabled: ReadonlySet<string>): Scenario[] => {
+const scenarios = async (model: ProjectModel, plan: DomPlan, enabled: ReadonlySet<string>): Promise<Scenario[]> => {
   const { ts } = model.program
   const result: Scenario[] = [{ id: "script entry", bounded: false }]
   const seen = new Set<FunctionLikeDeclaration>()
@@ -46,15 +47,15 @@ const scenarios = (model: ProjectModel, plan: DomPlan, enabled: ReadonlySet<stri
             ? (owner.declarationList.declarations[0]?.name.getText(sf) ?? "component")
             : "default"
       if (plan.jsx && nodeRules.has(FIXED)) {
-        const choices = propsVariants(model, node)
+        const choices = await propsVariants(model, node)
         for (const [index, props] of choices.rows.entries())
           result.push({ id: `mount ${name}:${index}`, mount: node, bounded: node.parameters.length > 0, props, propsExceeded: choices.exceeded })
       }
-      if (enabled.has(LIVE) && nodeRules.has(LIVE) && node.parameters.some((param) => isDomParameter(model, param.type))) {
+      if (enabled.has(LIVE) && nodeRules.has(LIVE) && (await someAsync(node.parameters, async (param) => await isDomParameter(model, param.type)))) {
         for (const count of [0, 1, 2, 3, 4, 5, 6]) {
           result.push({ id: `call ${name} with ${count} children`, run: node, count, bounded: true, booleanCase: false })
           if (node.parameters.length > 1) result.push({ id: `call ${name} with ${count} children and true`, run: node, count, bounded: true, booleanCase: true })
-          if (node.parameters.filter((param) => isDomParameter(model, param.type)).length > 1)
+          if ((await filterAsync(node.parameters, async (param) => await isDomParameter(model, param.type))).length > 1)
             result.push({ id: `call ${name} with ${count} children and aliased receivers`, run: node, count, bounded: true, alias: true })
         }
       }
@@ -65,7 +66,7 @@ const scenarios = (model: ProjectModel, plan: DomPlan, enabled: ReadonlySet<stri
 
 const exportOwner = (model: ProjectModel, fn: FunctionLikeDeclaration): SourceFile["statements"][number] | undefined => {
   const { ts } = model.program
-  let node: import("typescript").Node = fn
+  let node: import("../../../lang/ts").Node = fn
   while (node.parent !== undefined && !ts.isSourceFile(node.parent)) {
     if (ts.isBlock(node.parent) || ts.isArrowFunction(node.parent) || ts.isFunctionExpression(node.parent)) return undefined
     node = node.parent
@@ -75,35 +76,35 @@ const exportOwner = (model: ProjectModel, fn: FunctionLikeDeclaration): SourceFi
   return ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((item) => item.kind === ts.SyntaxKind.ExportKeyword) ? node : undefined
 }
 
-const isDomParameter = (model: ProjectModel, value: import("typescript").TypeNode | undefined): boolean => {
+const isDomParameter = async (model: ProjectModel, value: import("../../../lang/ts").TypeNode | undefined): Promise<boolean> => {
   const { ts } = model.program
   if (value === undefined || !ts.isTypeReferenceNode(value) || !ts.isIdentifier(value.typeName)) return false
   const name = value.typeName.text
-  return (name === "Element" || /^HTML[A-Z][a-zA-Z]*Element$/.test(name) || name === "HTMLElement") && model.program.symbolOf(value.typeName)?.declarations === undefined
+  return (name === "Element" || /^HTML[A-Z][a-zA-Z]*Element$/.test(name) || name === "HTMLElement") && (await model.program.symbolOf(value.typeName))?.declarations === undefined
 }
 
-const literalDomain = (model: ProjectModel, t: Type): Value[] | undefined => {
+const literalDomain = async (model: ProjectModel, t: Type): Promise<Value[] | undefined> => {
   const flags = model.program.ts.TypeFlags
   if (t.isUnion()) {
-    const alternatives = t.types.map((item) => literalDomain(model, item))
+    const alternatives = await mapAsync(t.types, async (item) => await literalDomain(model, item))
     return alternatives.every((item) => item !== undefined) ? alternatives.flatMap((item) => item!) : undefined
   }
   if (t.isStringLiteral() || t.isNumberLiteral()) return [t.value]
   if (t.flags & flags.Boolean) return [false, true]
-  if (t.flags & flags.BooleanLiteral) return [model.program.checker.typeToString(t) === "true"]
+  if (t.flags & flags.BooleanLiteral) return [(await model.program.checker.typeToString(t)) === "true"]
   if (t.flags & flags.Null) return [null]
   if (t.flags & (flags.Undefined | flags.Void)) return [undefined]
   return undefined
 }
 
-const propsVariants = (model: ProjectModel, fn: FunctionLikeDeclaration): { rows: (readonly (readonly [string, Value])[])[]; exceeded: boolean } => {
+const propsVariants = async (model: ProjectModel, fn: FunctionLikeDeclaration): Promise<{ rows: (readonly (readonly [string, Value])[])[]; exceeded: boolean }> => {
   const parameter = fn.parameters[0]
   if (parameter === undefined) return { rows: [[]], exceeded: false }
   let rows: (readonly (readonly [string, Value])[])[] = [[]]
   let exceeded = false
-  for (const property of model.program.checker.getTypeAtLocation(parameter).getProperties()) {
-    const type = model.program.checker.getTypeOfSymbolAtLocation(property, parameter)
-    const finite = literalDomain(model, type)
+  for (const property of await (await model.program.checker.getTypeAtLocation(parameter)).getProperties()) {
+    const type = await model.program.checker.getTypeOfSymbolAtLocation(property, parameter)
+    const finite = await literalDomain(model, type)
     const domain = finite ?? [new UnknownValue(`React input '${property.name}' does not have a finite modeled value domain.`)]
     if (rows.length * domain.length > 32) exceeded = true
     rows = rows.flatMap((values) => domain.map((value) => [...values, [property.name, value] as const])).slice(0, 32)
@@ -127,19 +128,19 @@ const elementTags: Readonly<Record<string, string>> = {
   HTMLUListElement: "ul",
 }
 
-const applyScenario = (vm: DomVm, scenario: Scenario): void => {
-  for (const path of vm.plan.scripts) vm.load(path, true)
+const applyScenario = async (vm: DomVm, scenario: Scenario): Promise<void> => {
+  for (const path of vm.plan.scripts) await vm.load(path, true)
   if (scenario.mount !== undefined) {
     const fn = scenario.mount
-    const value = vm.invoke(vm.closure(fn), fn.parameters.length === 0 ? [] : [new RecordValue(new Map(scenario.props))], vm.site(fn))
+    const value = await vm.invoke(await vm.closure(fn), fn.parameters.length === 0 ? [] : [new RecordValue(new Map(scenario.props))], vm.site(fn))
     mount(vm, vm.tree.body, value, vm.site(fn))
   }
   if (scenario.run !== undefined) {
     const fn = scenario.run
     const site = vm.site(fn)
     let shared: DomNode | undefined
-    const args = fn.parameters.map((parameter): Value => {
-      if (isDomParameter(vm.model, parameter.type)) {
+    const args = await mapAsync(fn.parameters, async (parameter): Promise<Value> => {
+      if (await isDomParameter(vm.model, parameter.type)) {
         const tag = elementTags[parameter.type!.getText()] ?? "div"
         if (scenario.alias && shared !== undefined && shared.tag === tag) return shared
         const owner = vm.tree.make(tag, site)
@@ -152,25 +153,25 @@ const applyScenario = (vm: DomVm, scenario: Scenario): void => {
         }
         return owner
       }
-      const type = vm.model.program.checker.getTypeAtLocation(parameter)
+      const type = await vm.model.program.checker.getTypeAtLocation(parameter)
       if ((type.flags & (vm.ts.TypeFlags.Boolean | vm.ts.TypeFlags.BooleanLiteral)) !== 0) return scenario.booleanCase ?? false
       return parameter.initializer !== undefined ? undefined : new UnknownValue("An entry parameter lacks a supported finite value domain.")
     })
-    vm.invoke(vm.closure(fn), args, site)
+    await vm.invoke(await vm.closure(fn), args, site)
   }
 }
 
-const execute = (vm: DomVm, scenario: Scenario, click?: DomNode["id"]): string | undefined => {
+const execute = async (vm: DomVm, scenario: Scenario, click?: DomNode["id"]): Promise<string | undefined> => {
   try {
-    applyScenario(vm, scenario)
-    vm.events.dispatch(new DomEvent("DOMContentLoaded", vm.tree.document, true, false, false))
-    vm.schedule.run()
+    await applyScenario(vm, scenario)
+    await vm.events.dispatch(new DomEvent("DOMContentLoaded", vm.tree.document, true, false, false))
+    await vm.schedule.run()
     const failedEntry = vm.entryPromises.find((entry) => entry.status === "rejected")
     if (failedEntry !== undefined) throw new JsError(failedEntry.value)
     const clicked = click === undefined ? undefined : vm.tree.nodes.get(click)
     if (clicked !== undefined) {
-      vm.events.dispatch(new DomEvent("click", clicked, true, true, true))
-      vm.schedule.run()
+      await vm.events.dispatch(new DomEvent("click", clicked, true, true, true))
+      await vm.schedule.run()
     }
     return undefined
   } catch (error) {
@@ -193,7 +194,7 @@ const variants = (replay: readonly number[], decisions: readonly number[]): numb
     return Array.from({ length: count }, (_, next) => [...prefix, next]).filter((next) => next.at(-1) !== (replay[index] ?? 0))
   })
 
-export const exploreDom = (ctx: SourceBatch, model: ProjectModel, plan: DomPlan, rules: ReadonlySet<DomRule>, allCss: readonly CssSource[]): Exploration => {
+export const exploreDom = async (ctx: SourceBatch, model: ProjectModel, plan: DomPlan, rules: ReadonlySet<DomRule>, allCss: readonly CssSource[]): Promise<Exploration> => {
   const rows: Projection[] = []
   const issues: Incomplete[] = []
   const timed: WaitResult[] = []
@@ -216,7 +217,7 @@ export const exploreDom = (ctx: SourceBatch, model: ProjectModel, plan: DomPlan,
     return { rows, issues, timed }
   }
   const media = styles.media.environments.filter((environment) => environment.width.hi > 0 && environment.height.hi > 0)
-  const scenariosToRun = scenarios(model, plan, rules)
+  const scenariosToRun = await scenarios(model, plan, rules)
   if (scenariosToRun.some((scenario) => scenario.propsExceeded)) note("Finite component prop combinations exceeded the configured projection bound.")
   if (scenariosToRun.length * media.length > cap) {
     note("The interaction scenarios exceed the configured state bound.")
@@ -247,7 +248,7 @@ export const exploreDom = (ctx: SourceBatch, model: ProjectModel, plan: DomPlan,
           break
         }
         const vm = new DomVm(model, plan, styles, env, { ...data, choices: decisions, referenceRetarget: false })
-        const failure = execute(vm, scenario)
+        const failure = await execute(vm, scenario)
         if (failure !== undefined) note(failure)
         if (motion) timed.push(...vm.schedule.results(`${plan.path}:${scenario.id}:${variant}`, failure))
         choices.push(...variants(decisions, vm.schedule.encounteredChoices))
@@ -271,14 +272,14 @@ export const exploreDom = (ctx: SourceBatch, model: ProjectModel, plan: DomPlan,
         }
         inspect(vm)
         if (scenario.run === undefined) {
-          const compareReplay = (actual: DomVm, click?: number): void => {
+          const compareReplay = async (actual: DomVm, click?: number): Promise<void> => {
             if (!rules.has(SHADOW) || actual.events.documentDeliveries.length === 0) return
             const reference = new DomVm(model, plan, styles, env, { ...data, choices: decisions, referenceRetarget: true })
-            const reason = execute(reference, scenario, click)
+            const reason = await execute(reference, scenario, click)
             if (reason !== undefined) note(reason, new Set([SHADOW]))
             else inspectRetargeting(actual.events.documentDeliveries, reference.events.documentDeliveries, rows, issues)
           }
-          compareReplay(vm)
+          await compareReplay(vm)
           const clickListeners = vm.events.listeners.filter((item) => !item.removed && item.event === "click")
           if (clickListeners.length > 0) {
             const nonInteractive = new Set(["style", "script", "head", "meta", "link", "title"])
@@ -291,12 +292,12 @@ export const exploreDom = (ctx: SourceBatch, model: ProjectModel, plan: DomPlan,
                 break
               }
               const actual = new DomVm(model, plan, styles, env, { ...data, choices: decisions, referenceRetarget: false })
-              const reason = execute(actual, scenario, node.id)
+              const reason = await execute(actual, scenario, node.id)
               if (reason !== undefined) note(reason)
               if (motion) timed.push(...actual.schedule.results(`${plan.path}:${scenario.id}:${variant}:click-${node.id}`, reason))
               choices.push(...variants(decisions, actual.schedule.encounteredChoices))
               inspect(actual)
-              if (reason === undefined) compareReplay(actual, node.id)
+              if (reason === undefined) await compareReplay(actual, node.id)
             }
           }
         }

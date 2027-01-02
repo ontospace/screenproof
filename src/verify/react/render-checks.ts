@@ -80,13 +80,13 @@ export const checkHooks = (rt: Runtime, evidence: ReactEvidence, paths: readonly
   }
 }
 
-export const checkRefs = (rt: Runtime, evidence: ReactEvidence, path: RenderPath & { readonly args: readonly Value[] }): void => {
+export const checkRefs = async (rt: Runtime, evidence: ReactEvidence, path: RenderPath & { readonly args: readonly Value[] }): Promise<void> => {
   if (path.state.refs.length === 0) return
   evidence.checked(REF_RULE, path.state.refs.length)
   if (path.state.refWrites.length === 0) return
   const s = fork(path.state)
   s.updates = []
-  for (const rerender of render(rt, s, path.args)) {
+  for (const rerender of await render(rt, s, path.args)) {
     if (rerender.kind !== "done") {
       evidence.incomplete(REF_RULE, "repeated render failed to complete")
       continue
@@ -94,7 +94,7 @@ export const checkRefs = (rt: Runtime, evidence: ReactEvidence, path: RenderPath
     evidence.gaps([rerender.state], [REF_RULE])
     for (const write of rerender.state.refWrites) {
       if (knownSame(write.before, write.after) === true) continue
-      if (privateSnapshot(rt, rerender.state, write.id, write.before, write.after)) continue
+      if (await privateSnapshot(rt, rerender.state, write.id, write.before, write.after)) continue
       const changed = { test: calc("same", write.before, write.after), positive: false }
       const witness = findPathWitness(rerender.state.choices.values(), [changed])
       if (witness === undefined || hasOpaque(write.before) || hasOpaque(write.after)) {
@@ -116,13 +116,15 @@ export const checkRefs = (rt: Runtime, evidence: ReactEvidence, path: RenderPath
   }
 }
 
-export const checkSnapshots = (rt: Runtime, evidence: ReactEvidence, path: RenderPath): void => {
+export const checkSnapshots = async (rt: Runtime, evidence: ReactEvidence, path: RenderPath): Promise<void> => {
   for (const store of path.state.stores) {
     evidence.checked(STORE_RULE)
     const state = fork(path.state)
     state.phase = "snapshot"
-    const pairs = chain(invoke(rt, state, rt.global, store.node, store.read, []), (a, first) =>
-      chain(invoke(rt, a, rt.global, store.node, store.read, []), (b, second) => [{ kind: "done", state: b, value: [first, second] as const }])
+    const pairs = await chain(
+      await invoke(rt, state, rt.global, store.node, store.read, []),
+      async (a, first) =>
+        await chain(await invoke(rt, a, rt.global, store.node, store.read, []), async (b, second) => [{ kind: "done", state: b, value: [first, second] as const }])
     )
     for (const pair of pairs) {
       const label = store.server ? "getServerSnapshot" : "getSnapshot"
@@ -327,7 +329,7 @@ export const hasMaterializedList = (v: Value | undefined) => v !== undefined && 
 
 // An equal value repeated within a single list is not evidence of movement.
 // Track only identities unique in each of two consecutive mounted outputs.
-const rowsByIdentity = (rt: Runtime, state: RunState, trials: readonly ListTrial[]) => {
+const rowsByIdentity = async (rt: Runtime, state: RunState, trials: readonly ListTrial[]) => {
   const table = new Map<string, { identity: Extract<Value, { kind: "literal" }>; record: boolean; root: Element; index: Value; key: Value } | null>()
   for (const trial of trials) {
     const root = concrete(trial.output)
@@ -335,7 +337,7 @@ const rowsByIdentity = (rt: Runtime, state: RunState, trials: readonly ListTrial
     const key = keyOf(root)
     if (!key) continue
     const item = concrete(trial.item)
-    const identity = item.kind === "heap" ? concrete(readMember(rt, state, item, "id", root.node)) : item
+    const identity = item.kind === "heap" ? concrete(await readMember(rt, state, item, "id", root.node)) : item
     if (identity.kind !== "literal" || identity.value === undefined) continue
     const id = valueKey(identity)
     table.set(id, table.has(id) ? null : { identity, record: item.kind === "heap", root, index: trial.index, key })
@@ -343,7 +345,7 @@ const rowsByIdentity = (rt: Runtime, state: RunState, trials: readonly ListTrial
   return table
 }
 
-export const compareReturnedLists = (rt: Runtime, evidence: ReactEvidence, paths: readonly RenderPath[]): void => {
+export const compareReturnedLists = async (rt: Runtime, evidence: ReactEvidence, paths: readonly RenderPath[]): Promise<void> => {
   const dynamic = new Map<string, MappedRoot[]>()
   for (const path of paths)
     for (const list of materializedLists(path.output)) {
@@ -374,8 +376,8 @@ export const compareReturnedLists = (rt: Runtime, evidence: ReactEvidence, paths
       if (!prior) continue
       const earlierLists = materializedLists(prior).filter((l) => l.site === list.site && l.materialized !== undefined)
       if (earlierLists.length !== 1) continue
-      const first = rowsByIdentity(rt, path.state, earlierLists[0]!.trials)
-      const second = rowsByIdentity(rt, path.state, list.trials)
+      const first = await rowsByIdentity(rt, path.state, earlierLists[0]!.trials)
+      const second = await rowsByIdentity(rt, path.state, list.trials)
       const permutation =
         first.size === earlierLists[0]!.trials.length && second.size === list.trials.length && first.size === second.size && [...first].every(([id, row]) => row && second.get(id))
       for (const [id, now] of second) {
@@ -407,7 +409,7 @@ export const compareReturnedLists = (rt: Runtime, evidence: ReactEvidence, paths
     }
 }
 
-export const eventRuns = (rt: Runtime, path: RenderPath, preservePending = false): readonly Outcome<Value>[] => {
+export const eventRuns = async (rt: Runtime, path: RenderPath, preservePending = false): Promise<readonly Outcome<Value>[]> => {
   const paths: Outcome<Value>[] = []
   for (const { lineage, key } of componentEvents(rt, path.state, path.output)) {
     const element = lineage.at(-1)!.element
@@ -418,14 +420,14 @@ export const eventRuns = (rt: Runtime, path: RenderPath, preservePending = false
     if (!preservePending) state.deferred = []
     state.observed = []
     const pending = state.deferred.length
-    const run = (base: RunState) => dispatchReactEvent(base, lineage, key)
-    const first = run(state)
+    const run = async (base: RunState) => await dispatchReactEvent(base, lineage, key)
+    const first = await run(state)
     paths.push(...first.map((out) => ({ ...out, state: fork(out.state) })))
     // A second asynchronous invocation can capture the same pre-commit render state.
     for (const out of first) {
       if (out.kind !== "done" || out.state.deferred.length === pending) continue
       out.state.trace.push(`two invocations of event handler at ${loc(element.node)} before either async continuation`)
-      paths.push(...run(out.state))
+      paths.push(...(await run(out.state)))
     }
   }
   return paths

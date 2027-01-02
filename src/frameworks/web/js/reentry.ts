@@ -81,10 +81,10 @@ export const persistentSignature = (engine: Engine, state: State, frames: readon
 
 export interface ReentryProgram {
   readonly environments: readonly Env[]
-  readonly call: (state: State) => readonly State[]
+  readonly call: (state: State) => Promise<readonly State[]>
   readonly incomplete: (reason: string) => void
 }
-export const exploreReentry = (engine: Engine, program: ReentryProgram, caller: Frame, inputs: readonly State[]): void => {
+export const exploreReentry = async (engine: Engine, program: ReentryProgram, caller: Frame, inputs: readonly State[]): Promise<void> => {
   const seen = new Set<string>()
   const unconditional = new Set<string>()
   const pending: State[] = []
@@ -117,6 +117,6 @@ export const exploreReentry = (engine: Engine, program: ReentryProgram, caller: 
       return
     }
     engine.model.resetSteps()
-    for (const next of program.call(engine.turn(pending[i]!, caller))) enqueue(next)
+    for (const next of await program.call(engine.turn(pending[i]!, caller))) enqueue(next)
   }
 }

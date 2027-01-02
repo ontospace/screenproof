@@ -4,7 +4,7 @@ import { createVcCache } from "../src/verify/cache"
 
 const division = "ts/div-by-zero"
 const bounds = "ts/bounds-out-of-range"
-const run = (cases: Record<string, string>, codes: readonly AutoProofRuleId[] = [division, bounds], opts: AutoProofOptions = {}) =>
+const run = async (cases: Record<string, string>, codes: readonly AutoProofRuleId[] = [division, bounds], opts: AutoProofOptions = {}) =>
   runAutoProofs(
     Object.entries(cases).map(([path, code]) => ({ path: `src/${path}.ts`, code })),
     { cache: createVcCache({ maxMemoryEntries: 128 }), enabledRuleIds: new Set(codes), smtTimeoutMs: 3000, ...opts }

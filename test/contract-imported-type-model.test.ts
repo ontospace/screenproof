@@ -3,7 +3,8 @@ import { loadTypeScript } from "../src/verify/ast-utils"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
-const verify = (code: string, files: ReadonlyMap<string, string>) => verifyTsModuleWithBayleaf(code, { ts, filePath: "src/main.ts", files, timeoutMs: 15_000, backend: "native" })
+const verify = async (code: string, files: ReadonlyMap<string, string>) =>
+  verifyTsModuleWithBayleaf(code, { ts, filePath: "src/main.ts", files, timeoutMs: 15_000, backend: "native" })
 
 const model = String.raw`
 import type { Shape as External } from "model-package"

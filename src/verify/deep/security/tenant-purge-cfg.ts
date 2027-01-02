@@ -1,5 +1,6 @@
 // Real boundary CFG-to-SMT2 lowering and Z3 model witness extraction for tenant-purge state cells.
-import type tsModule from "typescript"
+import { readSmtModel, smtScalarText } from "../../smt-output"
+import type * as tsModule from "../../../lang/ts"
 import { lineOf } from "../../ast-utils"
 import { findResetInNode, hasDynamicStorageResetInNode, isLoopStatement, unwrapExpr, type TenantCellTarget, type TenantKeySite } from "./tenant-purge-paths"
 
@@ -357,16 +358,12 @@ export const buildCellCfgSmt2 = (
   }
 }
 
-/** Parse `(define-fun name () Type val)` assignments from a Z3 model string. */
+/** Bool and Int assignments of a model as text. An unreadable model has none. */
 export const parseSmtModelValues = (model: string | undefined): Map<string, string> => {
   const out = new Map<string, string>()
-  if (model === undefined) return out
-  const re = /\(define-fun\s+([A-Za-z0-9_]+)\s+\(\)\s+(?:Int|Bool)\s+(\(-\s*\d+\)|[^\s()]+)\)/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(model)) !== null) {
-    const k = m[1]
-    const v = m[2]
-    if (k !== undefined && v !== undefined) out.set(k, v.replaceAll(/\s+/g, ""))
+  for (const [name, { value }] of readSmtModel(model) ?? []) {
+    const text = smtScalarText(value)
+    if (text !== undefined) out.set(name, text)
   }
   return out
 }
@@ -384,7 +381,7 @@ export const collectTakenSteps = (decisions: readonly TraceDecision[], vals: Rea
         if (d.elseNode !== undefined) collectTakenSteps(d.elseNode, vals, out)
       }
     } else if (d.kind === "switch" && raw !== undefined) {
-      const idx = raw.startsWith("(-") ? -Number(raw.slice(2, -1)) : Number(raw)
+      const idx = Number(raw)
       const hit = d.cases?.find((c) => c.idx === idx)
       out.push(`${d.label} matched ${hit?.label ?? "unmatched default"} (${d.location})`)
       if (hit !== undefined) collectTakenSteps(hit.children, vals, out)
@@ -408,9 +405,9 @@ export const extractCellModelWitness = (
 ): readonly string[] => {
   const vals = parseSmtModelValues(model)
   const selRaw = vals.get("boundary_sel")
-  const selIdx = selRaw !== undefined ? Number(selRaw) : 0
-  const tree = meta.boundaryTrees[selIdx] ?? meta.boundaryTrees[0]
-  const boundaryName = tree?.name ?? "switchTenant"
+  // Only the solver can select between several boundaries.
+  const tree = selRaw !== undefined ? meta.boundaryTrees[Number(selRaw)] : meta.boundaryTrees.length === 1 ? meta.boundaryTrees[0] : undefined
+  const boundaryName = tree?.name ?? (meta.boundaryNames.join(" or ") || "switchTenant")
   const taken: string[] = []
   if (tree !== undefined) collectTakenSteps(tree.decisions, vals, taken)
   const pathDetail = taken.length > 0 ? taken.join("; ") : partial ? "path skips clear" : "no reset call on path"

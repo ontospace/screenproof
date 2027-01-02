@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
@@ -5,14 +6,14 @@ import { verifyNativeBatches } from "../src/verify/ts-dafny/native-batch"
 import { createOrderCompiler } from "../src/verify/ts-dafny/order-module"
 
 const filePath = "src/cursor.ts"
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", resolveImports: false })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", resolveImports: false })
 // For scalar records the public verifier has a second independent binary64
 // route. Exercise the rank conversion itself as well as that front door.
 const signed = async (source: string) => {
   const ts = (await loadTypeScript())!
-  const mod = lowerTsModule(ts, ts.createSourceFile(filePath, source, ts.ScriptTarget.ESNext, true))
+  const mod = await lowerTsModule(ts, await parseSource(filePath, source))
   const compiler = createOrderCompiler(mod, false, false, true)
-  const lowered = compiler.lower(mod.functions[0]!)
+  const lowered = await compiler.lower(mod.functions[0]!)
   expect(lowered).toBeDefined()
   const [batch] = await verifyNativeBatches(compiler.compiledModule(), [lowered!], { ts, filePath, backend: "native" })
   return batch!

@@ -108,7 +108,7 @@ test("a Unicode allowlist covers more than the printable subset", () => {
 
 test("authored rewrite models return evidence only for replayable checks", async () => {
   const id = "core/sanitizer-safety"
-  const run = (pair: string) =>
+  const run = async (pair: string) =>
     runPlugin(
       corePlugin,
       { "demo.sanitizer.json": JSON.stringify({ name: "fold", kind: "normalizer", rules: [{ from: "b", to: pair }], forbiddenSubstrings: ["b"] }) },

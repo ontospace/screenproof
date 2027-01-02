@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { runAutoProofs } from "../src/verify/auto-proof"
 
 const path = "src/entry.ts"
-const analyze = (dep: string, expr: string, link = 'import { rate } from "./dep"') =>
+const analyze = async (dep: string, expr: string, link = 'import { rate } from "./dep"') =>
   runAutoProofs(
     [
       { path: "src/dep.ts", code: dep },

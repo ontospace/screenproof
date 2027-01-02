@@ -18,4 +18,4 @@ export const batch = (name: string, definitions: readonly RuleCatalogEntry[], ph
   defineCompilerPlugin({ name: "@ontoapp/screenproof/" + name, version: "1.0.0", phase, rules: definitions.map(ruleInfo), run })
 
 export const sourceBatch = (name: string, metadata: readonly RuleCatalogEntry[], phase: Analysis["phase"], run: LowerSources): ScreenproofPlugin =>
-  batch(name, metadata, phase, (opts) => runSourceBatch(opts, run))
+  batch(name, metadata, phase, async (opts) => runSourceBatch(opts, run))

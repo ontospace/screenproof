@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { getFrameworkPlugin, runFrameworkPlugins, solidFrameworkPlugin } from "../src/frameworks/index"
 import { buildSolidBatchModule, verifySolidObligationsWithBayleaf } from "../src/frameworks/solid/compose"
 import { extractSolidFromSourceFile } from "../src/frameworks/solid/extract"
@@ -14,7 +14,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/solid/SignalsKernel.dfy")
 const EXAMPLE_BUG_PATH = resolve(REPO_ROOT, "examples/solid/SignalDestructure.tsx")
 
-const extract = (file: string, code: string) => extractSolidFromSourceFile(ts, file, parseSourceFile(ts, file, code))
+const extract = async (file: string, code: string) => await extractSolidFromSourceFile(ts, file, await parseSourceFile(ts, file, code))
 
 const nativeBayleaf = findBayleafBinary()
 const describeNative = nativeBayleaf !== undefined ? describe : describe.skip
@@ -42,19 +42,19 @@ describe("SolidJS framework plugin", () => {
     ])
   })
 
-  test("cue returns false quickly when no file imports solid-js or @solidjs/", () => {
+  test("cue returns false quickly when no file imports solid-js or @solidjs/", async () => {
     const files = Array.from({ length: 40 }, (_, i) => ({
       path: `src/comp${i}.tsx`,
       code: `import { useState } from "react"\nexport const C${i} = () => { const [x] = useState(0); return <div>{x}</div> }`,
     }))
     const start = performance.now()
-    const hit = solidFrameworkPlugin.cue({ codeFiles: files, tsxFiles: files, allProjectPaths: files.map((f) => f.path) })
+    const hit = await solidFrameworkPlugin.cue({ codeFiles: files, tsxFiles: files, allProjectPaths: files.map((f) => f.path) })
     const elapsed = performance.now() - start
     expect(hit).toBe(false)
     expect(elapsed).toBeLessThan(10)
 
     expect(
-      solidFrameworkPlugin.cue({
+      await solidFrameworkPlugin.cue({
         codeFiles: [{ path: "src/Nav.tsx", code: `import { A } from "@solidjs/router"\nexport const Nav = () => <A href="/">Home</A>` }],
         tsxFiles: [],
         allProjectPaths: ["src/Nav.tsx"],
@@ -62,14 +62,14 @@ describe("SolidJS framework plugin", () => {
     ).toBe(true)
   })
 
-  test("Rule 1: props destructure & top-level signal read (example bug + safe component)", () => {
+  test("Rule 1: props destructure & top-level signal read (example bug + safe component)", async () => {
     const exampleSrc = readFileSync(EXAMPLE_BUG_PATH, "utf8")
-    const bad = extract("examples/solid/SignalDestructure.tsx", exampleSrc)
+    const bad = await extract("examples/solid/SignalDestructure.tsx", exampleSrc)
     const badObs = bad.obligations.filter((o) => o.ruleId === "solid/props-destructure-reactivity-loss")
     expect(badObs.some((o) => !o.ok && o.detailKind === "destructured-param")).toBe(true)
     expect(badObs.some((o) => !o.ok && o.detailKind === "top-level-signal")).toBe(true)
 
-    const safe = extract(
+    const safe = await extract(
       "src/Good.tsx",
       `import { createSignal } from "solid-js"
 export const GoodCard = (props: { label: string }) => {
@@ -81,7 +81,7 @@ export const GoodCard = (props: { label: string }) => {
     expect(safeObs.length).toBe(1)
     expect(safeObs[0]!.ok).toBe(true)
 
-    const helpers = extract(
+    const helpers = await extract(
       "src/SplitMerge.tsx",
       `import { createSignal, mergeProps, splitProps } from "solid-js"
 export const helperFn = ({ a }: { a: number }) => a + 1
@@ -96,8 +96,8 @@ export const SplitCard = (rawProps: { label: string; class?: string }) => {
     expect(helpers.obligations.filter((o) => o.ruleId === "solid/props-destructure-reactivity-loss" && !o.ok)).toEqual([])
   })
 
-  test("Rule 2: createEffect direct cycle, 2-node SCC cycle, and guarded/untracked safe cases", () => {
-    const direct = extract(
+  test("Rule 2: createEffect direct cycle, 2-node SCC cycle, and guarded/untracked safe cases", async () => {
+    const direct = await extract(
       "src/Direct.ts",
       `import { createEffect, createSignal } from "solid-js"
 const [count, setCount] = createSignal(0)
@@ -105,7 +105,7 @@ createEffect(() => { setCount(count() + 1) })`
     )
     expect(direct.obligations.some((o) => o.ruleId === "solid/effect-signal-cycle" && !o.ok && o.detailKind === "direct-cycle")).toBe(true)
 
-    const scc = extract(
+    const scc = await extract(
       "src/Scc.ts",
       `import { createEffect, createSignal } from "solid-js"
 const [a, setA] = createSignal(0)
@@ -115,7 +115,7 @@ createEffect(() => { setA(b() + 1) })`
     )
     expect(scc.obligations.some((o) => o.ruleId === "solid/effect-signal-cycle" && !o.ok && o.detailKind === "two-node-cycle")).toBe(true)
 
-    const safe = extract(
+    const safe = await extract(
       "src/SafeCycle.ts",
       `import { createEffect, createSignal, untrack } from "solid-js"
 const [count, setCount] = createSignal(0)
@@ -127,8 +127,8 @@ createEffect(() => { if (count() < 10) setCount(count() + 1) })`
     expect(safeObs.every((o) => o.ok)).toBe(true)
   })
 
-  test("Rule 3: createMemo impure write vs pure derivation", () => {
-    const bad = extract(
+  test("Rule 3: createMemo impure write vs pure derivation", async () => {
+    const bad = await extract(
       "src/BadMemo.ts",
       `import { createMemo, createSignal } from "solid-js"
 const [a, setA] = createSignal(1)
@@ -137,7 +137,7 @@ const doubled = createMemo(() => { setB(a() * 2); return a() * 2 })`
     )
     expect(bad.obligations.some((o) => o.ruleId === "solid/memo-impure-write" && !o.ok && o.detail.includes('reactive state "b"'))).toBe(true)
 
-    const safe = extract(
+    const safe = await extract(
       "src/GoodMemo.ts",
       `import { createMemo, createSignal } from "solid-js"
 const [a] = createSignal(1)
@@ -146,8 +146,8 @@ const doubled = createMemo(() => a() * 2)`
     expect(safe.obligations.some((o) => o.ruleId === "solid/memo-impure-write" && o.ok)).toBe(true)
   })
 
-  test("Rule 4: async Owner loss after await vs safe pre-await access", () => {
-    const bad = extract(
+  test("Rule 4: async Owner loss after await vs safe pre-await access", async () => {
+    const bad = await extract(
       "src/BadAsync.ts",
       `import { createEffect, createSignal, onCleanup } from "solid-js"
 const [id] = createSignal(1)
@@ -160,7 +160,7 @@ createEffect(async () => {
     const badObs = bad.obligations.filter((o) => o.ruleId === "solid/async-owner-loss")
     expect(badObs.some((o) => !o.ok && o.detailKind === "async-read")).toBe(true)
 
-    const safe = extract(
+    const safe = await extract(
       "src/GoodAsync.ts",
       `import { createEffect, createSignal, onCleanup } from "solid-js"
 const [id] = createSignal(1)
@@ -176,8 +176,8 @@ createEffect(async () => {
     expect(safeObs[0]!.ok).toBe(true)
   })
 
-  test("Rule 5: missing onCleanup for timer, listener, and subscription vs paired teardown", () => {
-    const bad = extract(
+  test("Rule 5: missing onCleanup for timer, listener, and subscription vs paired teardown", async () => {
+    const bad = await extract(
       "src/BadCleanup.ts",
       `import { createEffect } from "solid-js"
 import { Subject } from "rxjs";
@@ -192,7 +192,7 @@ createEffect(() => {
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.ok).toBe(false)
 
-    const safe = extract(
+    const safe = await extract(
       "src/GoodCleanup.ts",
       `import { createEffect, onCleanup } from "solid-js"
 createEffect(() => {
@@ -314,7 +314,7 @@ export const Clean = (props: { title: string }) => {
   })
 
   test("batched WASM 0.6.1 verification works against SolidSignalsKernel", async () => {
-    const safe = extract(
+    const safe = await extract(
       "src/Safe.tsx",
       `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 export const Safe = (props: { label: string }) => {

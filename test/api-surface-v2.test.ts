@@ -35,9 +35,6 @@ describe("v2 public API surface", () => {
       "verifyEffectSpecWithBayleaf",
       "verifyExpoNavigationWithBayleaf",
       "verifyExpoOfflineSyncWithBayleaf",
-      "verifyExactContractWithBayleaf",
-      "verifyExactMachineWithBayleaf",
-      "verifyExactProductWithBayleaf",
     ]
     for (const key of forbidden) {
       expect(verifyKeys.has(key)).toBe(false)
@@ -45,7 +42,7 @@ describe("v2 public API surface", () => {
   })
 
   test("all built-in framework plugins declare apiVersion: 1 and structured FrameworkRuleSpec rules", () => {
-    expect(BUILTIN_FRAMEWORK_PLUGINS.length).toBe(14)
+    expect(BUILTIN_FRAMEWORK_PLUGINS.length).toBe(13)
     for (const plugin of BUILTIN_FRAMEWORK_PLUGINS) {
       expect(plugin.apiVersion).toBe(1)
       for (const rule of plugin.rules) {
@@ -73,12 +70,12 @@ describe("v2 public API surface", () => {
     expect(legacy.warnings.some((w) => w.includes("z3TimeoutMs"))).toBe(true)
   })
 
-  test("VerificationReceipt and agent output emit schemaVersion: 1 without legacy version field", () => {
+  test("VerificationReceipt and agent output emit schemaVersion: 1 without legacy version field", async () => {
     const receipt = createReceipt({ target: "src", proved: [] })
     expect(receipt.schemaVersion).toBe(1)
     expect("version" in receipt).toBe(false)
 
-    const agent = JSON.parse(formatAgentReceiptOutput(receipt, 0)) as Record<string, unknown>
+    const agent = JSON.parse(await formatAgentReceiptOutput(receipt, 0)) as Record<string, unknown>
     expect(agent.schemaVersion).toBe(1)
     expect("version" in agent).toBe(false)
   })

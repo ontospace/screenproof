@@ -1,3 +1,4 @@
+import { everyAsync, someAsync } from "../../lang/ts/async"
 import { cardinality, constrainEntries } from "./float-cardinality"
 import { readIndexed } from "./float-array"
 import { lengthDomain, lengthsOf, nullish, num, textValue, value, type FloatModel, type FlowState, type Value } from "./float-model"
@@ -22,9 +23,9 @@ export const tuple = (m: FloatModel, s: FlowState, name: string, items: readonly
 
 const sample = (m: FloatModel, s: FlowState, kind: Method, key: Value, item: Value): Value => (kind === "keys" ? key : kind === "values" ? item : tuple(m, s, "entry", [key, item]))
 
-export const enumeratedSlot = (m: FloatModel, s: FlowState, source: Enumeration, index: Term): Value => {
+export const enumeratedSlot = async (m: FloatModel, s: FlowState, source: Enumeration, index: Term): Promise<Value> => {
   if (source.domain === "array" && source.source) {
-    return sample(m, s, source.method, num(index), readIndexed(m, s, source.source, index))
+    return sample(m, s, source.method, num(index), await readIndexed(m, s, source.source, index))
   }
   if (source.domain === "string") {
     const size = m.fresh("UTF-16 units in iterated code point", "Float64", false)
@@ -32,7 +33,7 @@ export const enumeratedSlot = (m: FloatModel, s: FlowState, source: Enumeration,
     return value({ kind: "string", key: "codePoint:" + m.nextValue, length: size })
   }
   if (source.domain === "ownKey") return value(m.unknown("own string or symbol key"), FALSE, FALSE)
-  const key = source.domain === "property" ? m.fromType(s, m.prog.checker.getStringType(), "enumerated key", false) : m.unknown("iterated Map key")
+  const key = source.domain === "property" ? await m.fromType(s, await m.prog.checker.getStringType(), "enumerated key", false) : m.unknown("iterated Map key")
   return sample(m, s, source.method, key, m.unknown("enumerated value"))
 }
 
@@ -154,22 +155,23 @@ export const enumerateOwn = (m: FloatModel, s: FlowState, v: Value, method: "own
 // contract from the checker at the use site after control-flow narrowing. The
 // fresh array admits *all* lengths, including zero. No concrete witness may
 // assume a particular implementation of the producing call.
-export const typedIterator = (m: FloatModel, s: FlowState, expr: import("typescript").Expression, v: Value): Value => {
+export const typedIterator = async (m: FloatModel, s: FlowState, expr: import("../../lang/ts").Expression, v: Value): Promise<Value> => {
   if (v.kind !== "opaque" || m.runtimeCheck) return v
   const { checker } = m.prog
-  const type = checker.getTypeAtLocation(expr)
-  const arrays = (t: import("typescript").Type): boolean => checker.isArrayType(t) || checker.isTupleType(t) || (t.isIntersection() && t.types.some(arrays))
+  const type = await checker.getTypeAtLocation(expr)
+  const arrays = async (t: import("../../lang/ts").Type): Promise<boolean> =>
+    (await checker.isArrayType(t)) || (await checker.isTupleType(t)) || (t.isIntersection() && (await someAsync(t.types, arrays)))
   const choices = type.isUnion() ? type.types : [type]
   const label = expr.getText()
-  if (choices.every(arrays)) {
+  if (await everyAsync(choices, arrays)) {
     const length = m.fresh(label + ".length", "Float64", false)
-    const element = checker.getIndexTypeOfType(type, m.ts.IndexKind.Number)
+    const element = await checker.getIndexTypeOfType(type, m.ts.IndexKind.Number)
     s.domains.push(lengthDomain(length))
     s.concrete = false
     return m.allocate(s, "array", label, { length, external: true, type, ...(element ? { element } : {}) })
   }
   if (choices.every((t) => (t.flags & m.ts.TypeFlags.StringLike) !== 0)) {
-    const text = m.fromType(s, type, label, false)
+    const text = await m.fromType(s, type, label, false)
     s.concrete = false
     return text
   }

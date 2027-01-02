@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../../../lang/ts/async"
 import { connectHost, disconnectHost, type Attached } from "./commit-runtime"
 import { planRefs, type RefPlan } from "./feedback-refs"
 import { invoke } from "../../react/calls"
@@ -25,7 +26,7 @@ export interface FeedbackState {
 
 const noopCleanup = (clean: Value) => clean.kind === "literal" && clean.value === undefined
 
-export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackState): readonly Outcome<FeedbackState>[] => {
+export const runEffects = async (tree: TreePath, prior: Effects, previous?: FeedbackState): Promise<readonly Outcome<FeedbackState>[]> => {
   const next = fork(tree.state)
   next.updates = []
   next.events = []
@@ -36,11 +37,11 @@ export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackSt
   type Work = { readonly refs: RefPlan; readonly effects: Effects; readonly install: readonly Change[] }
   const earlier = new Map(previous?.tree.preOrder.map((entry, i) => [entry.kind === "host" ? entry.host.id : entry.fiber.id, i]))
   const later = new Map(tree.postOrder.map((entry, i) => [entry.kind === "host" ? entry.host.id : entry.fiber.id, i]))
-  let work: readonly Outcome<Work>[] = chain(planRefs(next, tree, previous), (path, refs) => done(path, { refs, effects: new Map(), install: [] }))
+  let work: readonly Outcome<Work>[] = await chain(await planRefs(next, tree, previous), async (path, refs) => done(path, { refs, effects: new Map(), install: [] }))
   for (const desired of rows) {
     const old = desired.fiber.reused ? prior.get(desired.hook.slot) : undefined
     work = limitPaths(
-      chain(work, (state, current) => {
+      await chain(work, async (state, current) => {
         // A skipped render does not schedule even an effect with no deps.
         // Conversely a remount runs setup even when its slot address repeats.
         const unchanged =
@@ -49,9 +50,9 @@ export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackSt
             : !desired.fiber.rendered
               ? done(state, true)
               : old.hook.deps !== undefined && desired.hook.deps !== undefined
-                ? depsMatch(state, old.hook.deps, desired.hook.deps)
+                ? await depsMatch(state, old.hook.deps, desired.hook.deps)
                 : done(state, false)
-        return chain(unchanged, (after, keep) =>
+        return await chain(unchanged, async (after, keep) =>
           done(
             after,
             keep && old !== undefined
@@ -64,36 +65,35 @@ export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackSt
     )
   }
   const stillMounted = new Set(rows.filter((row) => row.fiber.reused).map((row) => row.hook.slot))
-  const dispose = (state: RunState, work: Work, app: Application): readonly Outcome<Work>[] => {
+  const dispose = async (state: RunState, work: Work, app: Application): Promise<readonly Outcome<Work>[]> => {
     state.effectOwner = app.hook.slot
     state.phase = "cleanup"
     state.fuel = 2500
-    return noopCleanup(app.cleanup) ? done(state, work) : chain(invoke(app.fiber.rt, state, app.hook.frame, app.hook.node, app.cleanup, []), (after) => done(after, work))
+    return noopCleanup(app.cleanup)
+      ? done(state, work)
+      : await chain(await invoke(app.fiber.rt, state, app.hook.frame, app.hook.node, app.cleanup, []), async (after) => done(after, work))
   }
   for (const phase of ["insertion", "layout", "passive"] as const) {
     work = limitPaths(
-      chain(work, (state, current) => {
+      await chain(work, async (state, current) => {
         let phaseWork: readonly Outcome<Work>[] = done(state, current)
         // Whole subtrees disappear in parent-first order. For retained
         // nodes, dependency cleanups and later setups run children first.
         const removed = [...prior.values()].filter((app) => !stillMounted.has(app.hook.slot) && app.hook.timing === phase)
         const deleted = [
-          ...removed.map((app) => ({ id: app.fiber.id, site: app.hook.node, step: (a: RunState, b: Work) => dispose(a, b, app) })),
+          ...removed.map((app) => ({ id: app.fiber.id, site: app.hook.node, step: async (a: RunState, b: Work) => await dispose(a, b, app) })),
           ...(phase === "layout"
             ? current.refs.disconnect.map((binding) => ({
                 id: binding.host!.id,
                 site: binding.node,
-                step: (a: RunState, b: Work) => chain(disconnectHost(a, binding), (after) => done(after, b)),
+                step: async (a: RunState, b: Work) => await chain(await disconnectHost(a, binding), async (after) => done(after, b)),
               }))
             : []),
         ].sort((a, b) => (earlier.get(a.id) ?? 0) - (earlier.get(b.id) ?? 0))
-        for (const item of deleted) phaseWork = limitPaths(chain(phaseWork, item.step), item.site)
+        for (const item of deleted) phaseWork = limitPaths(await chain(phaseWork, item.step), item.site)
         for (const { replaces: app } of current.install) {
           if (!app || app.hook.timing !== phase) continue
-          phaseWork = limitPaths(
-            chain(phaseWork, (a, b) => dispose(a, b, app)),
-            app.hook.node
-          )
+          phaseWork = limitPaths(await chain(phaseWork, async (a, b) => await dispose(a, b, app)), app.hook.node)
         }
         const setups = [...current.install.map((change) => change.desired), ...(phase === "layout" ? current.refs.connect : [])].sort(
           (a, b) => (later.get("hook" in a ? a.fiber.id : a.id) ?? 0) - (later.get("hook" in b ? b.fiber.id : b.id) ?? 0)
@@ -101,8 +101,12 @@ export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackSt
         for (const desired of setups) {
           if (!("hook" in desired)) {
             phaseWork = limitPaths(
-              chain(phaseWork, (a, b) =>
-                chain(connectHost(a, desired), (after, binding) => done(after, binding ? { ...b, refs: { ...b.refs, keep: new Map(b.refs.keep).set(desired.id, binding) } } : b))
+              await chain(
+                phaseWork,
+                async (a, b) =>
+                  await chain(await connectHost(a, desired), async (after, binding) =>
+                    done(after, binding ? { ...b, refs: { ...b.refs, keep: new Map(b.refs.keep).set(desired.id, binding) } } : b)
+                  )
               ),
               desired.node.node
             )
@@ -111,11 +115,11 @@ export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackSt
           const { fiber, hook } = desired
           if (hook.timing !== phase) continue
           phaseWork = limitPaths(
-            chain(phaseWork, (a, b) => {
+            await chain(phaseWork, async (a, b) => {
               a.effectOwner = hook.slot
               a.phase = "setup"
               a.fuel = 2500
-              return chain(invoke(fiber.rt, a, hook.frame, hook.node, hook.callback, []), (after, cleanup) =>
+              return await chain(await invoke(fiber.rt, a, hook.frame, hook.node, hook.callback, []), async (after, cleanup) =>
                 done(after, { ...b, effects: new Map([...b.effects, [hook.slot, { ...desired, cleanup }]]) })
               )
             }),
@@ -127,7 +131,7 @@ export const runEffects = (tree: TreePath, prior: Effects, previous?: FeedbackSt
       tree.root.component.node
     )
   }
-  return chain(work, (state, current) => {
+  return await chain(work, async (state, current) => {
     state.effectOwner = undefined
     return done(state, { tree, state, effects: current.effects, attachments: current.refs.keep })
   })
@@ -139,13 +143,13 @@ interface BatchPath {
   readonly updates: readonly FeedbackStep[]
 }
 
-const applyUpdates = (current: FeedbackState): readonly Outcome<BatchPath>[] => {
+const applyUpdates = async (current: FeedbackState): Promise<readonly Outcome<BatchPath>[]> => {
   const updates = [...current.state.updates]
   const initial = fork(current.state)
   let paths: readonly Outcome<BatchPath>[] = done(initial, { fibers: [], dirty: new Set(), updates: [] })
   for (const fiber of current.tree.fibers) {
     paths = limitPaths(
-      chain(paths, (state, batch) => {
+      await chain(paths, async (state, batch) => {
         state.stateSlots = new Map(fiber.state.stateSlots)
         state.stateReducers = new Map(fiber.state.stateReducers)
         state.memoSlots = new Map(fiber.state.memoSlots)
@@ -154,7 +158,7 @@ const applyUpdates = (current: FeedbackState): readonly Outcome<BatchPath>[] => 
         state.updates = updates.filter((evt) => fiber.state.stateSlots.has(evt.slot))
         if (state.updates.length === 0) return done(state, { ...batch, fibers: [...batch.fibers, fiber] })
         state.fuel = 2500
-        return chain(applyBatch(fiber.rt, state, false), (next, applied) => {
+        return await chain(await applyBatch(fiber.rt, state, false), async (next, applied) => {
           const changed = applied.changed.length > 0
           const labels = applied.changed.map((slot) => {
             const name = fiber.state.stateLabels.get(slot) ?? slot
@@ -186,39 +190,43 @@ export interface Tick extends FeedbackStep {
   readonly next?: FeedbackState
 }
 
-export const tick = (origin: RootEnvironment, current: FeedbackState): readonly Outcome<Tick>[] => {
-  return chain(dirtyStoreFibers(current.tree, fork(current.state)), (state, storeDirty) => advance(origin, { ...current, state }, storeDirty))
+export const tick = async (origin: RootEnvironment, current: FeedbackState): Promise<readonly Outcome<Tick>[]> => {
+  return await chain(await dirtyStoreFibers(current.tree, fork(current.state)), async (state, storeDirty) => await advance(origin, { ...current, state }, storeDirty))
 }
 
-const advance = (origin: RootEnvironment, current: FeedbackState, storeDirty: ReadonlySet<string>): readonly Outcome<Tick>[] => {
+const advance = async (origin: RootEnvironment, current: FeedbackState, storeDirty: ReadonlySet<string>): Promise<readonly Outcome<Tick>[]> => {
   if (current.state.updates.length === 0 && storeDirty.size === 0) {
     const deferred = current.state.deferred.filter((item) => item.causal && activeDeferred(current.state, item))
     if (deferred.length === 0) return done(current.state, { detail: "No effects or state updates remain." })
-    return deferred.flatMap((task) =>
-      chain(withTask(current.state, task, "callback"), (state) =>
-        done(state, {
-          next: { ...current, state },
-          resumed: true,
-          detail: `Resume ${task.description} at ${loc(task.node)}.`,
-        })
-      )
+    return await flatMapAsync(
+      deferred,
+      async (task) =>
+        await chain(await withTask(current.state, task, "callback"), async (state) =>
+          done(state, {
+            next: { ...current, state },
+            resumed: true,
+            detail: `Resume ${task.description} at ${loc(task.node)}.`,
+          })
+        )
     )
   }
-  return chain(applyUpdates(current), (state, batch) => {
+  return await chain(await applyUpdates(current), async (state, batch) => {
     const dirty = new Set([...batch.dirty, ...storeDirty])
     if (dirty.size === 0) {
       state.updates = []
       return done(state, { next: { ...current, state }, detail: "React bails out of unchanged queued values with Object.is." })
     }
     const prior = { ...current.tree, state, fibers: batch.fibers }
-    return chain(rerenderTree(origin, prior, dirty), (after, tree) =>
-      chain(runEffects({ ...tree, state: after }, current.effects, current), (next, view) =>
-        done(next, {
-          next: view,
-          ...batch.updates[0],
-          detail: [...batch.updates.map((row) => row.detail), ...[...storeDirty].map((id) => `Zustand selection changes at ${id}`)].join("; "),
-        })
-      )
+    return await chain(
+      await rerenderTree(origin, prior, dirty),
+      async (after, tree) =>
+        await chain(await runEffects({ ...tree, state: after }, current.effects, current), async (next, view) =>
+          done(next, {
+            next: view,
+            ...batch.updates[0],
+            detail: [...batch.updates.map((row) => row.detail), ...[...storeDirty].map((id) => `Zustand selection changes at ${id}`)].join("; "),
+          })
+        )
     )
   })
 }

@@ -1,4 +1,5 @@
-import type { CallExpression, Expression, FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import { heritageExpression } from "../../lang/ts"
+import type { CallExpression, Expression, FunctionLikeDeclaration, Node, SourceFile } from "../../lang/ts"
 import type { EffectBindings } from "./bindings"
 import type { EffectConcurrency, EffectGuard, EffectLayer, EffectStep } from "./ir"
 
@@ -12,9 +13,9 @@ export interface ExtractCtx {
 }
 
 export interface ExtractRecurse {
-  readonly effect: (ctx: ExtractCtx, expression: Expression | undefined, target?: string) => readonly EffectStep[]
-  readonly callback: (ctx: ExtractCtx, expression: Expression | FunctionLikeDeclaration | undefined, kind: "effect" | "gen" | "sync") => readonly EffectStep[]
-  readonly layer: (ctx: ExtractCtx, expression: Expression | undefined) => EffectLayer | undefined
+  readonly effect: (ctx: ExtractCtx, expression: Expression | undefined, target?: string) => Promise<readonly EffectStep[]>
+  readonly callback: (ctx: ExtractCtx, expression: Expression | FunctionLikeDeclaration | undefined, kind: "effect" | "gen" | "sync") => Promise<readonly EffectStep[]>
+  readonly layer: (ctx: ExtractCtx, expression: Expression | undefined) => Promise<EffectLayer | undefined>
 }
 
 export const opPosition = (node: Node, op: string): { readonly file: string; readonly line: number; readonly op: string } => {
@@ -24,41 +25,42 @@ export const opPosition = (node: Node, op: string): { readonly file: string; rea
 
 export const opaqueStep = (node: Node, reason: string): EffectStep => ({ kind: "unknown", ...opPosition(node, reason) })
 
-export const refIdentity = (ctx: ExtractCtx, expr: Expression | undefined): string | undefined => (expr === undefined ? undefined : ctx.bindings.bindingIdentity(expr))
+export const refIdentity = async (ctx: ExtractCtx, expr: Expression | undefined): Promise<string | undefined> =>
+  expr === undefined ? undefined : await ctx.bindings.bindingIdentity(expr)
 
-export const integer = (ctx: ExtractCtx, expression: Expression | undefined, minimum = 0): number | undefined => {
+export const integer = async (ctx: ExtractCtx, expression: Expression | undefined, minimum = 0): Promise<number | undefined> => {
   if (expression === undefined) return undefined
-  const v = ctx.bindings.constValue(expression)
+  const v = await ctx.bindings.constValue(expression)
   if (!ctx.bindings.program.ts.isNumericLiteral(v)) return undefined
   const n = Number(v.text)
   return Number.isSafeInteger(n) && n >= minimum ? n : undefined
 }
 
-export const concurrency = (ctx: ExtractCtx, expression: Expression | undefined): EffectConcurrency | undefined => {
+export const concurrency = async (ctx: ExtractCtx, expression: Expression | undefined): Promise<EffectConcurrency | undefined> => {
   if (expression === undefined) return "sequential"
-  const props = ctx.bindings.props(expression)
+  const props = await ctx.bindings.props(expression)
   if (props === undefined) return undefined
   const option = props.get("concurrency")
   if (option === undefined) return "sequential"
   const { ts } = ctx.bindings.program
   if (ts.isMethodDeclaration(option)) return undefined
   const v = option as Expression
-  const str = ctx.bindings.key(v)
+  const str = await ctx.bindings.key(v)
   if (str === "unbounded") return str
-  const n = integer(ctx, v, 1)
+  const n = await integer(ctx, v, 1)
   return n === 1 ? "sequential" : n
 }
 
-export const literalGuard = (ctx: ExtractCtx, expression: Expression): EffectGuard | undefined => {
+export const literalGuard = async (ctx: ExtractCtx, expression: Expression): Promise<EffectGuard | undefined> => {
   const { ts, checker } = ctx.bindings.program
-  const expr = ctx.bindings.constValue(expression)
+  const expr = await ctx.bindings.constValue(expression)
   if (expr.kind === ts.SyntaxKind.TrueKeyword || expr.kind === ts.SyntaxKind.FalseKeyword) {
     return { kind: "literal", value: expr.kind === ts.SyntaxKind.TrueKeyword }
   }
   if (ts.isIdentifier(expr)) {
-    const symbol = ctx.bindings.program.symbolOf(expr)
+    const symbol = await ctx.bindings.program.symbolOf(expr)
     const decl = symbol?.valueDeclaration
-    const name = ctx.bindings.identity(expr)
+    const name = await ctx.bindings.identity(expr)
     const bound = name !== undefined ? ctx.guardValues?.get(name) : undefined
     if (bound !== undefined) return bound
     if (
@@ -67,47 +69,47 @@ export const literalGuard = (ctx: ExtractCtx, expression: Expression): EffectGua
       decl !== undefined &&
       ts.isParameter(decl) &&
       decl.initializer === undefined &&
-      (checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.Boolean) !== 0
+      ((await checker.getTypeAtLocation(decl.name)).flags & ts.TypeFlags.Boolean) !== 0
     )
       return { kind: "input", name }
   }
   if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
-    const operand = literalGuard(ctx, expr.operand)
+    const operand = await literalGuard(ctx, expr.operand)
     return operand === undefined ? undefined : { kind: "not", operand }
   }
   if (ts.isBinaryExpression(expr)) {
     const op = expr.operatorToken.kind
     if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
-      const left = literalGuard(ctx, expr.left)
-      const right = literalGuard(ctx, expr.right)
+      const left = await literalGuard(ctx, expr.left)
+      const right = await literalGuard(ctx, expr.right)
       if (left !== undefined && right !== undefined) return { kind: op === ts.SyntaxKind.AmpersandAmpersandToken ? "and" : "or", left, right }
     }
   }
   return undefined
 }
 
-export const arrayElements = (ctx: ExtractCtx, expression: Expression | undefined): readonly Expression[] | undefined => {
+export const arrayElements = async (ctx: ExtractCtx, expression: Expression | undefined): Promise<readonly Expression[] | undefined> => {
   if (expression === undefined) return undefined
-  const v = ctx.bindings.constValue(expression)
+  const v = await ctx.bindings.constValue(expression)
   const { ts } = ctx.bindings.program
   return ts.isArrayLiteralExpression(v) && v.elements.every((e) => !ts.isSpreadElement(e) && !ts.isOmittedExpression(e)) ? v.elements : undefined
 }
 
-export const itemError = (ctx: ExtractCtx, expression: Expression | undefined): string | undefined => {
-  const value = ctx.bindings.props(expression)?.get("_tag")
-  if (value !== undefined && !ctx.bindings.program.ts.isMethodDeclaration(value)) return ctx.bindings.key(value as Expression)
+export const itemError = async (ctx: ExtractCtx, expression: Expression | undefined): Promise<string | undefined> => {
+  const value = (await ctx.bindings.props(expression))?.get("_tag")
+  if (value !== undefined && !ctx.bindings.program.ts.isMethodDeclaration(value)) return await ctx.bindings.key(value as Expression)
   if (expression === undefined) return undefined
   const { ts } = ctx.bindings.program
-  const expr = ctx.bindings.constValue(expression)
+  const expr = await ctx.bindings.constValue(expression)
   if (!ts.isNewExpression(expr)) return undefined
-  const decl = ctx.bindings.program.symbolOf(expr.expression)?.valueDeclaration
+  const decl = (await ctx.bindings.program.symbolOf(expr.expression))?.valueDeclaration
   if (decl === undefined || !ts.isClassDeclaration(decl)) return undefined
   for (const heritage of decl.heritageClauses ?? []) {
-    for (const spec of heritage.types) {
-      if (!ts.isCallExpression(spec.expression)) continue
-      const ctor = spec.expression.expression
-      const p = ctx.bindings.path(ts.isCallExpression(ctor) ? ctor.expression : ctor)
-      if (p === "Schema.TaggedError" || p === "Schema.TaggedErrorClass" || p === "Data.TaggedError") return ctx.bindings.key(spec.expression.arguments[0])
+    for (const base of heritage.types.map(heritageExpression)) {
+      if (!ts.isCallExpression(base)) continue
+      const ctor = base.expression
+      const p = await ctx.bindings.path(ts.isCallExpression(ctor) ? ctor.expression : ctor)
+      if (p === "Schema.TaggedError" || p === "Schema.TaggedErrorClass" || p === "Data.TaggedError") return await ctx.bindings.key(base.arguments[0])
     }
   }
   return undefined

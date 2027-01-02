@@ -14,7 +14,7 @@ import {
   type WebAuthnPolicy,
 } from "../../check/postmessage/index"
 import type { ProofLevel } from "../../receipt"
-import type ts from "typescript"
+import type * as ts from "../../lang/ts"
 import { getCachedAst, type SharedAstCache } from "../ast-utils"
 import { extractCrossOriginFromSource } from "./extract"
 
@@ -56,7 +56,8 @@ export interface CrossOriginReport {
  * OAuth `response_type=code` PKCE traces, and WebAuthn assertion traces.
  */
 export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput[], options: CrossOriginOptions): Promise<CrossOriginReport> => {
-  const ts = await import("typescript")
+  const [ast, compiler] = await Promise.all([import("tsrs/ast"), import("../../lang/ts")])
+  const ts = { ...ast, ...compiler }
   const findings: CrossOriginFinding[] = []
   const guardChecks: { location: string; result: OriginGuardCheckResult }[] = []
   const ignoredNonWindowCalls: string[] = []
@@ -67,8 +68,8 @@ export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput
 
   let checks = 0
   for (const src of sources) {
-    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
-    const ext = extractCrossOriginFromSource(ts, src.path, src.code, sf, options.astCache)
+    const sf = src.sourceFile ?? (await getCachedAst(ts, options.astCache, src.path, src.code))
+    const ext = await extractCrossOriginFromSource(ts, src.path, src.code, sf, options.astCache)
     checks += ext.guards.length + ext.iframes.length
     ignoredNonWindowCalls.push(...ext.ignoredNonWindowCalls)
     allOutbound.push(...ext.outboundWindowCalls)

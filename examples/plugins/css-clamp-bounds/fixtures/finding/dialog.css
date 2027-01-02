@@ -1,0 +1,4 @@
+/* On a 320px screen, 90vw is 288px, so the dialog stays 300px wide. */
+.dialog {
+  width: clamp(300px, 50%, 90vw);
+}

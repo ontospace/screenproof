@@ -3,7 +3,7 @@ import { createReceipt, type ReceiptFinding } from "../src/receipt"
 import { formatPrettyReceipt } from "../src/bin/format"
 import { formatAgentReceiptOutput } from "../src/bin/agent-output"
 
-test("cross-pass duplicates require identical evidence, severity and source position", () => {
+test("cross-pass duplicates require identical evidence, severity and source position", async () => {
   const a: ReceiptFinding = {
     severity: "error",
     code: "ts/div-by-zero",
@@ -27,10 +27,10 @@ test("cross-pass duplicates require identical evidence, severity and source posi
   const inc: ReceiptFinding = { ...b, level: "unverified", severity: "inconclusive", message: "Unknown divisor type" }
   const result = createReceipt({ target: ".", proved: [], findings: [inc, a, b, ...changed.map((diff) => ({ ...b, ...diff }))] })
   expect(result.findings).toEqual([inc, a, ...changed.map((diff) => ({ ...b, ...diff }))])
-  const pretty = formatPrettyReceipt(result, result.findings, { color: false, suppressFixHint: true })
+  const pretty = await formatPrettyReceipt(result, result.findings, { color: false, suppressFixHint: true })
   expect(pretty).toContain("Violations (6)")
   expect(pretty).toContain("Inconclusive (1)")
   expect(pretty.indexOf("Zero divisor")).toBeLessThan(pretty.indexOf("Unknown divisor type"))
-  const agent = JSON.parse(formatAgentReceiptOutput(result, 1, { baseDir: ".", suppressFixHint: true }))
+  const agent = JSON.parse(await formatAgentReceiptOutput(result, 1, { baseDir: ".", suppressFixHint: true }))
   expect(agent).toMatchObject({ findingCount: 7, violationCount: 6, inconclusiveCount: 1, violationsByRule: { [a.code]: 6 }, inconclusiveByRule: { [a.code]: 1 } })
 })

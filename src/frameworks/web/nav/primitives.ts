@@ -1,5 +1,6 @@
+import { everyAsync, forEachAsync, mapAsync, someAsync } from "../../../lang/ts/async"
 import { URLSearchParams } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "./model"
 import { isCallable, type VM } from "./vm"
 import { BrowserPromise, JavaScriptThrow, Native, ParsedURL, RecordValue, asPrimitive, isPrimitive, type Value } from "./values"
@@ -40,7 +41,7 @@ export class ParamsValue extends RecordValue {
   }
 }
 
-const callArray = (vm: VM, key: string, receiver: Value[], args: readonly Value[], node: Node): Value => {
+const callArray = async (vm: VM, key: string, receiver: Value[], args: readonly Value[], node: Node): Promise<Value> => {
   switch (key) {
     case "includes":
     case "indexOf": {
@@ -66,13 +67,13 @@ const callArray = (vm: VM, key: string, receiver: Value[], args: readonly Value[
     case "unshift":
       return receiver.unshift(...args)
     case "every":
-      return receiver.every((item, index) => vm.truth(vm.invoke(args[0], [item, index, receiver], node), node))
+      return await everyAsync(receiver, async (item, index) => vm.truth(await vm.invoke(args[0], [item, index, receiver], node), node))
     case "some":
-      return receiver.some((item, index) => vm.truth(vm.invoke(args[0], [item, index, receiver], node), node))
+      return await someAsync(receiver, async (item, index) => vm.truth(await vm.invoke(args[0], [item, index, receiver], node), node))
     case "map":
-      return receiver.map((item, index) => vm.invoke(args[0], [item, index, receiver], node))
+      return await mapAsync(receiver, async (item, index) => await vm.invoke(args[0], [item, index, receiver], node))
     case "forEach":
-      receiver.forEach((item, index) => vm.invoke(args[0], [item, index, receiver], node))
+      await forEachAsync(receiver, async (item, index) => await vm.invoke(args[0], [item, index, receiver], node))
       return undefined
     case "join":
       return receiver.map((item) => asPrimitive(item, node)).join(args[0] === undefined ? undefined : String(asPrimitive(args[0], node)))
@@ -121,7 +122,7 @@ const callString = (key: string, receiver: string, args: readonly Value[], node:
 export const resolvePromiseMethod = (vm: VM, key: string, incoming: BrowserPromise, args: readonly Value[], site: Node): BrowserPromise => {
   const result = new BrowserPromise()
   const s = vm.schedule
-  s.wait(incoming, `Promise.${key}`, () => {
+  s.wait(incoming, `Promise.${key}`, async () => {
     const rejected = incoming.state === "rejected"
     const handler = key === "then" ? args[rejected ? 1 : 0] : key === "catch" && !rejected ? undefined : args[0]
     if (!isCallable(handler)) {
@@ -129,13 +130,13 @@ export const resolvePromiseMethod = (vm: VM, key: string, incoming: BrowserPromi
       return
     }
     try {
-      const output = vm.invoke(handler, key === "finally" ? [] : [incoming.value], site)
+      const output = await vm.invoke(handler, key === "finally" ? [] : [incoming.value], site)
       if (key !== "finally") {
         s.settle(result, output)
         return
       }
       const after = s.fulfilled(output)
-      s.wait(after, "finally completion", () => s.settle(result, after.state === "rejected" ? after.value : incoming.value, rejected || after.state === "rejected"))
+      s.wait(after, "finally completion", async () => s.settle(result, after.state === "rejected" ? after.value : incoming.value, rejected || after.state === "rejected"))
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
       s.settle(result, error.value, true)
@@ -148,24 +149,24 @@ export const ordinaryMember = (vm: VM, receiver: Value, key: string, node: Node)
   if (receiver instanceof Native || (receiver !== null && typeof receiver === "object" && "lexicalThis" in receiver)) {
     if (key === "bind")
       return {
-        value: new Native("Function.bind", (args, _site, self) => {
+        value: new Native("Function.bind", async (args, _site, self) => {
           if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
-          return new Native("bound function", (later, site) => vm.invoke(receiver, [...args.slice(1), ...later], site, args[0]))
+          return new Native("bound function", async (later, site) => await vm.invoke(receiver, [...args.slice(1), ...later], site, args[0]))
         }),
       }
     if (key === "call" || key === "apply")
       return {
-        value: new Native(`Function.${key}`, (args, site, self) => {
+        value: new Native(`Function.${key}`, async (args, site, self) => {
           if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
           const input = key === "call" ? args.slice(1) : args[1]
           if (input !== undefined && input !== null && !Array.isArray(input)) throw new Boundary("Function.apply needs an array argument.", site)
-          return vm.invoke(receiver, input ?? [], site, args[0])
+          return await vm.invoke(receiver, input ?? [], site, args[0])
         }),
       }
   }
   if (receiver instanceof BrowserPromise && (key === "then" || key === "catch" || key === "finally")) {
     return {
-      value: new Native(`Promise.${key}`, (args, site, self) => {
+      value: new Native(`Promise.${key}`, async (args, site, self) => {
         if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
         return resolvePromiseMethod(vm, key, receiver, args, site)
       }),
@@ -174,7 +175,7 @@ export const ordinaryMember = (vm: VM, receiver: Value, key: string, node: Node)
   if (receiver instanceof SetValue && key === "size") return { value: receiver.entries.size }
   if (receiver instanceof SetValue && (key === "add" || key === "delete" || key === "has")) {
     return {
-      value: new Native(`Set.${key}`, ([value], site, self) => {
+      value: new Native(`Set.${key}`, async ([value], site, self) => {
         if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
         if (key === "has") return [...receiver.entries].some((entry) => vm.equal(entry, value, site) || (Number.isNaN(entry) && Number.isNaN(value)))
         if (key === "delete") return receiver.entries.delete(value)
@@ -185,7 +186,7 @@ export const ordinaryMember = (vm: VM, receiver: Value, key: string, node: Node)
   }
   if (receiver instanceof ParamsValue && (key === "get" || key === "has" || key === "set" || key === "delete" || key === "append" || key === "toString")) {
     return {
-      value: new Native(`URLSearchParams.${key}`, (args, site, self) => {
+      value: new Native(`URLSearchParams.${key}`, async (args, site, self) => {
         if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
         const name = String(asPrimitive(args[0], site))
         if (key === "get") return receiver.get(name)
@@ -201,16 +202,16 @@ export const ordinaryMember = (vm: VM, receiver: Value, key: string, node: Node)
   }
   if (typeof receiver === "string" && stringFunctions.has(key))
     return {
-      value: new Native(`String.${key}`, (args, site, self) => {
+      value: new Native(`String.${key}`, async (args, site, self) => {
         if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
         return callString(key, receiver, args, site)
       }),
     }
   if (Array.isArray(receiver) && arrayFunctions.has(key))
     return {
-      value: new Native(`Array.${key}`, (args, site, self) => {
+      value: new Native(`Array.${key}`, async (args, site, self) => {
         if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
-        return callArray(vm, key, receiver, args, site)
+        return await callArray(vm, key, receiver, args, site)
       }),
     }
   if (Array.isArray(receiver) || typeof receiver === "string") {
@@ -220,7 +221,7 @@ export const ordinaryMember = (vm: VM, receiver: Value, key: string, node: Node)
   }
   if (receiver instanceof RecordValue && receiver.fields.has(key)) return { value: receiver.fields.get(key) }
   if (typeof receiver === "bigint" || typeof receiver === "number" || typeof receiver === "boolean") {
-    if (key === "toString") return { value: new Native("primitive.toString", (_args, _site, self) => String(self)) }
+    if (key === "toString") return { value: new Native("primitive.toString", async (_args, _site, self) => String(self)) }
   }
   if (receiver instanceof ParsedURL && receiver.url === undefined && key === "searchParams")
     throw new Boundary("Query fields of an unbounded parsed URL are outside the origin and protocol projection.", node)

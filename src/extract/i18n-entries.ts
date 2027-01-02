@@ -1,4 +1,5 @@
-import type * as ts from "typescript"
+import { flatMapAsync, mapAsync } from "../lang/ts/async"
+import type * as ts from "../lang/ts"
 import { readSymbol, resolveIdentifier } from "./i18n-binding"
 import { invokeExternalClosure } from "./i18n-flow"
 import { fork, hasKind, markOpen, scalar, type Closure, type Context, type Env, type State, type Value } from "./i18n-model"
@@ -8,19 +9,19 @@ interface Entry {
   readonly receiver?: Value
 }
 
-const exportValues = (ctx: Context, state: State, legacy: boolean, external: boolean): Value[] => {
+const exportValues = async (ctx: Context, state: State, legacy: boolean, external: boolean): Promise<Value[]> => {
   const { program } = ctx.execution
   const file = ctx.env.module
-  const source = program.checker.getSymbolAtLocation(file)
-  const symbols = source ? [...program.checker.getExportsOfModule(source)] : []
+  const source = await program.checker.getSymbolAtLocation(file)
+  const symbols = source ? [...(await program.checker.getExportsOfModule(source))] : []
   if (!external || legacy) {
     for (const statement of file.statements) {
       if (!program.ts.isFunctionDeclaration(statement) || !statement.name) continue
-      const symbol = resolveIdentifier(ctx, statement.name)
+      const symbol = await resolveIdentifier(ctx, statement.name)
       if (symbol && !symbols.includes(symbol)) symbols.push(symbol)
     }
   }
-  return symbols.map((symbol) => readSymbol(ctx, state, symbol))
+  return await mapAsync(symbols, async (symbol) => await readSymbol(ctx, state, symbol))
 }
 
 const publicEntries = (state: State, values: readonly Value[], inheritedSeen = new Set<Value | number>()): Entry[] => {
@@ -123,24 +124,24 @@ const persistentKey = (state: State, envs: Iterable<Env>, returned: readonly Ent
  * A public entry can run after another public entry changes module or escaped
  * closure state. Explore that reachable projection to a fixed point.
  */
-export const exploreI18nEntries = (
+export const exploreI18nEntries = async (
   ctx: Context,
   initial: State,
   root: ts.SourceFile,
   initialized: readonly ts.SourceFile[],
   isExternal: (file: ts.SourceFile) => boolean
-): void => {
+): Promise<void> => {
   const scope = initialized.map((file) => ctx.execution.modules.get(file)!)
   const states: { state: State; returned: readonly Entry[] }[] = [{ state: initial, returned: [] }]
   const marked = new Set([JSON.stringify([persistentKey(initial, scope, []), initial.guards])])
   const maxStates = ctx.execution.maxPaths
   for (let next = 0; next < states.length && !ctx.execution.exhausted; next++) {
     const { state, returned } = states[next]!
-    const exports = scope.flatMap((env) => exportValues({ ...ctx, env }, state, ctx.execution.legacy, isExternal(env.module)))
+    const exports = await flatMapAsync(scope, async (env) => await exportValues({ ...ctx, env }, state, ctx.execution.legacy, isExternal(env.module)))
     const actions = [...publicEntries(state, exports), ...returned]
     const startKey = persistentKey(state, scope, returned)
     for (const action of actions) {
-      const paths = invokeExternalClosure(ctx, fork(state), action.callee, action.receiver)
+      const paths = await invokeExternalClosure(ctx, fork(state), action.callee, action.receiver)
       for (const path of paths) {
         const additions = path.thrown ? [] : publicEntries(path.state, [path.value], new Set(actions.map((entry) => entry.callee)))
         const entries = additions.length ? [...returned, ...additions] : returned

@@ -1,3 +1,4 @@
+import { mapAsync } from "../../../lang/ts/async"
 import { keyOf, sameKey } from "./react-keys"
 import { knownArray } from "../../react/bindings"
 import { invoke } from "../../react/calls"
@@ -43,23 +44,24 @@ const siblingKeys = async (fiber: Fiber, state: RunState, nodes: readonly Elemen
 
 // Descend through fragments and host wrappers. Keep the guards of the render
 // that actually owns a hook or control so an impossible branch cannot refute.
-export const stateOwners = (fiber: Fiber, state: RunState, raw: Value, depth = 0): readonly RunState[] | undefined => {
+export const stateOwners = async (fiber: Fiber, state: RunState, raw: Value, depth = 0): Promise<readonly RunState[] | undefined> => {
   if (depth > 24) return undefined
   const node = concrete(raw)
-  const visitChildren = (children: readonly Value[]) => {
-    const all = children.map((child) => stateOwners(fiber, state, child, depth + 1))
+  const visitChildren = async (children: readonly Value[]) => {
+    const all = await mapAsync(children, async (child) => await stateOwners(fiber, state, child, depth + 1))
     const supported = all.flatMap((found) => found ?? [])
     return supported.length || all.every((found) => found !== undefined) ? supported : undefined
   }
-  if (node.kind === "list") return visitChildren(node.trials.map((row) => row.output))
+  if (node.kind === "list") return await visitChildren(node.trials.map((row) => row.output))
   if (node.kind !== "jsx") {
     const arr = knownArray(state, node)
-    return arr ? visitChildren(arr) : node.kind === "atom" && node.origin === "opaque" ? undefined : []
+    return arr ? await visitChildren(arr) : node.kind === "atom" && node.origin === "opaque" ? undefined : []
   }
   if (NATIVE_STATE.has(node.tag)) return [state]
   const type = node.type
   const value = type?.kind === "component" ? type.fn : type?.kind === "function" ? type : undefined
-  if (!value) return type?.kind === "literal" || node.tag === "Fragment" || (type?.kind === "api" && type.name === "react:Fragment") ? visitChildren(node.children) : undefined
+  if (!value)
+    return type?.kind === "literal" || node.tag === "Fragment" || (type?.kind === "api" && type.name === "react:Fragment") ? await visitChildren(node.children) : undefined
   const rt = { ...fiber.rt, component: { fn: value.node, node: value.node, name: node.tag } }
   const input = fork(state)
   input.stateSlots = new Map()
@@ -67,14 +69,14 @@ export const stateOwners = (fiber: Fiber, state: RunState, raw: Value, depth = 0
   input.refSlots = new Map()
   const found: RunState[] = []
   let unresolved = false
-  for (const out of render(rt, input, [childrenProps(input, node)], value)) {
+  for (const out of await render(rt, input, [childrenProps(input, node)], value)) {
     if (out.kind !== "done") {
       unresolved = true
       continue
     }
     if (out.state.hooks.some((hook) => ["useState", "useReducer", "useRef"].includes(hook.name))) found.push(out.state)
     else {
-      const nested = stateOwners(fiber, out.state, out.value.output, depth + 1)
+      const nested = await stateOwners(fiber, out.state, out.value.output, depth + 1)
       if (!nested) unresolved = true
       else found.push(...nested)
     }
@@ -105,7 +107,7 @@ const checkOpenMap = async (fiber: Fiber, list: Extract<Value, { kind: "list" }>
   const receiver = mapper.target.receiver
   // Replay the same mapper at the same item and position. A candidate
   // identity determined by a second environment read must remain independent.
-  for (const repeated of invoke(rt, fork(fiber.state), mapper.frame, mapper.node, mapper.args[0], [item, index, receiver])) {
+  for (const repeated of await invoke(rt, fork(fiber.state), mapper.frame, mapper.node, mapper.args[0], [item, index, receiver])) {
     if (repeated.kind !== "done" || [...repeated.state.gaps.keys()].some((id) => !fiber.state.gaps.has(id))) {
       gap("The second render of this mapped element is unresolved.")
       continue
@@ -145,7 +147,7 @@ const checkOpenMap = async (fiber: Fiber, list: Extract<Value, { kind: "list" }>
     if (pair.kind !== "done" || !pair.value) continue
     for (const same of [false, true]) {
       const input = same ? item : second
-      for (const result of invoke(rt, fork(pair.state), mapper.frame, mapper.node, mapper.args[0], [input, other, receiver])) {
+      for (const result of await invoke(rt, fork(pair.state), mapper.frame, mapper.node, mapper.args[0], [input, other, receiver])) {
         if (result.kind !== "done" || result.value.kind === "atom" || [...result.state.gaps.keys()].some((id) => !pair.state.gaps.has(id))) {
           gap("A second mapper invocation has unresolved output or effects.")
           continue
@@ -155,7 +157,7 @@ const checkOpenMap = async (fiber: Fiber, list: Extract<Value, { kind: "list" }>
         if (!moved) continue
         const equal = sameKey(key, moved)
         if (same) {
-          const owners = stateOwners(fiber, result.state, node)
+          const owners = await stateOwners(fiber, result.state, node)
           if (!owners) {
             e.incomplete(INDEX, node.node, rt.component.name, "The list row has unresolved stateful descendants.")
             continue
@@ -244,7 +246,7 @@ export const checkKeys = async (fiber: Fiber, evidence: DeepEvidence, opts: Reac
   await walk(fiber.view.output)
   const previous = calls(fiber.renderEvents).some((call) => ["global:Date.now", "global:Math.random", "global:crypto.randomUUID"].includes(apiName(call.target) ?? ""))
   if (!previous) return
-  for (const result of render(fiber.rt, fork(fiber.state), fiber.view.args, fiber.closure)) {
+  for (const result of await render(fiber.rt, fork(fiber.state), fiber.view.args, fiber.closure)) {
     if (result.kind !== "done") continue
     const keys = (raw: Value, state: RunState): readonly { readonly node: Element; readonly key: Value }[] => {
       const node = concrete(raw)

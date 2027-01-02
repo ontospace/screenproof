@@ -1,7 +1,8 @@
 // Apply conservative AST-backed repair plans to the source analyzed by Screenproof.
+import { loadTypeScript } from "./ast-utils"
 import { join, resolve, sep } from "node:path"
 import type { ReceiptFinding } from "../receipt"
-import { applyTextEdits, hasParseErrors, hasSyntaxErrors, loadTypeScriptSync, type FindingSite, type FixContext, type TextEdit, type TsModule } from "./autofix-ast"
+import { applyTextEdits, hasParseErrors, hasSyntaxErrors, type FindingSite, type FixContext, type TextEdit, type TsModule } from "./autofix-ast"
 import { composeEdits, previewEdits, type AutofixDiff, type FixPlan } from "./autofix-edits"
 import { canonicalDirectory, readSourceSnapshot, replaceSource, sourcePathInBase } from "./autofix-file"
 import { fixMissingButtonType, fixNonControlClick, fixPlainTextHtml, fixTargetBlank } from "./autofix-rules-dom"
@@ -31,7 +32,7 @@ export interface AutofixOptions {
   readonly allowedOrigins?: readonly string[]
 }
 
-type RuleHandler = (ctx: FixContext, site: FindingSite, finding: ReceiptFinding) => TextEdit[]
+type RuleHandler = (ctx: FixContext, site: FindingSite, finding: ReceiptFinding) => Promise<TextEdit[]>
 
 const RULE_HANDLERS = new Map<string, RuleHandler>([
   ["deep/jank/non-passive-scroll-listener", fixNonPassiveScrollListener],
@@ -87,11 +88,11 @@ const groupFindings = (base: string, canonicalBase: string, findings: readonly R
   return groups
 }
 
-const collectPlans = (ctx: FixContext, findings: readonly LocatedFinding[]): FixPlan[] => {
+const collectPlans = async (ctx: FixContext, findings: readonly LocatedFinding[]): Promise<FixPlan[]> => {
   const plans: FixPlan[] = []
   for (const { finding, site } of findings) {
     const handler = RULE_HANDLERS.get(finding.code)
-    const edits = handler?.(ctx, site, finding) ?? []
+    const edits = (await handler?.(ctx, site, finding)) ?? []
     if (edits.length > 0) plans.push({ code: finding.code, edits, key: autofixFindingKey(finding) })
   }
   return plans
@@ -103,30 +104,30 @@ interface FileResult {
   readonly keys: readonly string[]
 }
 
-const applyFile = (ts: TsModule, root: string, file: string, findings: readonly LocatedFinding[], opts: AutofixOptions): FileResult | undefined => {
+const applyFile = async (ts: TsModule, root: string, file: string, findings: readonly LocatedFinding[], opts: AutofixOptions): Promise<FileResult | undefined> => {
   const path = join(root, file)
   const relativePath = file.split(sep).join("/")
   const checkedSource = opts.sources?.get(relativePath)
   if (opts.sources !== undefined && checkedSource === undefined) return undefined
   const snapshot = readSourceSnapshot(path)
   if (snapshot === undefined || (checkedSource !== undefined && checkedSource !== snapshot.source)) return undefined
-  const program = createDataflowProgram(ts, [{ path: relativePath, code: snapshot.source }])
+  const program = await createDataflowProgram(ts, [{ path: relativePath, code: snapshot.source }])
   const sf = program.getSourceFile(relativePath)
   if (sf === undefined || hasParseErrors(sf)) return undefined
   const ctx = { ts, sf, program, allowedOrigins: opts.allowedOrigins ?? [] }
-  const { edits, keys } = composeEdits(snapshot.source, collectPlans(ctx, findings))
+  const { edits, keys } = composeEdits(snapshot.source, await collectPlans(ctx, findings))
   if (edits.length === 0) return undefined
   const next = applyTextEdits(snapshot.source, edits)
-  if (next === snapshot.source || hasSyntaxErrors(ts, path, next)) return undefined
+  if (next === snapshot.source || (await hasSyntaxErrors(ts, path, next))) return undefined
   if (opts.dryRun !== true && !replaceSource(path, snapshot, next)) return undefined
   return { count: edits.length, diffs: previewEdits(relativePath, snapshot.source, edits), keys }
 }
 
 /** Apply supported findings, or report their edits without writing when dryRun is enabled. */
-export const applyAutofixes = (findings: readonly ReceiptFinding[], opts: AutofixOptions): AutofixResult => {
+export const applyAutofixes = async (findings: readonly ReceiptFinding[], opts: AutofixOptions): Promise<AutofixResult> => {
   const base = resolve(opts.baseDir)
   const canonical = canonicalDirectory(base)
-  const ts = loadTypeScriptSync()
+  const ts = await loadTypeScript()
   const fixableKeys = new Set<string>()
   if (canonical === undefined || ts === undefined) return { appliedCount: 0, fixedFiles: [], diffs: [], fixableKeys }
   const groups = groupFindings(base, canonical, findings)
@@ -134,7 +135,7 @@ export const applyAutofixes = (findings: readonly ReceiptFinding[], opts: Autofi
   const fixedFiles: string[] = []
   let appliedCount = 0
   for (const [file, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
-    const result = applyFile(ts, canonical, file, group, opts)
+    const result = await applyFile(ts, canonical, file, group, opts)
     if (result === undefined) continue
     appliedCount += result.count
     diffs.push(...result.diffs)

@@ -1,10 +1,12 @@
+import { forEachChildAsync } from "../../../lang/ts/async"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
 import { URL } from "node:url"
-import type { Expression, Node, SourceFile } from "typescript"
+import type { Expression, Node, SourceFile } from "../../../lang/ts"
 import type { SourceBatch, SourceInput } from "../../../standard/define"
-import { readCssDocument } from "../../../extract/css/document"
+import { readCssDocument, type DocumentElement } from "../../../extract/css/document"
 import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
-import { atDocumentOffset, scriptBodies } from "./html-scripts"
+import { atDocumentOffset } from "./html-scripts"
 import { IDB, LOCK, RACE, STORAGE, TRANSFER, WAIT, inDocument, type StorageRule } from "./model"
 
 export const origin = "https://screenproof.invalid"
@@ -108,9 +110,9 @@ export interface Project {
   readonly asset: (owner: string, reference: string) => string | undefined
 }
 
-export const ambient = (df: DataflowProgram, node: Node): boolean => {
-  const d = df.symbolOf(node)?.valueDeclaration
-  if (d === undefined) return df.symbolOf(node) === undefined
+export const ambient = async (df: DataflowProgram, node: Node): Promise<boolean> => {
+  const d = (await df.symbolOf(node))?.valueDeclaration
+  if (d === undefined) return (await df.symbolOf(node)) === undefined
   // The shared program gives built-ins a declaration file and a synthetic
   // library declaration. An authored value shadows the host name.
   return d.getSourceFile().isDeclarationFile
@@ -131,22 +133,22 @@ const candidateRules = new Map<string, readonly StorageRule[]>([
   ["sessionStorage", [STORAGE]],
 ])
 
-const selectCandidates = (df: DataflowProgram, sf: SourceFile): Candidate[] => {
+const selectCandidates = async (df: DataflowProgram, sf: SourceFile): Promise<Candidate[]> => {
   const { ts } = df
   const found: Candidate[] = []
-  const walk = (node: Node): void => {
+  const walk = async (node: Node): Promise<void> => {
     if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
       const rules = candidateRules.get(node.text)
       if (rules !== undefined) {
         const parent = node.parent
         const key = (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isElementAccessExpression(parent) && parent.argumentExpression === node)
-        if (key || (ts.isIdentifier(node) && ambient(df, node))) found.push({ node, rules })
+        if (key || (ts.isIdentifier(node) && (await ambient(df, node)))) found.push({ node, rules })
       }
     }
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier) && node.moduleSpecifier.text === "idb") found.push({ node, rules: [IDB] })
-    ts.forEachChild(node, walk)
+    await forEachChildAsync(node, walk)
   }
-  walk(sf)
+  await walk(sf)
   return found
 }
 
@@ -154,39 +156,39 @@ export const imports = (df: DataflowProgram, sf: SourceFile): string[] => {
   const { ts } = df
   return sf.statements.flatMap((node) => {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) return []
-    if (ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) return []
+    if (ts.isImportDeclaration(node) && isTypeOnlyImport(node.importClause)) return []
     if (ts.isExportDeclaration(node) && node.isTypeOnly) return []
     return node.moduleSpecifier !== undefined && ts.isStringLiteralLike(node.moduleSpecifier) ? [node.moduleSpecifier.text] : []
   })
 }
 
-const initializer = (df: DataflowProgram, expr: Expression): Expression | undefined => {
+const initializer = async (df: DataflowProgram, expr: Expression): Promise<Expression | undefined> => {
   const { ts } = df
   if (!ts.isIdentifier(expr)) return undefined
-  const declaration = df.symbolOf(expr)?.valueDeclaration
+  const declaration = (await df.symbolOf(expr))?.valueDeclaration
   if (declaration === undefined || !ts.isVariableDeclaration(declaration) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return undefined
   return declaration.initializer
 }
 
-const unalias = (df: DataflowProgram, expr: Expression): Expression => {
+const unalias = async (df: DataflowProgram, expr: Expression): Promise<Expression> => {
   const visited = new Set<Expression>()
   let value = unwrapExpr(df.ts, expr)
   while (!visited.has(value)) {
     visited.add(value)
-    const next = initializer(df, value)
+    const next = await initializer(df, value)
     if (next === undefined) return value
     value = unwrapExpr(df.ts, next)
   }
   return value
 }
 
-const platformName = (df: DataflowProgram, target: Expression): string | undefined => {
+const platformName = async (df: DataflowProgram, target: Expression): Promise<string | undefined> => {
   const { ts } = df
-  const value = unalias(df, target)
-  if (ts.isIdentifier(value) && ambient(df, value)) return value.text
+  const value = await unalias(df, target)
+  if (ts.isIdentifier(value) && (await ambient(df, value))) return value.text
   if (ts.isPropertyAccessExpression(value)) {
-    const receiver = unalias(df, value.expression)
-    if (ts.isIdentifier(receiver) && ambient(df, receiver) && ["window", "globalThis", "self"].includes(receiver.text)) return value.name.text
+    const receiver = await unalias(df, value.expression)
+    if (ts.isIdentifier(receiver) && (await ambient(df, receiver)) && ["window", "globalThis", "self"].includes(receiver.text)) return value.name.text
   }
   return undefined
 }
@@ -196,14 +198,14 @@ interface ReferenceText {
   readonly moduleRelative: boolean
 }
 
-const literalReference = (df: DataflowProgram, expr: Expression | undefined): ReferenceText | undefined => {
+const literalReference = async (df: DataflowProgram, expr: Expression | undefined): Promise<ReferenceText | undefined> => {
   const { ts } = df
   if (expr === undefined) return undefined
-  const e = unalias(df, expr)
+  const e = await unalias(df, expr)
   if (ts.isStringLiteralLike(e)) return { url: e.text, moduleRelative: false }
-  if (ts.isNewExpression(e) && platformName(df, e.expression) === "URL") {
+  if (ts.isNewExpression(e) && (await platformName(df, e.expression)) === "URL") {
     const [specifier, base] = e.arguments ?? []
-    const input = specifier === undefined ? undefined : unalias(df, specifier)
+    const input = specifier === undefined ? undefined : await unalias(df, specifier)
     if (
       input !== undefined &&
       ts.isStringLiteralLike(input) &&
@@ -222,14 +224,14 @@ interface References {
   readonly documents: string[]
 }
 
-const resourceReferences = (df: DataflowProgram, sf: SourceFile, asset: Project["asset"], documentBases: readonly string[]): References => {
+const resourceReferences = async (df: DataflowProgram, sf: SourceFile, asset: Project["asset"], documentBases: readonly string[]): Promise<References> => {
   const { ts } = df
   const scripts: string[] = []
   const documents: string[] = []
   const path = fileOf(sf)
-  const walk = (node: Node): void => {
-    if (ts.isNewExpression(node) && ["Worker", "SharedWorker"].includes(platformName(df, node.expression) ?? "")) {
-      const ref = literalReference(df, node.arguments?.[0])
+  const walk = async (node: Node): Promise<void> => {
+    if (ts.isNewExpression(node) && ["Worker", "SharedWorker"].includes((await platformName(df, node.expression)) ?? "")) {
+      const ref = await literalReference(df, node.arguments?.[0])
       if (ref !== undefined) {
         const bases = ref.moduleRelative ? [path] : [path, ...documentBases]
         for (const owner of bases) {
@@ -238,8 +240,8 @@ const resourceReferences = (df: DataflowProgram, sf: SourceFile, asset: Project[
         }
       }
     }
-    if (ts.isCallExpression(node) && platformName(df, node.expression) === "open") {
-      const ref = literalReference(df, node.arguments[0])
+    if (ts.isCallExpression(node) && (await platformName(df, node.expression)) === "open") {
+      const ref = await literalReference(df, node.arguments[0])
       if (ref !== undefined) {
         const bases = ref.moduleRelative ? [path] : [path, ...documentBases]
         for (const owner of bases) {
@@ -248,10 +250,16 @@ const resourceReferences = (df: DataflowProgram, sf: SourceFile, asset: Project[
         }
       }
     }
-    ts.forEachChild(node, walk)
+    await forEachChildAsync(node, walk)
   }
-  walk(sf)
+  await walk(sf)
   return { scripts, documents }
+}
+
+/** Template contents are inert: their scripts do not run and their frames do not load. */
+const isInert = (element: DocumentElement): boolean => {
+  for (let owner = element.parent; owner !== undefined; owner = owner.parent) if (owner.tag === "template") return true
+  return false
 }
 
 const docPlan = (path: string, html: string, asset: Project["asset"], inline: SourceInput[]): DocumentPlan => {
@@ -260,11 +268,12 @@ const docPlan = (path: string, html: string, asset: Project["asset"], inline: So
   let incomplete: string | undefined
   const classic: Script[] = []
   const deferred: Script[] = []
-  const bodies = scriptBodies(html)
   let index = 0
   for (const element of parsed.elements) {
     if (element.tag !== "script") continue
-    const body = bodies[index++]
+    index += 1
+    if (isInert(element)) continue
+    const body = element.raw
     const type = element.attributes.get("type")?.toLowerCase().trim()
     if (type !== undefined && type !== "module" && type !== "" && type !== "text/javascript" && type !== "application/javascript") continue
     const src = element.attributes.get("src")
@@ -282,7 +291,7 @@ const docPlan = (path: string, html: string, asset: Project["asset"], inline: So
   if (parsed.elements.some((element) => element.tag === "base")) incomplete = "A document base URL changes runtime resource resolution."
   if (parsed.elements.some((element) => element.attributes.has("onload"))) incomplete = "An inline load handler requires full DOM event registration."
   const frames: string[] = []
-  for (const frame of parsed.elements.filter((element) => element.tag === "iframe")) {
+  for (const frame of parsed.elements.filter((element) => element.tag === "iframe" && !isInert(element))) {
     const src = frame.attributes.get("src")
     const resolved = src === undefined ? undefined : relativeUrl(path, src)
     if (
@@ -300,7 +309,7 @@ const docPlan = (path: string, html: string, asset: Project["asset"], inline: So
   return { path, scripts: [...classic, ...deferred], frames, incomplete }
 }
 
-export const lowerProject = (ctx: SourceBatch): Project | undefined => {
+export const lowerProject = async (ctx: SourceBatch): Promise<Project | undefined> => {
   const files = new Set(ctx.codeFiles.map((entry) => entry.path))
   const dependency = (owner: string, reference: string): string | undefined => resolveLocalTsImport(owner, reference, files)
   const asset = (owner: string, reference: string): string | undefined => {
@@ -326,7 +335,7 @@ export const lowerProject = (ctx: SourceBatch): Project | undefined => {
   }
   const sources = [...ctx.codeFiles, ...inline]
   const inputs = moduleScripts.size === 0 ? sources : sources.map((file) => (moduleScripts.has(file.path) ? { ...file, code: file.code + "\nexport {};\n" } : file))
-  const df = getOrCreateDataflowProgram(ctx.ts, inputs)
+  const df = await getOrCreateDataflowProgram(ctx.ts, inputs)
   const byFile = new Map<string, Candidate[]>()
   const links = new Map<string, References>()
   const subordinate = new Set<string>()
@@ -339,9 +348,9 @@ export const lowerProject = (ctx: SourceBatch): Project | undefined => {
     if (sf === undefined) continue
     const document = scriptUrls.get(path)
     if (document !== undefined) inDocument(sf, document)
-    byFile.set(path, selectCandidates(df, sf))
+    byFile.set(path, await selectCandidates(df, sf))
     const bases = [...documents.values()].filter((entry) => entry.scripts.some((script) => script.path === path)).map((entry) => entry.path)
-    const references = resourceReferences(df, sf, asset, bases)
+    const references = await resourceReferences(df, sf, asset, bases)
     for (const specifier of imports(df, sf)) {
       const target = dependency(path, specifier)
       if (target !== undefined) references.scripts.push(target)

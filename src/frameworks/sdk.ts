@@ -1,14 +1,19 @@
 // Public SDK for authoring, composing, and testing Screenproof framework plugins.
 import { existsSync, readFileSync } from "node:fs"
 import { basename, resolve } from "node:path"
+import { inheritLanguages, type FileQuery, type ListFiles, type ReadSource } from "../kernel/project-sources"
+import { indexFiles } from "../kernel/sources"
+import type { LanguageId } from "../lang/registry"
+import type { ProjectSource, SourceIssue, SourceModels, SourceOf, SourceResult, UnavailableSource } from "../lang/sources"
 import { createPluginAst, createPluginAstSync } from "../plugins/ast"
 import type { PluginAstCall, PluginAstExport, PluginAstFile, PluginAstFunction, PluginAstImport, PluginAstJsxElement, PluginAstOptions } from "../plugins/ast"
 import { loadTypeScript, type TsModule } from "../verify/ast-utils"
 import { proveDafnyWithBayleaf, type BayleafBackend } from "../verify/bayleaf"
 import { proveAgainstFrameworkKernel, type BuiltinKernelId, type ComposeKernelOptions, type ComposeKernelResult, type KernelId } from "../verify/kernel-compose"
 import { checkDafnyVacuity } from "../verify/vacuity"
-import { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin, runFramework, withFrameworkParseAst } from "./registry"
+import { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin, runFramework, withFrameworkParseAst, withFrameworkSources } from "./registry"
 import type {
+  FrameworkAuthorContext,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,
@@ -24,6 +29,8 @@ export type {
   BuiltinKernelId,
   ComposeKernelOptions,
   ComposeKernelResult,
+  FileQuery,
+  FrameworkAuthorContext,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,
@@ -33,6 +40,8 @@ export type {
   FrameworkVerifyContext,
   FrameworkVerifyOutput,
   KernelId,
+  LanguageId,
+  ListFiles,
   PluginAstCall,
   PluginAstExport,
   PluginAstFile,
@@ -40,10 +49,18 @@ export type {
   PluginAstImport,
   PluginAstJsxElement,
   PluginAstOptions,
+  ProjectSource,
+  ReadSource,
+  SourceIssue,
+  SourceModels,
+  SourceOf,
+  SourceResult,
+  UnavailableSource,
 }
 
 export interface FrameworkPluginFixture {
   readonly name: string
+  /** Files in any language. As in the CLI, `codeFiles` has only TypeScript and JavaScript. `files` and `source` give the others. */
   readonly files: readonly FrameworkSourceFile[]
   readonly expectedRuleIds?: readonly string[]
   readonly skipSmt?: boolean
@@ -92,9 +109,9 @@ const RAW_SOLVER_NOISE_RE =
   /DafnyDt!|poly!|\bv_\d+__|\bcall_arg_[A-Za-z0-9_]+|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
 
 const normalizeVerify =
-  (verify: FrameworkPluginInput["verify"]): FrameworkPlugin["verify"] =>
+  (plugin: FrameworkPluginInput): FrameworkPlugin["verify"] =>
   async (ctx) => {
-    const out = await verify(ctx)
+    const out = await plugin.verify(withFrameworkSources(ctx, plugin))
     return {
       findings: out.findings,
       proved: out.proved,
@@ -107,28 +124,38 @@ const normalizeVerify =
 export const defineFrameworkPlugin = (plugin: FrameworkPluginInput): FrameworkPlugin => {
   if (plugin.id.trim().length === 0) throw new Error("Framework plugin id must be non-empty.")
   if (plugin.displayName.trim().length === 0) throw new Error(`Framework plugin "${plugin.id}" displayName must be non-empty.`)
-  return { ...plugin, apiVersion: plugin.apiVersion ?? 1, verify: normalizeVerify(plugin.verify) }
+  return inheritLanguages({
+    ...plugin,
+    apiVersion: plugin.apiVersion ?? 1,
+    cue: (ctx: FrameworkVerifyContext) => plugin.cue(withFrameworkSources(ctx, plugin)),
+    verify: normalizeVerify(plugin),
+  })
 }
 
 /** Compose a user-extracted Dafny module against a verified Screenproof framework kernel. */
 export const composeWithKernel = (opts: ComposeKernelOptions): Promise<ComposeKernelResult> => proveAgainstFrameworkKernel(opts)
 
-const isTsxPath = (filePath: string): boolean => /\.[jt]sx$/.test(filePath)
 const optTimeout = (ms: number | undefined): { readonly timeoutMs?: number } => (ms !== undefined ? { timeoutMs: ms } : {})
 const optBackend = (b: BayleafBackend | undefined): { readonly bayleafBackend?: BayleafBackend } => (b !== undefined ? { bayleafBackend: b } : {})
 
-const buildFixtureContext = (fixture: FrameworkPluginFixture, defaults: FrameworkPluginTestFixtures, ts: TsModule | undefined): FrameworkVerifyContext =>
-  withFrameworkParseAst(
+const buildFixtureContext = (fixture: FrameworkPluginFixture, defaults: FrameworkPluginTestFixtures, ts: TsModule | undefined): FrameworkVerifyContext => {
+  const byPath = new Map(fixture.files.map((file) => [file.path, file]))
+  const project = { rootDir: ".", files: [...byPath.keys()], readFile: (path: string) => byPath.get(path)?.code }
+  const { codeFiles, tsxFiles } = indexFiles(project)
+  const supplied = ({ path }: { readonly path: string }) => byPath.get(path)!
+  return withFrameworkParseAst(
     {
-      codeFiles: fixture.files,
-      tsxFiles: fixture.files.filter((f) => isTsxPath(f.path)),
-      allProjectPaths: fixture.files.map((f) => f.path),
+      project,
+      codeFiles: codeFiles.map(supplied),
+      tsxFiles: tsxFiles.map(supplied),
+      allProjectPaths: project.files,
       skipSmt: fixture.skipSmt ?? false,
       ...optTimeout(fixture.timeoutMs ?? defaults.timeoutMs),
       ...optBackend(fixture.bayleafBackend ?? defaults.bayleafBackend),
     },
     ts
   )
+}
 
 const checkCounterexampleClean = (ce: string | undefined): boolean => ce === undefined || !RAW_SOLVER_NOISE_RE.test(ce)
 

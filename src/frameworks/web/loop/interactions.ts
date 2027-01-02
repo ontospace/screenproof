@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "../storage/model"
 import { scalar } from "../storage/values"
 import { LoopElement, LoopEvent, LoopTarget } from "./dom-values"
@@ -56,7 +56,7 @@ export class InteractionPlan {
       this.keyTargets.add(keyIdentity)
       const key = loop.choose([undefined, "Escape", "Enter", "a"], "input", "keyboard gesture:" + keyIdentity)
       const dispatch = (type: string) =>
-        function* () {
+        async function* () {
           const target = tree.focusTarget ?? tree.body
           const event = new LoopEvent(type, true, true, true)
           event.setProperty("key", scalar(key))
@@ -69,7 +69,7 @@ export class InteractionPlan {
           realm,
           "UserInteraction",
           "Keyboard press",
-          function* () {
+          async function* () {
             yield* dispatch("keydown")()
             if (!loop.stopped) loop.enqueue(realm, "UserInteraction", "Keyboard release", dispatch("keyup"), { site })
           },
@@ -92,7 +92,7 @@ export class InteractionPlan {
       realm,
       "UserInteraction",
       "Edit text control",
-      function* () {
+      async function* () {
         if (!tree.pointerEligible(edit)) return
         yield* tree.focus(edit, true)
         if (!edit.linked || loop.stopped) return
@@ -107,7 +107,7 @@ export class InteractionPlan {
             realm,
             "UserInteraction",
             "Commit text control",
-            function* () {
+            async function* () {
               if (edit.linked) yield* events.dispatch(edit, new LoopEvent("change", true, false, true), realm, true)
             },
             { site }

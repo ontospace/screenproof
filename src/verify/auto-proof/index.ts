@@ -29,7 +29,7 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
       ...none,
       trustBoundary: [{ surface: "auto-proof:typescript", reason: "TypeScript compiler is unavailable.", mitigation: "Install TypeScript to lower automatic proof obligations." }],
     }
-  const program = getOrCreateDataflowProgram(ts, chosen)
+  const program = await getOrCreateDataflowProgram(ts, chosen)
   const all: TsSourceFile[] = []
   const paths = new Map<TsSourceFile, string>()
   for (const f of chosen) {
@@ -54,7 +54,7 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
     for (let i = next++; i < entries.length && !opts.signal?.aborted; i = next++) {
       const [sf, path] = entries[i]!
       const start = performance.now()
-      const lowered = lowerProgram(program, link(sf), new Set([sf]), shared)
+      const lowered = await lowerProgram(program, await link(sf), new Set([sf]), shared)
       const mid = performance.now()
       const result = await reportFloatProgram(lowered, new Map([[sf, path]]))
       reports[i] = result

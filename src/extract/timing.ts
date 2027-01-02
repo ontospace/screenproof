@@ -4,9 +4,9 @@ import type { TimedAutomaton, TimingProperty } from "../check/timing/types"
 import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } from "../verify/ast-utils"
 import { findEnclosingFunction, getCalleeName } from "./ast-helpers"
 
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
-type TsExpression = import("typescript").Expression
+type TsNode = import("../lang/ts").Node
+type TsSourceFile = import("../lang/ts").SourceFile
+type TsExpression = import("../lang/ts").Expression
 
 /** Extracted `TimedAutomaton` paired with derived properties and source location. */
 export interface ExtractedTimedAutomaton {
@@ -172,7 +172,7 @@ const isUseEffectCallback = (ts: TsModule, scope: TsNode): boolean => {
 export const extractTiming = async (options: ExtractTimingOptions): Promise<TimingExtractionResult> => {
   const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return { automata: [], sseFsms: [] }
-  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? await parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined) return { automata: [], sseFsms: [] }
 
   const numericConsts = new Map<string, number>()

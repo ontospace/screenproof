@@ -1,3 +1,4 @@
+import { mapAsync } from "../lang/ts/async"
 import { verifyRouteTable } from "../check/routing"
 import { byOwner, ownerKey } from "../check/routing/machine"
 import { extractRoutes } from "../extract/routes"
@@ -11,17 +12,17 @@ const catalogues = new WeakMap<
   {
     readonly paths: readonly string[]
     readonly ts: SourceBatch["ts"]
-    readonly result: ReturnType<typeof extractRoutes>
+    readonly result: Awaited<ReturnType<typeof extractRoutes>>
   }
 >()
 
 /** Share one route extraction between the framework and routing passes. */
-export const routesOf = (ctx: Pick<SourceBatch, "ts" | "opts" | "codeFiles" | "getAst">) => {
+export const routesOf = async (ctx: Pick<SourceBatch, "ts" | "opts" | "codeFiles" | "getAst">) => {
   const paths = ctx.opts.project.files
   const prior = catalogues.get(ctx.codeFiles)
   if (prior?.paths === paths && prior.ts === ctx.ts) return prior.result
-  const files = ctx.codeFiles.map((f) => ({ source: f.code, filePath: f.path, sourceFile: ctx.getAst(f.path, f.code) }))
-  const result = extractRoutes({ filePaths: paths, ts: ctx.ts, files })
+  const files = await mapAsync(ctx.codeFiles, async (f) => ({ source: f.code, filePath: f.path, sourceFile: await ctx.getAst(f.path, f.code) }))
+  const result = await extractRoutes({ filePaths: paths, ts: ctx.ts, files })
   catalogues.set(ctx.codeFiles, { paths, ts: ctx.ts, result })
   return result
 }

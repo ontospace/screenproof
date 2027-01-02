@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { DOM } from "./dom"
 import { Boundary, location } from "./model"
 import { Native, RecordValue, type Value } from "./values"
@@ -37,19 +37,19 @@ export class RenderModel {
   ) {}
 
   hook(name: string): Native | undefined {
-    return hooks.has(name) ? new Native(`React.${name}`, (args, node) => this.use(name, args, node)) : undefined
+    return hooks.has(name) ? new Native(`React.${name}`, async (args, node) => await this.use(name, args, node)) : undefined
   }
 
-  private effect(root: RenderRoot, slot: Slot, index: number, node: Node): void {
+  private async effect(root: RenderRoot, slot: Slot, index: number, node: Node): Promise<void> {
     if (!isCallable(slot.callback)) throw new Boundary("React effect callback is not a resolved local function.", node)
     const { schedule } = this.vm
-    if (isCallable(slot.cleanup)) this.vm.invoke(slot.cleanup, [], node)
+    if (isCallable(slot.cleanup)) await this.vm.invoke(slot.cleanup, [], node)
     const owner = `${root.key}#${index}`
-    slot.cleanup = schedule.within({ ...schedule.context, effect: owner, commit: root.commit }, () => this.vm.invoke(slot.callback, [], node))
+    slot.cleanup = await schedule.within({ ...schedule.context, effect: owner, commit: root.commit }, async () => await this.vm.invoke(slot.callback, [], node))
     if (slot.cleanup !== undefined && !isCallable(slot.cleanup)) throw new Boundary("The React effect does not return a modeled cleanup function.", node)
   }
 
-  private use(name: string, args: readonly Value[], node: Node): Value {
+  private async use(name: string, args: readonly Value[], node: Node): Promise<Value> {
     const root = this.current
     if (root === undefined) throw new Boundary("A React hook has no mounted component in the current projection.", node)
     const index = root.cursor++
@@ -60,15 +60,15 @@ export class RenderModel {
     const initial = args[0]
     if (name === "useState") {
       if (first) {
-        slot.value = isCallable(initial) ? this.vm.invoke(initial, [], node) : initial
-        slot.set = new Native("React state dispatch", ([proposed], at) => {
+        slot.value = isCallable(initial) ? await this.vm.invoke(initial, [], node) : initial
+        slot.set = new Native("React state dispatch", async ([proposed], at) => {
           if (this.current !== undefined) throw new Boundary("State updates during render are outside the committed effect model.", at)
-          const value = isCallable(proposed) ? this.vm.invoke(proposed, [slot.value], at) : proposed
+          const value = isCallable(proposed) ? await this.vm.invoke(proposed, [slot.value], at) : proposed
           if (Object.is(value, slot.value)) return undefined
           slot.value = value
           if (!root.queued) {
             root.queued = true
-            this.vm.schedule.task("react", 0, "React state commit", () => this.render(root), this.vm.schedule.context)
+            this.vm.schedule.task("react", 0, "React state commit", async () => await this.render(root), this.vm.schedule.context)
           }
           return undefined
         })
@@ -90,7 +90,7 @@ export class RenderModel {
     const changed = first || deps === undefined || previous === undefined || deps.some((value, position) => !Object.is(value, previous[position]))
     if (deps !== undefined) slot.deps = [...deps]
     if (name === "useMemo" || name === "useCallback") {
-      if (changed) slot.value = name === "useMemo" ? this.vm.invoke(initial, [], node) : initial
+      if (changed) slot.value = name === "useMemo" ? await this.vm.invoke(initial, [], node) : initial
       return slot.value
     }
     if (changed) slot.callback = initial
@@ -98,13 +98,13 @@ export class RenderModel {
     return undefined
   }
 
-  mount(component: Value, props: readonly Value[], node: Node): void {
+  async mount(component: Value, props: readonly Value[], node: Node): Promise<void> {
     const root = { component, props, node, slots: [], key: location(this.vm.site(node)), cursor: 0, commit: 0, queued: false }
     this.roots.push(root)
-    this.render(root)
+    await this.render(root)
   }
 
-  private render(root: RenderRoot): void {
+  private async render(root: RenderRoot): Promise<void> {
     if (root.commit >= 4) throw new Boundary("The React projection stopped after four successive commits.", root.node)
     root.commit += 1
     root.cursor = 0
@@ -112,22 +112,22 @@ export class RenderModel {
     const previous = this.current
     this.current = root
     try {
-      const result = this.vm.invoke(root.component, root.props, root.node)
-      this.dom.mount(result, root.key)
+      const result = await this.vm.invoke(root.component, root.props, root.node)
+      await this.dom.mount(result, root.key)
     } finally {
       this.current = previous
     }
     if (root.cursor !== root.slots.length) throw new Boundary("A React render skipped a previously active hook.", root.node)
     const effects = root.slots.flatMap((slot, index) => (slot.callback === undefined ? [] : [{ slot, index }]))
-    for (const { slot, index } of effects.filter(({ slot }) => slot.kind === "useLayoutEffect")) this.effect(root, slot, index, root.node)
+    for (const { slot, index } of effects.filter(({ slot }) => slot.kind === "useLayoutEffect")) await this.effect(root, slot, index, root.node)
     for (const { slot, index } of effects.filter(({ slot }) => slot.kind === "useEffect"))
-      this.vm.schedule.task("react", 0, "React passive effect", () => this.effect(root, slot, index, root.node))
+      this.vm.schedule.task("react", 0, "React passive effect", async () => await this.effect(root, slot, index, root.node))
     this.afterMount()
   }
 
-  cleanup(): void {
+  async cleanup(): Promise<void> {
     for (const root of this.roots) {
-      for (const slot of root.slots) if (isCallable(slot.cleanup)) this.vm.invoke(slot.cleanup, [], root.node)
+      for (const slot of root.slots) if (isCallable(slot.cleanup)) await this.vm.invoke(slot.cleanup, [], root.node)
     }
   }
 }

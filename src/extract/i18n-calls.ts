@@ -1,4 +1,5 @@
-import type * as ts from "typescript"
+import { flatMapAsync } from "../lang/ts/async"
+import type * as ts from "../lang/ts"
 import { callI18nAdapter, callTranslation, nextIntlHas, selectorKey } from "./i18n-adapters"
 import { packageBinding } from "./i18n-binding"
 import { invokeClosure, invokeExternalClosure } from "./i18n-flow"
@@ -46,7 +47,7 @@ const taint = (state: State, value: Value, seen: Set<number>): void => {
   if (!data.frozen || data.collection) state.heap.set(value.id, { fields, open: reason })
 }
 
-export const observeEscapedCallback = (ctx: Context, state: State, node: ts.Node, value: Value): void => {
+export const observeEscapedCallback = async (ctx: Context, state: State, node: ts.Node, value: Value): Promise<void> => {
   if (!hasKind(value, "closure")) return
   if (ctx.depth >= 24) {
     markOpen(ctx, node, "Callback recursion exceeds the translation analysis depth.")
@@ -54,7 +55,7 @@ export const observeEscapedCallback = (ctx: Context, state: State, node: ts.Node
   }
   const trial = fork(state)
   trial.provisional = true
-  const after = invokeExternalClosure(ctx, trial, value)
+  const after = await invokeExternalClosure(ctx, trial, value)
   const affectedCells = new Set<number>()
   const affectedObjects = new Set<number>()
   for (const outcome of after) {
@@ -69,11 +70,19 @@ export const observeEscapedCallback = (ctx: Context, state: State, node: ts.Node
   if (affectedCells.size || affectedObjects.size) {
     const repeated = fork(state)
     repeated.provisional = true
-    invokeExternalClosure(ctx, repeated, value)
+    await invokeExternalClosure(ctx, repeated, value)
   }
 }
 
-const callCallbackArray = (ctx: Context, state: State, node: ts.Node, method: NativeMethod, values: readonly Value[], args: readonly Value[], callee: string): Step[] => {
+const callCallbackArray = async (
+  ctx: Context,
+  state: State,
+  node: ts.Node,
+  method: NativeMethod,
+  values: readonly Value[],
+  args: readonly Value[],
+  callee: string
+): Promise<Step[]> => {
   const fn = args[0]
   type Iteration = { state: State; result: readonly Value[]; done?: Step }
   let variants: Iteration[] = [{ state, result: [] }]
@@ -81,7 +90,7 @@ const callCallbackArray = (ctx: Context, state: State, node: ts.Node, method: Na
     variants = cap(
       ctx,
       node,
-      variants.flatMap((row): Iteration[] => {
+      await flatMapAsync(variants, async (row): Promise<Iteration[]> => {
         if (row.done) return [row]
         const current = hasKind(method.receiver, "ref") ? row.state.heap.get(method.receiver.id) : undefined
         const item = current?.fields.get(String(i))
@@ -90,7 +99,7 @@ const callCallbackArray = (ctx: Context, state: State, node: ts.Node, method: Na
           return [{ ...row, done: { state: row.state, value } }]
         }
         if (!current?.fields.has(String(i)) && method.name !== "find") return [row]
-        const results = invokeValue(ctx, row.state, node, fn, [item, i, method.receiver], callee, args[1])
+        const results = await invokeValue(ctx, row.state, node, fn, [item, i, method.receiver], callee, args[1])
         return results.flatMap((result): Iteration[] => {
           if (result.thrown) return [{ ...row, state: result.state, done: result }]
           if (method.name === "map") {
@@ -184,7 +193,7 @@ const callStringMethod = (ctx: Context, state: State, method: NativeMethod, args
   }
 }
 
-const callArrayMethod = (ctx: Context, state: State, node: ts.Node, method: NativeMethod, args: readonly Value[], callee: string): Step[] => {
+const callArrayMethod = async (ctx: Context, state: State, node: ts.Node, method: NativeMethod, args: readonly Value[], callee: string): Promise<Step[]> => {
   const values = listOf(state, method.receiver)
   if (!values) return fulfilled(state, opaque(`unknown array contents at .${method.name}`))
   const [first, second] = args.map((arg) => concrete(state, arg))
@@ -194,7 +203,7 @@ const callArrayMethod = (ctx: Context, state: State, node: ts.Node, method: Nati
     if (data?.fields.has(String(index))) sparse[index] = value
   })
   if (method.name === "map" || method.name === "filter" || method.name === "some" || method.name === "find" || method.name === "every") {
-    return callCallbackArray(ctx, state, node, method, values, args, callee)
+    return await callCallbackArray(ctx, state, node, method, values, args, callee)
   }
   if (method.name === "includes" || method.name === "indexOf") {
     if (second !== undefined || (!scalar(first) && !hasKind(first, "string"))) return fulfilled(state, opaque(`unmodeled parameters for Array.${method.name}`))
@@ -326,15 +335,15 @@ const callStandard = (ctx: Context, state: State, node: ts.Node, name: string | 
   return undefined
 }
 
-const escape = (ctx: Context, state: State, node: ts.Node, value: Value, seen: Set<number>): void => {
+const escape = async (ctx: Context, state: State, node: ts.Node, value: Value, seen: Set<number>): Promise<void> => {
   if (hasKind(value, "ref")) {
     if (seen.has(value.id)) return
     const fields = state.heap.get(value.id)?.fields
     taint(state, value, new Set())
     seen.add(value.id)
-    for (const field of fields?.values() ?? []) escape(ctx, state, node, field, seen)
+    for (const field of fields?.values() ?? []) await escape(ctx, state, node, field, seen)
   } else if (hasKind(value, "closure")) {
-    observeEscapedCallback(ctx, state, node, value)
+    await observeEscapedCallback(ctx, state, node, value)
   } else if (hasKind(value, "translator") || (hasKind(value, "adapter") && value.name === "t")) {
     markOpen(ctx, node, "Translation function escapes to an unmodeled caller.")
   }
@@ -369,7 +378,7 @@ const callSet = (ctx: Context, state: State, node: ts.Node, method: NativeMethod
   )
 }
 
-export const constructValue = (ctx: Context, state: State, node: ts.Node, callee: Value, args: readonly Value[]): Value => {
+export const constructValue = async (ctx: Context, state: State, node: ts.Node, callee: Value, args: readonly Value[]): Promise<Value> => {
   if (hasKind(callee, "adapter") && callee.packageName === "standard" && callee.name === "Set") {
     const input = concrete(state, args[0])
     const items = input === undefined || input === null ? [] : typeof input === "string" ? [...input] : listOf(state, input)
@@ -380,48 +389,48 @@ export const constructValue = (ctx: Context, state: State, node: ts.Node, callee
     }
     return opaque("Set constructor iterable is outside the finite language")
   }
-  for (const arg of args) observeEscapedCallback(ctx, state, node, arg)
+  for (const arg of args) await observeEscapedCallback(ctx, state, node, arg)
   return opaque("opaque constructor result")
 }
 
-const invokeTranslation = (ctx: Context, state: State, node: ts.Node, translator: Translator, args: readonly Value[], callee: string): Step[] => {
-  const finish = (path: State, keys: Value): Step[] => fulfilled(path, callTranslation(ctx, path, node, translator, [keys, ...args.slice(1)], callee))
-  if (translator.api !== "i18next") return finish(state, args[0])
+const invokeTranslation = async (ctx: Context, state: State, node: ts.Node, translator: Translator, args: readonly Value[], callee: string): Promise<Step[]> => {
+  const finish = async (path: State, keys: Value): Promise<Step[]> => fulfilled(path, await callTranslation(ctx, path, node, translator, [keys, ...args.slice(1)], callee))
+  if (translator.api !== "i18next") return await finish(state, args[0])
   const array = listOf(state, args[0])
   const candidates = array ?? [args[0]]
-  if (!candidates.some((candidate) => hasKind(candidate, "closure"))) return finish(state, args[0])
+  if (!candidates.some((candidate) => hasKind(candidate, "closure"))) return await finish(state, args[0])
   let paths: { state: State; keys: Value[] }[] = [{ state, keys: [] }]
   const exceptions: Step[] = []
   for (const key of candidates) {
     paths = cap(
       ctx,
       node,
-      paths.flatMap((row) => {
+      await flatMapAsync(paths, async (row) => {
         if (!hasKind(key, "closure")) return [{ ...row, keys: [...row.keys, key] }]
         const id = ctx.execution.nextId++
         row.state.selectors.set(id, { version: 0, segments: [] })
-        return invokeClosure(ctx, row.state, node, key, [{ kind: "selector", id, version: 0 }]).flatMap((selected) => {
+        return await flatMapAsync(await invokeClosure(ctx, row.state, node, key, [{ kind: "selector", id, version: 0 }]), async (selected) => {
           if (selected.thrown) {
             exceptions.push(selected)
             return []
           }
-          const model = selectorKey(ctx, selected.state, translator, selected.value, args)
+          const model = await selectorKey(ctx, selected.state, translator, selected.value, args)
           selected.state.selectors.delete(id)
           return [{ state: selected.state, keys: [...row.keys, model] }]
         })
       })
     )
   }
-  return [...exceptions, ...paths.flatMap((row) => finish(row.state, array ? arrayOf(ctx, row.state, row.keys) : row.keys[0]))]
+  return [...exceptions, ...(await flatMapAsync(paths, async (row) => await finish(row.state, array ? arrayOf(ctx, row.state, row.keys) : row.keys[0])))]
 }
 
-export const invokeValue = (ctx: Context, state: State, node: ts.Node, value: Value, args: readonly Value[], callee: string, receiver?: Value): Step[] => {
-  if (hasKind(value, "closure")) return invokeClosure(ctx, state, node, value, args, receiver)
-  if (hasKind(value, "translator")) return invokeTranslation(ctx, state, node, value, args, callee)
+export const invokeValue = async (ctx: Context, state: State, node: ts.Node, value: Value, args: readonly Value[], callee: string, receiver?: Value): Promise<Step[]> => {
+  if (hasKind(value, "closure")) return await invokeClosure(ctx, state, node, value, args, receiver)
+  if (hasKind(value, "translator")) return await invokeTranslation(ctx, state, node, value, args, callee)
   if (hasKind(value, "native")) {
     if (value.name === "has" && hasKind(value.receiver, "translator")) return fulfilled(state, nextIntlHas(state, value.receiver, args[0]))
     if (hasKind(value.receiver, "ref") && state.heap.get(value.receiver.id)?.collection?.kind === "set") return callSet(ctx, state, node, value, args)
-    return hasKind(value.receiver, "ref") ? callArrayMethod(ctx, state, node, value, args, callee) : callStringMethod(ctx, state, value, args)
+    return hasKind(value.receiver, "ref") ? await callArrayMethod(ctx, state, node, value, args, callee) : callStringMethod(ctx, state, value, args)
   }
   if (hasKind(value, "adapter")) {
     if (value.packageName === "standard") {
@@ -430,10 +439,10 @@ export const invokeValue = (ctx: Context, state: State, node: ts.Node, value: Va
     } else if (value.packageName === "react") {
       const name = value.name
       const callback = args[0]
-      if (name === "useMemo" && hasKind(callback, "closure")) return invokeClosure(ctx, state, node, callback, [])
+      if (name === "useMemo" && hasKind(callback, "closure")) return await invokeClosure(ctx, state, node, callback, [])
       if (name === "useCallback") return fulfilled(state, callback)
       if (name === "useEffect" || name === "useLayoutEffect") {
-        observeEscapedCallback(ctx, state, node, callback)
+        await observeEscapedCallback(ctx, state, node, callback)
         return fulfilled(state, undefined)
       }
       if (name === "useRef") return fulfilled(state, allocate(ctx, state, new Map([["current", opaque("React mutable ref value across renders")]])))
@@ -442,21 +451,21 @@ export const invokeValue = (ctx: Context, state: State, node: ts.Node, value: Va
         const type = api.isCallExpression(node) ? node.typeArguments?.[0] : undefined
         if (!type) return fulfilled(state, arrayOf(ctx, state, [opaque("React state may change across renders"), opaque("React state setter")]))
         state.provisional = true
-        return typedInput(ctx, state, node, `state@${node.getStart()}`, checker.getTypeAtLocation(type)).map((row) => ({
+        return (await typedInput(ctx, state, node, `state@${node.getStart()}`, await checker.getTypeAtLocation(type))).map((row) => ({
           state: row.state,
           value: arrayOf(ctx, row.state, [row.value, opaque("React state setter")]),
         }))
       }
     } else {
-      const result = callI18nAdapter(ctx, state, node, value, args, callee)
+      const result = await callI18nAdapter(ctx, state, node, value, args, callee)
       if (!(typeof result === "object" && result !== null && result.kind === "unhandled")) return fulfilled(state, result)
     }
   }
   if (hasKind(value, "opaque") && value.translation) markOpen(ctx, node, `Cannot resolve translation callee "${callee}": ${value.reason}.`, callee)
   if (scalar(value)) return [{ state, value: opaque("call target is not callable"), thrown: true }]
   const seen = new Set<number>()
-  for (const arg of args) escape(ctx, state, node, arg, seen)
-  escape(ctx, state, node, receiver, seen)
+  for (const arg of args) await escape(ctx, state, node, arg, seen)
+  await escape(ctx, state, node, receiver, seen)
   const result = opaque(`return value of ${callee} is outside the modeled language`)
   if (!ctx.catchUnknown) return fulfilled(state, result)
   const thrown = fork(state)

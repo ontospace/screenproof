@@ -60,11 +60,11 @@ const buildResult = (entries: readonly ExtractedRouteMeta[], issues: readonly Ro
 /** A caller-supplied catalogue of Next.js and Expo file-system routes. */
 export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRoutesResult => buildResult(fileRoutes(filePaths).map(identify))
 
-const sourceFiles = (ts: TsModule, files: ExtractRoutesOptions["files"]): Map<string, TsSourceFile> => {
+const sourceFiles = async (ts: TsModule, files: ExtractRoutesOptions["files"]): Promise<Map<string, TsSourceFile>> => {
   const result = new Map<string, TsSourceFile>()
   for (const { filePath, sourceFile, source } of files ?? []) {
     if (sourceFile) result.set(filePath, sourceFile)
-    else if (source !== undefined) result.set(filePath, parseSourceFile(ts, filePath, source))
+    else if (source !== undefined) result.set(filePath, await parseSourceFile(ts, filePath, source))
   }
   return result
 }
@@ -73,18 +73,18 @@ const sourceFiles = (ts: TsModule, files: ExtractRoutesOptions["files"]): Map<st
 export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promise<ExtractRoutesResult> => {
   const ts = await loadTypeScript(options.ts)
   if (!ts) return buildResult([], [{ file: options.filePath, reason: "TypeScript is unavailable for route extraction." }])
-  const { routes, issues } = registeredRoutes(ts, sourceFiles(ts, [options]), true)
+  const { routes, issues } = await registeredRoutes(ts, await sourceFiles(ts, [options]), true)
   return buildResult(routes.map(identify), issues)
 }
 
 /** Router instances share a catalogue but never compete across entry points. */
 export const extractRoutes = async (options: ExtractRoutesOptions): Promise<ExtractRoutesResult> => {
   const ts = options.files?.length ? await loadTypeScript(options.ts) : undefined
-  const sources = ts ? sourceFiles(ts, options.files) : undefined
+  const sources = ts ? await sourceFiles(ts, options.files) : undefined
   const drafts = fileRoutes(options.filePaths ?? [], ts, sources)
   const issues: RouteIssue[] = []
   if (ts && sources) {
-    const registered = registeredRoutes(ts, sources)
+    const registered = await registeredRoutes(ts, sources)
     drafts.push(...registered.routes)
     issues.push(...registered.issues)
   } else if (options.files?.length) {

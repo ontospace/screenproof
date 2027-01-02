@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { cssWide, valueOf } from "../../../extract/css/cascade"
 import type { CssDocument, DocumentElement } from "../../../extract/css/document"
 import { LayoutUnsupported } from "../../../extract/css/reflow/geometry"

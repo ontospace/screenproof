@@ -17,8 +17,8 @@ const plans = new WeakMap<AngularObligation, FlattenPlan>()
 
 const writesIn = (events: readonly PathEvent[]): ReadonlySet<string> => new Set(events.flatMap((e) => (e.kind === "write" || e.kind === "state-write" ? [e.target] : [])))
 
-export const angularFlattenChecks = (program: ReactiveProgram, sf: TsSourceFile, file: string): readonly AngularObligation[] =>
-  lifecycleSites(program).flatMap(({ node, label, check }) => {
+export const angularFlattenChecks = async (program: ReactiveProgram, sf: TsSourceFile, file: string): Promise<readonly AngularObligation[]> =>
+  (await lifecycleSites(program)).flatMap(({ node, label, check }) => {
     const model = createPathModel(program)
     model.angularOwner = true
     const initial = initializePath(model)

@@ -15,7 +15,7 @@ export type SignalNode =
       readonly deps: readonly string[]
       /** Optional conditional/dynamic deps that may become active at runtime. */
       readonly dynamicDeps?: readonly string[]
-      readonly compute?: (values: Readonly<Record<string, unknown>>) => unknown
+      readonly compute?: (values: Readonly<Record<string, unknown>>) => Promise<unknown>
     }
   | {
       readonly id: string
@@ -136,12 +136,16 @@ const computeTopologicalOrder = (nodeMap: ReadonlyMap<string, SignalNode>): stri
   return order
 }
 
-const evalTopological = (nodeMap: ReadonlyMap<string, SignalNode>, order: readonly string[], baseValues: Readonly<Record<string, unknown>>): Record<string, unknown> => {
+const evalTopological = async (
+  nodeMap: ReadonlyMap<string, SignalNode>,
+  order: readonly string[],
+  baseValues: Readonly<Record<string, unknown>>
+): Promise<Record<string, unknown>> => {
   const values: Record<string, unknown> = { ...baseValues }
   for (const id of order) {
     const node = nodeMap.get(id)
     if (node?.kind === "computed" && node.compute !== undefined) {
-      values[id] = node.compute(values)
+      values[id] = await node.compute(values)
     }
   }
   return values
@@ -186,7 +190,7 @@ const findDiamonds = (nodeMap: ReadonlyMap<string, SignalNode>): { source: strin
  * diamond-dependency glitches under non-epoch schedulers, and unbatched
  * multi-signal cross-invariant violations.
  */
-export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
+export const verifySignalGraph = async (graph: SignalGraph): Promise<SignalReport> => {
   const nodeMap = new Map<string, SignalNode>()
   const findings: SignalFinding[] = []
   for (const node of graph.nodes) {
@@ -257,9 +261,9 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
   for (const node of graph.nodes) {
     if (node.kind === "source") baseValues[node.id] = node.initialValue
   }
-  const evalSnapshot = (base: Readonly<Record<string, unknown>>) => {
+  const evalSnapshot = async (base: Readonly<Record<string, unknown>>) => {
     try {
-      return evalTopological(nodeMap, order, base)
+      return await evalTopological(nodeMap, order, base)
     } catch {
       if (!findings.some((f) => f.code === "signal-model-incomplete" && f.nodeId === "<compute>")) {
         findings.push({
@@ -272,7 +276,7 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
       return { ...base }
     }
   }
-  let state = evalSnapshot(baseValues)
+  let state = await evalSnapshot(baseValues)
   const initial = state
   let scenario: string | undefined
 
@@ -296,13 +300,13 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
     if (isEpochAtomic) {
       const nextBase = { ...state }
       for (const w of update.writes) nextBase[w.signalId] = w.value
-      const nextState = evalSnapshot(nextBase)
+      const nextState = await evalSnapshot(nextBase)
       if (!update.batched && update.writes.length > 1) {
         // Even with epoch-atomic diamonds, separate unbatched source writes commit sequentially
         let stepState = { ...state }
         for (let i = 0; i < update.writes.length - 1; i += 1) {
           const w = update.writes[i]!
-          stepState = evalSnapshot({ ...stepState, [w.signalId]: w.value })
+          stepState = await evalSnapshot({ ...stepState, [w.signalId]: w.value })
           checkInvariants(stepState, `Unbatched update "${update.name}" violates invariant "$INV" after writing "${w.signalId}".`, { afterWrite: w })
         }
       }
@@ -318,7 +322,7 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
     let stepState = { ...state }
     for (let wi = 0; wi < update.writes.length; wi += 1) {
       const w = update.writes[wi]!
-      const consistent = evalSnapshot({ ...stepState, [w.signalId]: w.value })
+      const consistent = await evalSnapshot({ ...stepState, [w.signalId]: w.value })
       // Naive push along first branch before second branch updates
       for (const d of diamonds) {
         if (d.source !== w.signalId) continue
@@ -331,10 +335,10 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
           if (midId === undefined) continue
           const midNode = nodeMap.get(midId)
           if (midNode?.kind === "computed" && midNode.compute !== undefined) {
-            glitchState[midId] = midNode.compute(glitchState)
+            glitchState[midId] = await midNode.compute(glitchState)
           }
         }
-        const glitchValue = sinkNode.compute(glitchState)
+        const glitchValue = await sinkNode.compute(glitchState)
         const trueValue = consistent[d.sink]
         if (!Object.is(glitchValue, trueValue)) {
           findings.push({

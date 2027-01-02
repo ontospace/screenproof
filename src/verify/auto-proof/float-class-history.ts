@@ -57,21 +57,25 @@ export class ClassHistory {
   readonly #bindings: ReadonlySet<string>
   #revision = 0
 
-  constructor(
-    readonly initial: FlowState,
-    readonly self: Ref,
-    moduleBindings?: ReadonlySet<string>
-  ) {
+  static async create(initial: FlowState, self: Ref, moduleBindings?: ReadonlySet<string>): Promise<ClassHistory> {
     const shared = moduleBindings ? [...initial.heap].flatMap(([id, object]) => (object.classObject ? [value({ kind: "ref", id })] : [])) : []
     const roots = [...initial.cells].flatMap(([key, item]) => (!moduleBindings || moduleBindings.has(key) ? [item] : []))
     roots.push(...shared)
     // Foreign code can hold the object itself, even if initialization
     // overwrites all its fields before the first exported call.
     if (moduleBindings) for (const id of initial.escapedRefs) roots.push(value({ kind: "ref", id }))
-    this.#persistent = classRefGraph(initial, [self, ...roots])
-    this.#bindings = new Set(
-      [...initial.cells].flatMap(([key, v]) => (!moduleBindings || moduleBindings.has(key) || (v.kind === "ref" && this.#persistent.has(v.id)) ? [key] : []))
-    )
+    const persistent = await classRefGraph(initial, [self, ...roots])
+    const bindings = new Set([...initial.cells].flatMap(([key, v]) => (!moduleBindings || moduleBindings.has(key) || (v.kind === "ref" && persistent.has(v.id)) ? [key] : [])))
+    return new ClassHistory(initial, self, persistent, bindings)
+  }
+  private constructor(
+    readonly initial: FlowState,
+    readonly self: Ref,
+    persistent: Set<number>,
+    bindings: ReadonlySet<string>
+  ) {
+    this.#persistent = persistent
+    this.#bindings = bindings
   }
 
   tracksRef(id: number): boolean {
@@ -93,10 +97,10 @@ export class ClassHistory {
     }
   }
 
-  expose(s: FlowState, v: Value, readonlyArray = false): boolean {
+  async expose(s: FlowState, v: Value, readonlyArray = false): Promise<boolean> {
     let changed = false
     if (v.kind !== "ref" || (v.id === this.self.id && classAt(s, v))) return false
-    for (const id of classRefGraph(s, [v])) {
+    for (const id of await classRefGraph(s, [v])) {
       const store = s.heap.get(id)
       if (!this.#persistent.has(id) || this.#stores.has(id) || store?.frozen || store?.archived || (id === v.id && readonlyArray && store?.kind === "array")) continue
       this.#stores.add(id)

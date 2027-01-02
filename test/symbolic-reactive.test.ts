@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildAngularBatchModule, verifyAngularBatchWithBayleaf } from "../src/frameworks/angular/compose"
 import { extractAngularObligationsFromAst } from "../src/frameworks/angular/extract"
 import { buildSolidBatchModule, verifySolidObligationsWithBayleaf } from "../src/frameworks/solid/compose"
@@ -191,7 +191,7 @@ describe("Vue, Svelte, Solid, and Angular symbolic verification", () => {
   test("Vue composes ref tracking with the kernel and evaluates each watcher path separately", async () => {
     const vuePath = "examples/vue/WatchAsyncLeak.vue"
     const sfc = readFileSync(resolve(REPO_ROOT, vuePath), "utf8")
-    const obs = extractVueObligationsFromSfc(ts, undefined, vuePath, sfc)
+    const obs = await extractVueObligationsFromSfc(ts, undefined, vuePath, sfc)
     const cycleAt21 = obs.filter((o) => o.ruleId === "vue/watch-cycle-divergence" && o.line === 21)
     expect(cycleAt21.every((o) => o.safe)).toBe(true)
 
@@ -210,7 +210,7 @@ describe("Vue, Svelte, Solid, and Angular symbolic verification", () => {
       assertNoRawTokens(f?.counterexample)
     }
 
-    const safeObs = extractVueObligationsFromCodeFile(
+    const safeObs = await extractVueObligationsFromCodeFile(
       ts,
       undefined,
       "Safe.ts",
@@ -243,7 +243,7 @@ watch(n, async (next, _old, onCleanup) => {
       "$effect(() => { setInterval(() => {}, 100) })",
       "function add(x: number) { items.push(x) }",
     ].join("\n")
-    const obs = extractSvelteObligations(ts, "Bug.svelte.ts", code)
+    const obs = await extractSvelteObligations(ts, "Bug.svelte.ts", code)
     const built = buildSvelteBatchModule(obs)
     expect(built.source).not.toContain("method Check_")
     assertNoGroundLemmas(built.source)
@@ -266,7 +266,7 @@ export const Bad = ({ label }: { label: string }) => {
   createEffect(() => { setInterval(() => {}, 50) })
   return <div>{label}</div>
 }`
-    const obs = extractSolidFromSourceFile(ts, "Bad.tsx", parseSourceFile(ts, "Bad.tsx", code)).obligations
+    const obs = (await extractSolidFromSourceFile(ts, "Bad.tsx", await parseSourceFile(ts, "Bad.tsx", code))).obligations
     const batch = buildSolidBatchModule(obs)
     expect(batch.source).toContain("ReadPropSnapshot(PropUpdate(oldVal, newVal),")
     assertNoGroundLemmas(batch.source)
@@ -298,7 +298,7 @@ class Mixed {
   ngOnInit() { effect(() => { this.count.set(this.count() === 0 ? 1 : 0) }) }
   mutate(x: string) { this.items.push(x) }
 }`
-    const obs = extractAngularObligationsFromAst(ts, parseSourceFile(ts, "mixed.ts", code), "mixed.ts").obligations
+    const obs = (await extractAngularObligationsFromAst(ts, await parseSourceFile(ts, "mixed.ts", code), "mixed.ts")).obligations
     const dfy = buildAngularBatchModule("AngularSymCheck", obs)
     expect(dfy).toContain("e1: nat, e2: nat, aborted1: bool")
     expect(dfy).toContain("RunFlattenTrace(InitFlatten(op), trace)")
@@ -318,7 +318,7 @@ describe("React Deep symbolic transitions, reducers, sync-store, and leaf checks
   const cache = createVcCache()
 
   test("a reducer proof must depend on the aliased heap, return identity and mutation guards", async () => {
-    const check = (branch: string) =>
+    const check = async (branch: string) =>
       verifyBailoutContracts(
         [
           {

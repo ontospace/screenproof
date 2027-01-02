@@ -1,5 +1,8 @@
 // P19 inter-procedural PII/Secret taint-to-sink and pre-submit form barrier analyzer over TS/TSX AST.
+import { mapAsync } from "../../lang/ts/async"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
 import { getCachedAst, loadTypeScript } from "../ast-utils"
+import { readTaintAnnotation } from "./annotation"
 import {
   DEFAULT_DECLASSIFIERS,
   DEFAULT_SINK_MAX_RANK,
@@ -10,7 +13,6 @@ import {
   joinTaint,
   matchDeclassifier,
   maxTaintRank,
-  parseTaintAnnotation,
   taintSetsEqual,
   type TaintLabel,
   type TaintSet,
@@ -19,7 +21,6 @@ import {
 import {
   calleeName,
   collectBindingNames,
-  collectLeadingComment,
   detectSink,
   getLine,
   hasInlineDeclassifyComment,
@@ -52,9 +53,9 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
   const sinkMaxRank = { ...DEFAULT_SINK_MAX_RANK, ...options.sinkMaxRank }
   const customSources = new Set((options.customSourceNames ?? []).map((s) => s.toLowerCase()))
 
-  const sourceFiles = sources.map((s) => ({
+  const sourceFiles = await mapAsync(sources, async (s) => ({
     path: s.path,
-    sf: s.sourceFile ?? getCachedAst(ts, options.astCache, s.path, s.code),
+    sf: s.sourceFile ?? (await getCachedAst(ts, options.astCache, s.path, s.code)),
   }))
 
   const knownPaths = new Set(sourceFiles.map((s) => normalizeModulePath(s.path)))
@@ -70,7 +71,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
     fnByFileAndName.set(normPath, localMap)
 
     for (const stmt of sf.statements) {
-      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause && !isTypeOnlyImport(stmt.importClause)) {
         const target = resolveImportedPath(normPath, stmt.moduleSpecifier.text, knownPaths)
         if (target === undefined) continue
         if (stmt.importClause.name) {
@@ -89,7 +90,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       }
     }
 
-    const collect = (node: import("typescript").Node): void => {
+    const collect = (node: import("../../lang/ts").Node): void => {
       if (isFunctionNode(ts, node)) {
         const name = resolveFnName(ts, node)
         const boundParams: BoundParam[] = []
@@ -156,7 +157,13 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
     findings.push(f)
   }
 
-  const analyzeScope = (sf: import("typescript").SourceFile, path: string, rootNode: import("typescript").Node, fnRec: FnRecord | undefined, emitFindings: boolean): boolean => {
+  const analyzeScope = (
+    sf: import("../../lang/ts").SourceFile,
+    path: string,
+    rootNode: import("../../lang/ts").Node,
+    fnRec: FnRecord | undefined,
+    emitFindings: boolean
+  ): boolean => {
     let changed = false
     const varEnv = new Map<string, TaintSet>()
     const paramOrigins = new Map<string, Set<number>>()
@@ -165,9 +172,10 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       for (const bp of fnRec.boundParams) {
         paramOrigins.set(bp.localName, new Set([bp.paramIndex]))
         const pNode = fnRec.node.parameters[bp.paramIndex]
-        const ann = pNode !== undefined ? parseTaintAnnotation(collectLeadingComment(ts, sf, pNode)) : undefined
-        const inferred = ann ?? labelFromName(bp.localName) ?? labelFromName(bp.sourceName)
-        if (inferred !== undefined) varEnv.set(bp.localName, [inferred])
+        const ann = pNode !== undefined ? readTaintAnnotation(ts, sf, pNode) : undefined
+        const named = ann === undefined ? (labelFromName(bp.localName) ?? labelFromName(bp.sourceName)) : undefined
+        const inferred = ann ?? (named === undefined ? undefined : [named])
+        if (inferred !== undefined) varEnv.set(bp.localName, joinTaint(PUBLIC_TAINT, inferred))
       }
     }
 
@@ -181,7 +189,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       return { taint, params }
     }
 
-    const evalExpr = (expr: import("typescript").Expression): EvalResult => {
+    const evalExpr = (expr: import("../../lang/ts").Expression): EvalResult => {
       if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr) || ts.isAwaitExpression(expr)) {
         return evalExpr(expr.expression)
       }
@@ -294,7 +302,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       })
     }
 
-    const checkSinkArgs = (node: import("typescript").CallExpression, name: string, argIndices: readonly number[], sinkKind: TaintSinkKind): void => {
+    const checkSinkArgs = (node: import("../../lang/ts").CallExpression, name: string, argIndices: readonly number[], sinkKind: TaintSinkKind): void => {
       const inlineDecl = hasInlineDeclassifyComment(sf.text, node.getStart(sf))
       const line = getLine(sf, node.getStart(sf))
       const loc = `${path}:${line}`
@@ -312,7 +320,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       }
     }
 
-    const recordReturn = (expr: import("typescript").Expression): void => {
+    const recordReturn = (expr: import("../../lang/ts").Expression): void => {
       if (fnRec === undefined) return
       const res = evalExpr(expr)
       const merged = joinTaint(fnRec.returnTaint, res.taint)
@@ -328,14 +336,14 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       }
     }
 
-    const walk = (node: import("typescript").Node): void => {
+    const walk = (node: import("../../lang/ts").Node): void => {
       if (node !== rootNode && isFunctionNode(ts, node)) return
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
         const res = evalExpr(node.initializer)
-        const ann = parseTaintAnnotation(collectLeadingComment(ts, sf, node.parent))
+        const ann = readTaintAnnotation(ts, sf, node.parent)
         const nameLbl = res.declassified === true ? undefined : labelFromName(node.name.text)
         const prev = varEnv.get(node.name.text) ?? PUBLIC_TAINT
-        let next = ann !== undefined ? joinTaint(res.taint, [ann]) : res.taint
+        let next = ann !== undefined ? joinTaint(res.taint, ann) : res.taint
         if (nameLbl !== undefined) next = joinTaint(next, [nameLbl])
         varEnv.set(node.name.text, joinTaint(prev, next))
         if (res.params.size > 0) paramOrigins.set(node.name.text, res.params)
@@ -384,7 +392,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
   for (const fnRec of fnRecords) {
     const body = fnRec.node.body
     if (body === undefined) continue
-    const scanCalls = (n: import("typescript").Node): void => {
+    const scanCalls = (n: import("../../lang/ts").Node): void => {
       if (n !== fnRec.node && isFunctionNode(ts, n)) return
       if (ts.isCallExpression(n)) {
         const name = calleeName(ts, n.expression)

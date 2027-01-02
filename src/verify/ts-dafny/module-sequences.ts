@@ -1,15 +1,21 @@
+import { forEachChildAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsModule, type TsSourceFile, type TsNode, type TsExpression } from "../ast-utils"
 import { memberUses } from "./module-enum-reads"
 import { declarationKey } from "./module-symbols"
 import type { IntrinsicRef } from "./intrinsic-bindings"
 
-type Declaration = import("typescript").VariableDeclaration
+type Declaration = import("../../lang/ts").VariableDeclaration
 const reads = new Set(["includes", "indexOf", "lastIndexOf", "at", "slice", "join"])
 
 /** A private literal is stable when there are no writes or escaping aliases.
  * A frozen literal may also be exported. The constant evaluator separately
  * requires every slot to contain a primitive, since freeze is shallow. */
-export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: TsExpression) => string | undefined, intrinsic?: (e: TsExpression) => IntrinsicRef | undefined) => {
+export const immutableSequences = async (
+  ts: TsModule,
+  sf: TsSourceFile,
+  binding: (e: TsExpression) => string | undefined | Promise<string | undefined>,
+  intrinsic?: (e: TsExpression) => IntrinsicRef | undefined | Promise<IntrinsicRef | undefined>
+) => {
   const candidates = new Map<string, Declaration>()
   const arrays = new Map<Declaration, readonly TsExpression[]>()
   if (!ts.isExternalModule(sf)) return arrays
@@ -19,7 +25,7 @@ export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: 
       if (!ts.isIdentifier(d.name) || !d.initializer) continue
       const source = unwrapExpr(ts, d.initializer)
       const call = ts.isCallExpression(source) && !source.questionDotToken && source.arguments.length === 1 ? source : undefined
-      const ref = call && intrinsic?.(call.expression)
+      const ref = call && (await intrinsic?.(call.expression))
       const frozen = call && ref?.owner === "Object" && ref.member === "freeze"
       if (!frozen && stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue
       const init = frozen ? unwrapExpr(ts, call.arguments[0]!) : source
@@ -46,7 +52,7 @@ export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: 
     const access = valueUse(member)
     return reads.has(member.name.text) && ts.isCallExpression(access.parent) && access.parent.expression === access
   }
-  const visit = (node: TsNode): void => {
+  const visit = async (node: TsNode): Promise<void> => {
     if (!arrays.size || ts.isTypeNode(node) || ts.isImportDeclaration(node)) return
     if (ts.isIdentifier(node)) {
       const p = node.parent
@@ -61,12 +67,12 @@ export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: 
         arrays.delete(d)
         return
       }
-      const site = binding(node)
+      const site = await binding(node)
       if (site === undefined || (site === declarationKey(d) && !observed(node))) arrays.delete(d)
       return
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  if (arrays.size) visit(sf)
+  if (arrays.size) await visit(sf)
   return arrays
 }

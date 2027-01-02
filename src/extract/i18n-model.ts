@@ -1,4 +1,4 @@
-import type * as ts from "typescript"
+import type * as ts from "../lang/ts"
 import type { I18nCatalogGuard, I18nKeyUse, I18nOpenObligation } from "../check/i18n/types"
 import type { DataflowProgram } from "../verify/ts-dataflow/index"
 

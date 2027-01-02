@@ -1,10 +1,15 @@
 // Generates zero-dependency `*.guarded.ts` runtime precondition validators from //@ requires / @screenproof-requires.
+import { syntaxErrorsOf } from "../lang/ts"
+import { mapAsync } from "../lang/ts/async"
+import { parseSource } from "../lang/ts/client"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { loadTypeScript } from "../verify/ast-utils"
+import { isScriptFile } from "../verify/script-files"
 import { hasContractDirective, parseContracts } from "../verify/ts-dafny/contracts"
 import { EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { scanProjectFiles } from "./fs-scan"
+import { lowerRuntimeContract } from "./guard-contract"
 
 export type GuardMode = "throw" | "log"
 
@@ -33,6 +38,8 @@ interface GuardParam {
   readonly isNumeric: boolean
   readonly isReal: boolean
   readonly canSnapshot: boolean
+  /** The declared type has an order, but it is not the order of numbers. */
+  readonly isOtherType: boolean
 }
 
 interface ExportedGuardTarget {
@@ -41,117 +48,17 @@ interface ExportedGuardTarget {
   readonly isDefault: boolean
   readonly params: readonly GuardParam[]
   readonly requires: readonly string[]
+  /** Parameters that a precondition compares as numbers. */
+  readonly numeric: ReadonlySet<string>
   readonly warnings: readonly string[]
 }
 
-const hasMod = (ts: typeof import("typescript"), node: import("typescript").Node, kind: import("typescript").SyntaxKind): boolean =>
+const hasMod = (ts: typeof import("../lang/ts"), node: import("../lang/ts").Node, kind: import("../lang/ts").SyntaxKind): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((m) => m.kind === kind) ?? false)
 
-const stripTrailingComment = (expr: string): string => {
-  let quote: string | undefined
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i]!
-    if (quote !== undefined) {
-      if (ch === "\\") i += 1
-      else if (ch === quote) quote = undefined
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === "`") quote = ch
-    else if (ch === "/" && expr[i + 1] === "/") return expr.slice(0, i).trim()
-  }
-  return expr.trim()
-}
-
-const rewriteLooseEquality = (expr: string): string => {
-  let out = ""
-  let quote: string | undefined
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i]!
-    if (quote !== undefined) {
-      out += ch
-      if (ch === "\\" && i + 1 < expr.length) out += expr[++i]!
-      else if (ch === quote) quote = undefined
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch
-      out += ch
-      continue
-    }
-    if ((ch === "=" || ch === "!") && expr[i + 1] === "=") {
-      if (expr[i + 2] === "=" || expr[i + 2] === ">") {
-        out += expr.slice(i, i + 3)
-        i += 2
-      } else {
-        out += `${ch}==`
-        i += 1
-      }
-      continue
-    }
-    out += ch
-  }
-  return out
-}
-
-const lowerImplication = (expr: string): string => {
-  const parts: string[] = []
-  let quote: string | undefined
-  let depth = 0
-  let start = 0
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i]!
-    if (quote !== undefined) {
-      if (ch === "\\") i += 1
-      else if (ch === quote) quote = undefined
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === "`") quote = ch
-    else if (ch === "(" || ch === "[" || ch === "{") depth += 1
-    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1)
-    else if (depth === 0 && expr.startsWith("==>", i)) {
-      parts.push(expr.slice(start, i).trim())
-      i += 2
-      start = i + 1
-    }
-  }
-  if (parts.length === 0) return expr
-  parts.push(expr.slice(start).trim())
-  return parts.reduceRight((rhs, lhs) => `(!(${lhs}) || (${rhs}))`)
-}
-
-const normalizePrecondition = (raw: string): string => rewriteLooseEquality(lowerImplication(stripTrailingComment(raw)))
-
-const stripStringLiterals = (expr: string): string => {
-  let out = ""
-  let quote: string | undefined
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i]!
-    if (quote !== undefined) {
-      if (ch === "\\") i += 1
-      else if (ch === quote) {
-        quote = undefined
-        out += '""'
-      }
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === "`") quote = ch
-    else out += ch
-  }
-  return out
-}
-
-const findUnsupportedDafnyOp = (expr: string): string | undefined => {
-  const scanned = stripStringLiterals(expr)
-  if (/<==>/.test(scanned)) return "<==>"
-  if (/\.(?:Some|None)\?/.test(scanned)) return ".Some?/.None?"
-  if (/\b(?:forall|exists|old)\b/.test(scanned)) return "forall/exists/old"
-  if (/(?<!\|)\|(?!\|)[^|\n]+?(?<!\|)\|(?!\|)/.test(scanned)) return "|...|"
-  return undefined
-}
-
-const hasFloatLiteral = (ts: typeof import("typescript"), node: import("typescript").Node): boolean => {
+const hasFloatLiteral = (ts: typeof import("../lang/ts"), node: import("../lang/ts").Node): boolean => {
   let found = false
-  const visit = (cur: import("typescript").Node): void => {
+  const visit = (cur: import("../lang/ts").Node): void => {
     if (found) return
     if (ts.isNumericLiteral(cur) && cur.text.includes(".")) {
       found = true
@@ -163,16 +70,16 @@ const hasFloatLiteral = (ts: typeof import("typescript"), node: import("typescri
   return found
 }
 
-const isNumericType = (ts: typeof import("typescript"), typeNode: import("typescript").TypeNode | undefined, init: import("typescript").Expression | undefined): boolean => {
+const isNumericType = (ts: typeof import("../lang/ts"), typeNode: import("../lang/ts").TypeNode | undefined, init: import("../lang/ts").Expression | undefined): boolean => {
   if (typeNode?.kind === ts.SyntaxKind.NumberKeyword) return true
   if (init !== undefined && ts.isNumericLiteral(init)) return true
   if (init !== undefined && ts.isPrefixUnaryExpression(init) && init.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(init.operand)) return true
   return false
 }
 
-const collectTargets = (ts: typeof import("typescript"), sf: import("typescript").SourceFile): readonly ExportedGuardTarget[] => {
+const collectTargets = async (ts: typeof import("../lang/ts"), sf: import("../lang/ts").SourceFile): Promise<readonly ExportedGuardTarget[]> => {
   const contracts = parseContracts(ts, sf)
-  const localFns = new Map<string, { readonly fn: import("typescript").FunctionLikeDeclarationBase; readonly anchor: import("typescript").Node }>()
+  const localFns = new Map<string, { readonly fn: import("../lang/ts").FunctionLikeDeclarationBase; readonly anchor: import("../lang/ts").Node }>()
   const reExports = new Map<string, string>()
 
   for (const stmt of sf.statements) {
@@ -184,7 +91,13 @@ const collectTargets = (ts: typeof import("typescript"), sf: import("typescript"
   }
 
   const out: ExportedGuardTarget[] = []
-  const pushTarget = (name: string, exportName: string, isDefault: boolean, fn: import("typescript").FunctionLikeDeclarationBase, anchor: import("typescript").Node): void => {
+  const pushTarget = async (
+    name: string,
+    exportName: string,
+    isDefault: boolean,
+    fn: import("../lang/ts").FunctionLikeDeclarationBase,
+    anchor: import("../lang/ts").Node
+  ): Promise<void> => {
     const leading = contracts.forNodeLeading(anchor)
     const blockStart = fn.body !== undefined && ts.isBlock(fn.body) ? contracts.forBlockStart(fn.body) : []
     const allDirs = [...leading, ...blockStart]
@@ -194,19 +107,22 @@ const collectTargets = (ts: typeof import("typescript"), sf: import("typescript"
         typeHints.set(c.varName, c.typeName)
       }
     }
-    const fnReal = (fn.body !== undefined && hasFloatLiteral(ts, fn.body)) || allDirs.some((d) => d.kind !== "type" && /\d+\.\d+/.test(d.expr))
+    const contractsRead = await mapAsync(
+      allDirs.filter((directive) => directive.kind !== "type"),
+      async (directive) => ({ directive, ...(await lowerRuntimeContract(directive.expr)) })
+    )
+    const fnReal = (fn.body !== undefined && hasFloatLiteral(ts, fn.body)) || contractsRead.some(({ hasFraction }) => hasFraction)
     const requires: string[] = []
     const warnings: string[] = []
-    for (const c of allDirs) {
-      if (c.kind !== "requires") continue
-      const stripped = stripTrailingComment(c.expr)
-      if (stripped.length === 0) continue
-      const unsupported = findUnsupportedDafnyOp(stripped)
-      if (unsupported !== undefined) {
-        warnings.push(`Skipped non-runtime precondition (${unsupported}) in "${exportName}": ${stripped}`)
+    const numeric = new Set<string>()
+    for (const { directive, code, unsupported, numeric: compared } of contractsRead) {
+      if (directive.kind !== "requires" || directive.expr.length === 0) continue
+      if (code === undefined) {
+        warnings.push(`Skipped non-runtime precondition (${unsupported}) in "${exportName}": ${directive.expr}`)
         continue
       }
-      requires.push(normalizePrecondition(stripped))
+      requires.push(code)
+      for (const param of compared) numeric.add(param)
     }
     if (requires.length === 0) return
     const params: GuardParam[] = fn.parameters.map((p) => {
@@ -221,22 +137,23 @@ const collectTargets = (ts: typeof import("typescript"), sf: import("typescript"
         isNumeric: isNum,
         isReal,
         canSnapshot,
+        isOtherType: p.type?.kind === ts.SyntaxKind.StringKeyword || p.type?.kind === ts.SyntaxKind.BigIntKeyword,
       }
     })
-    out.push({ name, exportName, isDefault, params, requires, warnings })
+    out.push({ name, exportName, isDefault, params, requires, numeric, warnings })
   }
 
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
       const isExp = hasMod(ts, stmt, ts.SyntaxKind.ExportKeyword)
       const isDef = hasMod(ts, stmt, ts.SyntaxKind.DefaultKeyword)
-      if (isExp) pushTarget(stmt.name.text, isDef ? "default" : stmt.name.text, isDef, stmt, stmt)
+      if (isExp) await pushTarget(stmt.name.text, isDef ? "default" : stmt.name.text, isDef, stmt, stmt)
       else localFns.set(stmt.name.text, { fn: stmt, anchor: stmt })
     } else if (ts.isVariableStatement(stmt)) {
       const isExp = hasMod(ts, stmt, ts.SyntaxKind.ExportKeyword)
       for (const decl of stmt.declarationList.declarations) {
         if (ts.isIdentifier(decl.name) && decl.initializer !== undefined && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
-          if (isExp) pushTarget(decl.name.text, decl.name.text, false, decl.initializer, stmt)
+          if (isExp) await pushTarget(decl.name.text, decl.name.text, false, decl.initializer, stmt)
           else localFns.set(decl.name.text, { fn: decl.initializer, anchor: stmt })
         }
       }
@@ -244,7 +161,7 @@ const collectTargets = (ts: typeof import("typescript"), sf: import("typescript"
   }
   for (const [localName, exportName] of reExports) {
     const entry = localFns.get(localName)
-    if (entry !== undefined) pushTarget(exportName, exportName, exportName === "default", entry.fn, entry.anchor)
+    if (entry !== undefined) await pushTarget(exportName, exportName, exportName === "default", entry.fn, entry.anchor)
   }
   return out
 }
@@ -257,57 +174,56 @@ const formatGuardCheck = (fnName: string, reqExpr: string, mode: GuardMode): str
 
 const buildImportSpecifier = (sourceAbs: string, outputAbs: string): string => {
   let rel = relative(dirname(outputAbs), sourceAbs).replaceAll("\\", "/")
-  rel = rel.replace(/\.(?:tsx?|mts|cts)$/, "")
+  if (/\.(?:tsx?|mts|cts)$/.test(rel)) rel = rel.replace(/\.(?:tsx?|mts|cts)$/, "")
   return rel.startsWith(".") ? rel : `./${rel}`
 }
 
-const inferredNumericFromReqs = (paramName: string, reqs: readonly string[]): boolean => {
-  const esc = paramName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const cmpRe = new RegExp(`(?:\\b${esc}\\b\\s*(?:[<>]=?)|[<>]=?\\s*\\b${esc}\\b)`)
-  return reqs.some((r) => cmpRe.test(r))
-}
-
-const buildGuardedSource = (
-  ts: typeof import("typescript"),
+const buildGuardedSource = async (
+  ts: typeof import("../lang/ts"),
   sourceAbs: string,
   outputAbs: string,
   targets: readonly ExportedGuardTarget[],
   mode: GuardMode
-): GeneratedGuardFile | undefined => {
+): Promise<GeneratedGuardFile | undefined> => {
   if (targets.length === 0) return undefined
   const warnings = targets.flatMap((t) => t.warnings)
+  const isJs = /\.(?:jsx?|mjs|cjs)$/i.test(sourceAbs)
+  const isCjs = /\.cjs$/i.test(sourceAbs)
+  const importSpec = buildImportSpecifier(sourceAbs, outputAbs)
   const wrappers = targets.map((t) => {
     const sigParams = t.params.map((p) => p.decl).join(", ")
     const callArgs = t.params.map((p) => p.name).join(", ")
-    const numParams = t.params.filter((p) => p.canSnapshot && (p.isNumeric || inferredNumericFromReqs(p.name, t.requires)))
+    const numParams = t.params.filter((p) => p.canSnapshot && (p.isNumeric || (!p.isOtherType && t.numeric.has(p.name))))
     const numChecks = numParams.map((p) => {
       const guard = p.isReal ? `typeof ${p.name} === "number" && Number.isFinite(${p.name})` : `typeof ${p.name} === "number" && Number.isSafeInteger(${p.name})`
       return formatGuardCheck(t.exportName, guard, mode)
     })
     const checks = [...numChecks, ...t.requires.map((expr) => formatGuardCheck(t.exportName, expr, mode))].join("\n")
-    const callee = t.isDefault ? "raw.default" : `raw.${t.exportName}`
+    const callee = t.isDefault ? (isCjs ? "raw" : "raw.default") : `raw.${t.exportName}`
     const body = [checks, `  return ${callee}(${callArgs})`].filter((l) => l.length > 0).join("\n")
-    if (t.isDefault) return `export default function ${t.name}(${sigParams}): ReturnType<typeof raw.default> {\n${body}\n}`
-    return `export function ${t.exportName}(${sigParams}): ReturnType<typeof raw.${t.exportName}> {\n${body}\n}`
+    const ret = isJs ? "" : t.isDefault ? ": ReturnType<typeof raw.default>" : `: ReturnType<typeof raw.${t.exportName}>`
+    if (isCjs) return `function ${t.name}(${sigParams}) {\n${body}\n}`
+    if (t.isDefault) return `export default function ${t.name}(${sigParams})${ret} {\n${body}\n}`
+    return `export function ${t.exportName}(${sigParams})${ret} {\n${body}\n}`
   })
-  const importSpec = buildImportSpecifier(sourceAbs, outputAbs)
-  const header = [
-    `// Generated by \`screenproof guard\` (${mode} mode) from //@ requires / @screenproof-requires.`,
-    `import * as raw from "${importSpec}"`,
-    `export * from "${importSpec}"`,
-  ].join("\n")
-  const code = `${header}\n\n${wrappers.join("\n\n")}\n`
-  const checkSf = ts.createSourceFile(basename(outputAbs), code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-  const diags = (checkSf as { readonly parseDiagnostics?: readonly import("typescript").Diagnostic[] }).parseDiagnostics ?? []
+  const header = isCjs
+    ? [`// Generated by \`screenproof guard\` (${mode} mode) from //@ requires / @screenproof-requires.`, `const raw = require(${JSON.stringify(importSpec)})`]
+    : [`// Generated by \`screenproof guard\` (${mode} mode) from //@ requires / @screenproof-requires.`, `import * as raw from "${importSpec}"`, `export * from "${importSpec}"`]
+  const footer = isCjs ? `\n\nmodule.exports = { ...raw, ${targets.map((t) => (t.exportName === t.name ? t.name : `${t.exportName}: ${t.name}`)).join(", ")} }` : ""
+  const code = `${header.join("\n")}\n\n${wrappers.join("\n\n")}${footer}\n`
+  const checkSf = await parseSource(basename(outputAbs), code)
+  const diags = syntaxErrorsOf(checkSf)
   if (diags.length > 0) {
-    const msg = ts.flattenDiagnosticMessageText(diags[0]!.messageText, "\n")
+    const msg = diags[0]!.text
     throw new Error(`Generated guard file "${outputAbs}" has a syntax error: ${msg}`)
   }
   return { sourcePath: sourceAbs, outputPath: outputAbs, functionNames: targets.map((t) => t.name), code, warnings }
 }
 
 const outputPathFor = (sourceAbs: string, rootDir: string, outDir: string | undefined): string => {
-  const base = sourceAbs.replace(/\.(?:tsx?|mts|cts)$/, ".guarded.ts")
+  const base = /\.(?:jsx?|mjs|cjs)$/i.test(sourceAbs)
+    ? sourceAbs.replace(/\.(?:jsx?|mjs|cjs)$/i, (ext) => `.guarded${ext.toLowerCase().replace("jsx", "js")}`)
+    : sourceAbs.replace(/\.(?:tsx?|mts|cts)$/i, ".guarded.ts")
   if (outDir === undefined) return base
   const rel = relative(rootDir, base)
   return join(resolve(outDir), rel.startsWith("..") ? basename(base) : rel)
@@ -327,15 +243,15 @@ export const generateGuardFiles = async (opts: GenerateGuardsOptions): Promise<G
   let skippedCount = 0
 
   for (const rel of relFiles) {
-    if (!/\.(?:tsx?|mts|cts)$/i.test(rel) || /\.guarded\.ts$/i.test(rel)) continue
+    if (!isScriptFile(rel) || /\.guarded\.(?:ts|js|mjs|cjs)$/i.test(rel)) continue
     const sourceAbs = resolve(rootDir, rel)
     const code = readFileSync(sourceAbs, "utf8")
     if (!hasContractDirective(code) && !/\/\/@\s*requires\b|@screenproof-requires\b/.test(code)) {
       skippedCount += 1
       continue
     }
-    const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.ES2024, true, rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-    const generated = buildGuardedSource(ts, sourceAbs, outputPathFor(sourceAbs, rootDir, opts.outDir), collectTargets(ts, sf), mode)
+    const sf = await parseSource(rel, code)
+    const generated = await buildGuardedSource(ts, sourceAbs, outputPathFor(sourceAbs, rootDir, opts.outDir), await collectTargets(ts, sf), mode)
     if (generated === undefined) {
       skippedCount += 1
       continue

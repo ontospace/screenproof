@@ -1,11 +1,12 @@
 // Regression tests for HTTP SSRF Set/Array allowlists, P0-3 origin/path guard hardening, P2-4 template head check, and no fabricated witnesses.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildHttpBatchModule, verifyHttpObligationsWithBayleaf } from "../src/frameworks/http/compose"
 import { extractHttpGuardObligations } from "../src/frameworks/http/guards"
 import { matchesResolvedBaseDir, matchSafeOriginTarget, solvePathObs, solveSsrfObs } from "../src/frameworks/http/guards-smt"
 
-const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const parse = async (file: string, code: string): Promise<ts.SourceFile> => await parseSource(file, code)
 
 describe("HTTP SSRF allowlists and R4 P0-3/P2-4 guard hardening", () => {
   test("accepts immutable const Set.has / Array.includes hostname & origin allowlists respecting polarity", async () => {
@@ -28,7 +29,7 @@ app.get("/arr-then-else", async (req, res) => {
   }
 })
 `
-    const obs = (await extractHttpGuardObligations(ts, parse("allow.ts", code), "allow.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
+    const obs = (await extractHttpGuardObligations(ts, await parse("allow.ts", code), "allow.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
     expect(obs.length).toBe(3)
     expect(obs[0]!.safe).toBe(true)
     expect(obs[1]!.safe).toBe(true)
@@ -51,7 +52,7 @@ app.get("/d", async (req, res) => { const u = new URL(String(req.query.url)); if
 app.get("/m", async (req, res) => { const u = new URL(String(req.query.url)); if (!MUT.has(u.hostname)) return res.status(403).end(); res.send(await (await fetch(u)).text()) })
 app.get("/k", async (req, res) => { const u = new URL(String(req.query.url)); if (!(ARR as any).has(u.hostname)) return res.status(403).end(); res.send(await (await fetch(u)).text()) })
 `
-    const obs = (await extractHttpGuardObligations(ts, parse("bad-allow.ts", code), "bad-allow.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
+    const obs = (await extractHttpGuardObligations(ts, await parse("bad-allow.ts", code), "bad-allow.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
     expect(obs.length).toBe(5)
     expect(obs.every((o) => !o.safe)).toBe(true)
   })
@@ -85,14 +86,14 @@ app.get("/path-prefixed-tpl", (req: any, res: any) => {
   res.status(403).end()
 })
 `
-    const obs = await extractHttpGuardObligations(ts, parse("r4-bypass.ts", code), "r4-bypass.ts")
+    const obs = await extractHttpGuardObligations(ts, await parse("r4-bypass.ts", code), "r4-bypass.ts")
     expect(obs.length).toBe(4)
     expect(obs.every((o) => !o.safe)).toBe(true)
 
     expect(matchesResolvedBaseDir("p", "/etc/", new Map())).toBe(false)
-    const sf = parse("rhs.ts", "new URL(url).hostname === req.query.allowedHost")
+    const sf = await parse("rhs.ts", "new URL(url).hostname === req.query.allowedHost")
     const expr = (sf.statements[0] as ts.ExpressionStatement).expression
-    expect(matchSafeOriginTarget(ts, expr, false)).toBeUndefined()
+    expect(await matchSafeOriginTarget(ts, expr, false)).toBeUndefined()
   })
 
   test("solveSsrfObs and solvePathObs never emit hardcoded fallback witnesses when no model is returned", async () => {

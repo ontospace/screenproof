@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "lib/labels.ts"
-const verify = (text: string, files?: Map<string, string>) => verifyTsModuleWithBayleaf(text, { ts, filePath, backend: "native", ...(files ? { files } : {}) })
+const verify = async (text: string, files?: Map<string, string>) => verifyTsModuleWithBayleaf(text, { ts, filePath, backend: "native", ...(files ? { files } : {}) })
 const proved = async (source: string, name: string, files?: Map<string, string>) => {
   const r = await verify(source, files)
   expect(r.status, r.reason).toBe("verified")

@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
@@ -5,7 +6,7 @@ import { probeFloat64Contracts } from "../src/verify/ts-dafny/fp-probe"
 import { decodeFpText, utf16Term } from "../src/verify/ts-dafny/fp-utf16"
 
 const ts = (await loadTypeScript())!
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "src/mixed.ts", resolveImports: false, backend: "native", timeoutMs: 15_000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "src/mixed.ts", resolveImports: false, backend: "native", timeoutMs: 15_000 })
 
 const equals = String.raw`
 export function matches(value: string | undefined, key: string, count: number): boolean {
@@ -58,8 +59,8 @@ it("keeps symbolic concatenation outside the exact equality model", async () => 
       return Number.isNaN(n) ? value + "a" : value
     }
   `
-  const source = ts.createSourceFile("src/concat.ts", code, ts.ScriptTarget.ESNext, true)
-  const module = lowerTsModule(ts, source)
+  const source = await parseSource("src/concat.ts", code)
+  const module = await lowerTsModule(ts, source)
   const [result] = await probeFloat64Contracts(module.functions, { module, timeoutMs: 15_000 })
   expect(result?.verdict).toBe("inconclusive")
   expect(result?.reason).toContain("symbolic string concatenation")

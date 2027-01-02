@@ -1,3 +1,4 @@
+import { readSmtModel, smtBoolean, smtInteger } from "../verify/smt-output"
 import type { CompiledObligation, Obligation, Term } from "./terms"
 
 type Value = boolean | bigint
@@ -61,12 +62,10 @@ const calculate = (t: Term, values: Map<string, Value>, bound: Map<string, Value
 export const replayObligation = (goal: Obligation, query: Extract<CompiledObligation, { ok: true }>, model?: string): string | undefined => {
   const values = new Map<string, Value>()
   const bound = new Map<string, Value>()
-  const defs = /\(define-fun\s+(spv\d+)\s*\(\s*\)\s*(?:Int|Bool)\s+(true|false|-?\d+|\(\s*-\s+\d+\s*\))\s*\)/g
-  for (const match of (model ?? "").matchAll(defs)) {
-    const name = query.symbols.get(match[1]!)
-    if (name === undefined) continue
-    const raw = match[2]!
-    values.set(name, raw === "true" || raw === "false" ? raw === "true" : BigInt(raw.replaceAll(/[()\s]/g, "")))
+  for (const [id, { value }] of readSmtModel(model) ?? []) {
+    const name = query.symbols.get(id)
+    const scalar = smtBoolean(value) ?? smtInteger(value)
+    if (name !== undefined && scalar !== undefined) values.set(name, scalar)
   }
   for (const requirement of goal.assume ?? []) if (calculate(requirement, values, bound) !== true) return undefined
   if (calculate(goal.ensure, values, bound) !== false) return undefined

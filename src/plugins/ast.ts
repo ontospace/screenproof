@@ -1,4 +1,5 @@
 // Browser-safe TypeScript AST SDK for Screenproof rule and framework plugin authors.
+import { isTypeOnlyImport } from "../lang/ts/compat"
 import { getCachedAst, lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type SharedAstCache, type TsModule } from "../verify/ast-utils"
 import { lowerBodyToCfg, type CfgClassifier, type CfgLowering } from "../verify/symbolic-cfg"
 
@@ -11,76 +12,76 @@ export interface PluginAstImport {
   readonly namespaceName?: string
   readonly named: readonly { readonly imported: string; readonly local: string }[]
   readonly line: number
-  readonly node: import("typescript").ImportDeclaration
+  readonly node: import("../lang/ts").ImportDeclaration
 }
 
 export interface PluginAstExport {
   readonly name: string
   readonly kind: "function" | "const" | "class" | "type" | "default" | "re-export" | "local" | "namespace" | "export-assignment"
   readonly line: number
-  readonly node: import("typescript").Node
+  readonly node: import("../lang/ts").Node
 }
 
 export interface PluginAstCall {
   readonly callee: string
   readonly calleeName: string
   readonly receiver?: string
-  readonly args: readonly import("typescript").Expression[]
+  readonly args: readonly import("../lang/ts").Expression[]
   readonly line: number
-  readonly node: import("typescript").CallExpression | import("typescript").TaggedTemplateExpression
+  readonly node: import("../lang/ts").CallExpression | import("../lang/ts").TaggedTemplateExpression
 }
 
 export interface PluginAstJsxElement {
   readonly tag: string
-  readonly attributes: ReadonlyMap<string, import("typescript").JsxAttribute>
-  readonly allAttributes: readonly { readonly name: string; readonly attribute: import("typescript").JsxAttribute }[]
+  readonly attributes: ReadonlyMap<string, import("../lang/ts").JsxAttribute>
+  readonly allAttributes: readonly { readonly name: string; readonly attribute: import("../lang/ts").JsxAttribute }[]
   readonly hasSpread: boolean
   readonly line: number
-  readonly node: import("typescript").JsxOpeningElement | import("typescript").JsxSelfClosingElement
+  readonly node: import("../lang/ts").JsxOpeningElement | import("../lang/ts").JsxSelfClosingElement
 }
 
 export interface PluginAstFunction {
   readonly name?: string
   readonly kind: "declaration" | "arrow" | "expression" | "method"
   readonly isAsync: boolean
-  readonly params: readonly import("typescript").ParameterDeclaration[]
-  readonly body?: import("typescript").Block | import("typescript").Expression
+  readonly params: readonly import("../lang/ts").ParameterDeclaration[]
+  readonly body?: import("../lang/ts").Block | import("../lang/ts").Expression
   readonly line: number
   readonly node:
-    | import("typescript").FunctionDeclaration
-    | import("typescript").ArrowFunction
-    | import("typescript").FunctionExpression
-    | import("typescript").MethodDeclaration
-    | import("typescript").GetAccessorDeclaration
-    | import("typescript").SetAccessorDeclaration
-    | import("typescript").ConstructorDeclaration
+    | import("../lang/ts").FunctionDeclaration
+    | import("../lang/ts").ArrowFunction
+    | import("../lang/ts").FunctionExpression
+    | import("../lang/ts").MethodDeclaration
+    | import("../lang/ts").GetAccessorDeclaration
+    | import("../lang/ts").SetAccessorDeclaration
+    | import("../lang/ts").ConstructorDeclaration
 }
 
 export interface PluginAstFile {
   readonly path: string
   readonly code: string
   readonly ts: TsModule
-  readonly sourceFile: import("typescript").SourceFile
+  readonly sourceFile: import("../lang/ts").SourceFile
   readonly imports: readonly PluginAstImport[]
   readonly exports: readonly PluginAstExport[]
-  readonly lineOf: (node: import("typescript").Node) => number
-  readonly textOf: (node: import("typescript").Node) => string
-  readonly unwrap: (expr: import("typescript").Expression) => import("typescript").Expression
-  readonly visit: (fn: (node: import("typescript").Node) => void) => void
+  readonly lineOf: (node: import("../lang/ts").Node) => number
+  readonly textOf: (node: import("../lang/ts").Node) => string
+  readonly unwrap: (expr: import("../lang/ts").Expression) => import("../lang/ts").Expression
+  readonly visit: (fn: (node: import("../lang/ts").Node) => void) => void
   readonly hasImportFrom: (pkgOrPrefix: string, opts?: { readonly includeTypeOnly?: boolean }) => boolean
   readonly findCalls: (matcher?: string | RegExp | ((call: PluginAstCall) => boolean)) => readonly PluginAstCall[]
   readonly findJsxElements: (tag?: string | RegExp) => readonly PluginAstJsxElement[]
   readonly findFunctions: () => readonly PluginAstFunction[]
-  readonly lowerCfg: (body: import("typescript").Block | import("typescript").Expression | import("typescript").Statement, classifier: CfgClassifier) => CfgLowering
+  readonly lowerCfg: (body: import("../lang/ts").Block | import("../lang/ts").Expression | import("../lang/ts").Statement, classifier: CfgClassifier) => CfgLowering
 }
 
 export interface PluginAstOptions {
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../lang/ts").SourceFile
   readonly astCache?: SharedAstCache
   readonly ts?: TsModule
 }
 
-const hasModifier = (ts: TsModule, node: import("typescript").Node, kind: import("typescript").SyntaxKind): boolean => {
+const hasModifier = (ts: TsModule, node: import("../lang/ts").Node, kind: import("../lang/ts").SyntaxKind): boolean => {
   if (!ts.canHaveModifiers(node)) return false
   const modifiers = ts.getModifiers(node)
   return modifiers !== undefined && modifiers.some((m) => m.kind === kind)
@@ -103,7 +104,7 @@ const formatCalleeText = (raw: string): string =>
 
 const normalizeOptionalChain = (text: string): string => text.replace(/\?\./g, ".")
 
-const collectImports = (ts: TsModule, sf: import("typescript").SourceFile): readonly PluginAstImport[] => {
+const collectImports = (ts: TsModule, sf: import("../lang/ts").SourceFile): readonly PluginAstImport[] => {
   const out: PluginAstImport[] = []
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
@@ -120,7 +121,7 @@ const collectImports = (ts: TsModule, sf: import("typescript").SourceFile): read
         named.push({ imported: el.propertyName?.text ?? el.name.text, local: el.name.text })
       }
     }
-    const isTypeOnly = clause?.isTypeOnly === true || (clause !== undefined && defaultName === undefined && allNamedTypeOnly)
+    const isTypeOnly = isTypeOnlyImport(clause) === true || (clause !== undefined && defaultName === undefined && allNamedTypeOnly)
     out.push({
       specifier,
       isTypeOnly,
@@ -134,18 +135,18 @@ const collectImports = (ts: TsModule, sf: import("typescript").SourceFile): read
   return out
 }
 
-const pushBindingExports = (ts: TsModule, sf: import("typescript").SourceFile, name: import("typescript").BindingName, out: PluginAstExport[]): void => {
+const pushBindingExports = (ts: TsModule, sf: import("../lang/ts").SourceFile, name: import("../lang/ts").BindingName, out: PluginAstExport[]): void => {
   if (ts.isIdentifier(name)) {
     out.push({ name: name.text, kind: "const", line: lineOf(sf, name), node: name })
     return
   }
   for (const el of name.elements) {
     if (ts.isOmittedExpression(el)) continue
-    pushBindingExports(ts, sf, el.name, out)
+    pushBindingExports(ts, sf, el.name!, out)
   }
 }
 
-const pushDeclarationExports = (ts: TsModule, sf: import("typescript").SourceFile, stmt: import("typescript").Statement, out: PluginAstExport[]): void => {
+const pushDeclarationExports = (ts: TsModule, sf: import("../lang/ts").SourceFile, stmt: import("../lang/ts").Statement, out: PluginAstExport[]): void => {
   const isDefault = hasModifier(ts, stmt, ts.SyntaxKind.DefaultKeyword)
   const line = lineOf(sf, stmt)
   if (ts.isFunctionDeclaration(stmt)) {
@@ -165,7 +166,7 @@ const pushDeclarationExports = (ts: TsModule, sf: import("typescript").SourceFil
   }
 }
 
-const collectExports = (ts: TsModule, sf: import("typescript").SourceFile): readonly PluginAstExport[] => {
+const collectExports = (ts: TsModule, sf: import("../lang/ts").SourceFile): readonly PluginAstExport[] => {
   const out: PluginAstExport[] = []
   for (const stmt of sf.statements) {
     const line = lineOf(sf, stmt)
@@ -191,11 +192,11 @@ const collectExports = (ts: TsModule, sf: import("typescript").SourceFile): read
 
 const buildCallEntry = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  node: import("typescript").CallExpression | import("typescript").TaggedTemplateExpression
+  sf: import("../lang/ts").SourceFile,
+  node: import("../lang/ts").CallExpression | import("../lang/ts").TaggedTemplateExpression
 ): PluginAstCall => {
   const rawExpr = ts.isCallExpression(node) ? node.expression : node.tag
-  const args: readonly import("typescript").Expression[] = ts.isCallExpression(node) ? node.arguments : [node.template]
+  const args: readonly import("../lang/ts").Expression[] = ts.isCallExpression(node) ? node.arguments : [node.template]
   const expr = unwrapExpr(ts, rawExpr)
   const line = lineOf(sf, node)
   if (ts.isIdentifier(expr)) {
@@ -229,11 +230,11 @@ const buildCallEntry = (
 
 const buildJsxEntry = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  node: import("typescript").JsxOpeningElement | import("typescript").JsxSelfClosingElement
+  sf: import("../lang/ts").SourceFile,
+  node: import("../lang/ts").JsxOpeningElement | import("../lang/ts").JsxSelfClosingElement
 ): PluginAstJsxElement => {
-  const attributes = new Map<string, import("typescript").JsxAttribute>()
-  const allAttributes: { readonly name: string; readonly attribute: import("typescript").JsxAttribute }[] = []
+  const attributes = new Map<string, import("../lang/ts").JsxAttribute>()
+  const allAttributes: { readonly name: string; readonly attribute: import("../lang/ts").JsxAttribute }[] = []
   let hasSpread = false
   for (const prop of node.attributes.properties) {
     if (ts.isJsxSpreadAttribute(prop)) hasSpread = true
@@ -246,7 +247,7 @@ const buildJsxEntry = (
   return { tag: node.tagName.getText(sf), attributes, allAttributes, hasSpread, line: lineOf(sf, node), node }
 }
 
-const inferVarName = (ts: TsModule, sf: import("typescript").SourceFile, node: import("typescript").Node): string | undefined => {
+const inferVarName = (ts: TsModule, sf: import("../lang/ts").SourceFile, node: import("../lang/ts").Node): string | undefined => {
   const parent = node.parent
   if (parent === undefined) return undefined
   if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text
@@ -256,7 +257,7 @@ const inferVarName = (ts: TsModule, sf: import("typescript").SourceFile, node: i
   return undefined
 }
 
-const buildFunctionEntry = (ts: TsModule, sf: import("typescript").SourceFile, node: import("typescript").Node): PluginAstFunction | undefined => {
+const buildFunctionEntry = (ts: TsModule, sf: import("../lang/ts").SourceFile, node: import("../lang/ts").Node): PluginAstFunction | undefined => {
   const isAsync = hasModifier(ts, node, ts.SyntaxKind.AsyncKeyword)
   if (ts.isFunctionDeclaration(node)) {
     const name = node.name?.text
@@ -303,28 +304,34 @@ const buildFunctionEntry = (ts: TsModule, sf: import("typescript").SourceFile, n
   return undefined
 }
 
-const resolveSourceFile = (
+const resolveSourceFile = async (
   ts: TsModule,
   filePath: string,
   code: string,
-  sourceFile?: import("typescript").SourceFile,
+  sourceFile?: import("../lang/ts").SourceFile,
   astCache?: SharedAstCache
-): import("typescript").SourceFile => {
+): Promise<import("../lang/ts").SourceFile> => {
   if (sourceFile !== undefined && sourceFile.text === code) return sourceFile
-  return astCache !== undefined ? getCachedAst(ts, astCache, filePath, code) : parseSourceFile(ts, filePath, code)
+  return astCache !== undefined ? await getCachedAst(ts, astCache, filePath, code) : await parseSourceFile(ts, filePath, code)
 }
 
 /** Synchronously wrap a parsed TypeScript `SourceFile` with lazy, cached AST query helpers for plugins. */
-export const createPluginAstSync = (ts: TsModule, filePath: string, code: string, sourceFile?: import("typescript").SourceFile, astCache?: SharedAstCache): PluginAstFile => {
-  const sf = resolveSourceFile(ts, filePath, code, sourceFile, astCache)
+export const createPluginAstSync = async (
+  ts: TsModule,
+  filePath: string,
+  code: string,
+  sourceFile?: import("../lang/ts").SourceFile,
+  astCache?: SharedAstCache
+): Promise<PluginAstFile> => {
+  const sf = await resolveSourceFile(ts, filePath, code, sourceFile, astCache)
   let importsCache: readonly PluginAstImport[] | undefined
   let exportsCache: readonly PluginAstExport[] | undefined
   let callsCache: readonly PluginAstCall[] | undefined
   let jsxCache: readonly PluginAstJsxElement[] | undefined
   let funcsCache: readonly PluginAstFunction[] | undefined
 
-  const visit = (fn: (node: import("typescript").Node) => void): void => {
-    const walk = (node: import("typescript").Node): void => {
+  const visit = (fn: (node: import("../lang/ts").Node) => void): void => {
+    const walk = (node: import("../lang/ts").Node): void => {
       fn(node)
       ts.forEachChild(node, walk)
     }
@@ -421,5 +428,5 @@ export const createPluginAstSync = (ts: TsModule, filePath: string, code: string
 export const createPluginAst = async (filePath: string, code: string, opts: PluginAstOptions = {}): Promise<PluginAstFile> => {
   const ts = opts.ts ?? (await loadTypeScript())
   if (ts === undefined) throw new Error("TypeScript compiler is unavailable; cannot parse plugin AST.")
-  return createPluginAstSync(ts, filePath, code, opts.sourceFile, opts.astCache)
+  return await createPluginAstSync(ts, filePath, code, opts.sourceFile, opts.astCache)
 }

@@ -1,4 +1,5 @@
-import { decodeFloat64Smt, emitRemainder, encodeFloat64Smt, FP_SORT, fpPredicate, fpUnary } from "../../../verify/ts-dafny/fp-numeric"
+import { readSmtModel, smtBoolean, smtFloat64, smtInteger } from "../../../verify/smt-output"
+import { emitRemainder, encodeFloat64Smt, FP_SORT, fpPredicate, fpUnary } from "../../../verify/ts-dafny/fp-numeric"
 
 export type Scalar = number | boolean | bigint
 export type Witness = ReadonlyMap<string, Scalar>
@@ -225,43 +226,15 @@ export const inputConstraints = (expr: Bool): string[] => {
   return constraints
 }
 
-// Z3's get-value response is a list of pairs. Read balanced values so floats
-// with separate sign/exponent/fraction and special constructors survive intact.
+/** Solver values for every input, from a `get-model` or `get-value` response. */
 export const decodeWitness = (result: string | undefined, expr: Bool): Witness | undefined => {
   if (expr.inputs.size === 0) return new Map()
-  if (result === undefined) return undefined
+  const model = readSmtModel(result)
+  if (model === undefined) return undefined
   const values = new Map<string, Scalar>()
-  for (const id of expr.inputs.keys()) {
-    const definition = `(define-fun ${id} ()`
-    const bound = result.indexOf(definition)
-    const index = result.indexOf(`(${id} `)
-    let start: number
-    if (bound >= 0) {
-      const sort = expr.inputs.get(id)?.sort === "number" ? FP_SORT : expr.inputs.get(id)?.sort === "integer" ? "Int" : "Bool"
-      const after = result.indexOf(sort, bound + definition.length)
-      if (after < 0) return undefined
-      start = after + sort.length
-    } else if (index >= 0) start = index + id.length + 2
-    else return undefined
-    let end = start,
-      depth = 0
-    for (; end < result.length; end++) {
-      const c = result[end]
-      if (c === "(") depth++
-      else if (c === ")") {
-        if (depth === 0) break
-        depth--
-      }
-    }
-    const raw = result.slice(start, end).trim()
-    let value: Scalar | undefined
-    if (expr.inputs.get(id)?.sort === "integer") {
-      try {
-        value = raw.startsWith("(- ") && raw.endsWith(")") ? -BigInt(raw.slice(3, -1).trim()) : BigInt(raw)
-      } catch {
-        return undefined
-      }
-    } else value = decodeFloat64Smt(raw)
+  for (const [id, { sort }] of expr.inputs) {
+    const term = model.get(id)?.value
+    const value = sort === "integer" ? smtInteger(term) : sort === "number" ? smtFloat64(term) : smtBoolean(term)
     if (value === undefined) return undefined
     values.set(id, value)
   }

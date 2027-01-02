@@ -3,7 +3,7 @@ import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { FpTerms } from "../src/verify/ts-dafny/fp-terms"
 import { floatModel } from "../src/verify/ts-dafny/fp-witness"
 
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "carriers.ts", resolveImports: false, timeoutMs: 15000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "carriers.ts", resolveImports: false, timeoutMs: 15000 })
 
 it("keeps a string length attached to its own input and realizes a length-only witness", () => {
   const t = new FpTerms()

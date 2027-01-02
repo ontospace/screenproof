@@ -1,4 +1,4 @@
-import type { BinaryExpression, Expression, Node } from "typescript"
+import type { BinaryExpression, Expression, Node } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import { Boundary } from "./model"
 import { jsx } from "./jsx"
@@ -11,16 +11,16 @@ interface Access {
   readonly short: boolean
 }
 
-type Member = import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression
+type Member = import("../../../lang/ts").PropertyAccessExpression | import("../../../lang/ts").ElementAccessExpression
 
-const member = function* (vm: VM, node: Member, frame: Frame): Evaluation<Access> {
+const member = async function* (vm: VM, node: Member, frame: Frame): Evaluation<Access> {
   const ts = vm.ts
   const nested = node.expression
   let target: Value
   if (ts.isPropertyAccessExpression(nested) || ts.isElementAccessExpression(nested)) {
     const prior = yield* member(vm, nested, frame)
     if (prior.short) return prior
-    target = vm.read(prior.target, prior.key, nested)
+    target = await vm.read(prior.target, prior.key, nested)
   } else {
     target = yield* vm.eval(nested, frame)
     if (ts.isOptionalChain(nested) && vm.shortChain.has(nested)) return { target: undefined, key: "", short: true }
@@ -31,23 +31,23 @@ const member = function* (vm: VM, node: Member, frame: Frame): Evaluation<Access
 }
 
 interface Reference {
-  readonly read: () => Value
-  readonly write: (value: Value) => void
+  readonly read: () => Promise<Value>
+  readonly write: (value: Value) => Promise<unknown>
 }
 
-const reference = function* (vm: VM, node: Expression, frame: Frame): Evaluation<Reference> {
+const reference = async function* (vm: VM, node: Expression, frame: Frame): Evaluation<Reference> {
   const ts = vm.ts
   const expr = unwrapExpr(ts, node)
-  if (ts.isIdentifier(expr)) return { read: () => vm.lookup(expr, frame), write: (value) => vm.assign(expr, frame, value) }
+  if (ts.isIdentifier(expr)) return { read: async () => await vm.lookup(expr, frame), write: async (value) => await vm.assign(expr, frame, value) }
   if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
     const target = yield* member(vm, expr, frame)
     if (target.short) throw new Boundary("An optional chain cannot be assigned.", node)
-    return { read: () => vm.read(target.target, target.key, expr), write: (value) => vm.write(target.target, target.key, value, expr) }
+    return { read: async () => await vm.read(target.target, target.key, expr), write: async (value) => await vm.write(target.target, target.key, value, expr) }
   }
   throw new Boundary("The expression is not a supported assignment target.", node)
 }
 
-const argumentsOf = function* (vm: VM, nodes: readonly Expression[], frame: Frame): Evaluation<Value[]> {
+const argumentsOf = async function* (vm: VM, nodes: readonly Expression[], frame: Frame): Evaluation<Value[]> {
   const result: Value[] = []
   for (const node of nodes) {
     if (vm.ts.isOmittedExpression(node)) result.length += 1
@@ -122,15 +122,15 @@ const assignmentOps = new Set(["=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", 
 const numericOps = new Set(["+", "-", "*", "/", "%", "**"])
 const comparisonOps = new Set(["<", "<=", ">", ">="])
 
-const binary = function* (vm: VM, node: BinaryExpression, frame: Frame): Evaluation {
+const binary = async function* (vm: VM, node: BinaryExpression, frame: Frame): Evaluation {
   const op = node.operatorToken.getText()
   if (assignmentOps.has(op)) {
     const ref = yield* reference(vm, node.left, frame)
-    const left = op === "=" ? undefined : ref.read()
+    const left = op === "=" ? undefined : await ref.read()
     if ((op === "&&=" && !vm.truth(left, node)) || (op === "||=" && vm.truth(left, node)) || (op === "??=" && left !== null && left !== undefined)) return left
     const right = yield* vm.eval(node.right, frame)
     const value = op === "=" || op === "&&=" || op === "||=" || op === "??=" ? right : maths(op.slice(0, -1), asPrimitive(left, node), asPrimitive(right, node), node)
-    ref.write(value)
+    await ref.write(value)
     return value
   }
   const left = yield* vm.eval(node.left, frame)
@@ -150,7 +150,7 @@ const binary = function* (vm: VM, node: BinaryExpression, frame: Frame): Evaluat
   throw new Boundary(`Binary operator '${op}' is outside the browser projection.`, node)
 }
 
-const object = function* (vm: VM, node: import("typescript").ObjectLiteralExpression, frame: Frame): Evaluation<RecordValue> {
+const object = async function* (vm: VM, node: import("../../../lang/ts").ObjectLiteralExpression, frame: Frame): Evaluation<RecordValue> {
   const ts = vm.ts
   const result = new RecordValue()
   for (const attr of node.properties) {
@@ -170,17 +170,17 @@ const object = function* (vm: VM, node: import("typescript").ObjectLiteralExpres
     if (key === undefined || key === "__proto__") throw new Boundary("The object literal changes its prototype or uses an unsupported key.", attr)
     if (ts.isPropertyAssignment(attr)) result.fields.set(key, yield* vm.eval(attr.initializer, frame))
     else if (ts.isShorthandPropertyAssignment(attr)) {
-      const symbol = vm.program.checker.getShorthandAssignmentValueSymbol(attr)
+      const symbol = await vm.program.checker.getShorthandAssignmentValueSymbol(attr)
       const definition = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
       const definitionName = definition && "name" in definition ? (definition.name as Node) : attr.name
-      result.fields.set(key, vm.lookup(ts.isIdentifier(definitionName) ? definitionName : attr.name, frame))
+      result.fields.set(key, await vm.lookup(ts.isIdentifier(definitionName) ? definitionName : attr.name, frame))
     } else if (ts.isMethodDeclaration(attr)) result.fields.set(key, new Closure(attr, frame.scope, frame.receiver))
     else throw new Boundary("Object accessor effects are not lowered.", attr)
   }
   return result
 }
 
-const calls = function* (vm: VM, expr: import("typescript").CallExpression | import("typescript").NewExpression, frame: Frame): Evaluation {
+const calls = async function* (vm: VM, expr: import("../../../lang/ts").CallExpression | import("../../../lang/ts").NewExpression, frame: Frame): Evaluation {
   const ts = vm.ts
   const target = expr.expression
   let receiver: Value
@@ -192,19 +192,19 @@ const calls = function* (vm: VM, expr: import("typescript").CallExpression | imp
       return undefined
     }
     receiver = access.target
-    callable = vm.read(receiver, access.key, target)
+    callable = await vm.read(receiver, access.key, target)
   } else callable = yield* vm.eval(target, frame)
   if ((ts.isOptionalChain(target) && vm.shortChain.has(target)) || (ts.isCallExpression(expr) && expr.questionDotToken && (callable === null || callable === undefined))) {
     vm.shortChain.add(expr)
     return undefined
   }
   const args = yield* argumentsOf(vm, expr.arguments ?? [], frame)
-  return vm.invoke(callable, args, expr, receiver)
+  return await vm.invoke(callable, args, expr, receiver)
 }
 
-export const evaluate = function* (vm: VM, node: Expression, frame: Frame): Evaluation {
+export const evaluate = async function* (vm: VM, node: Expression, frame: Frame): Evaluation {
   const ts = vm.ts
-  vm.step(node)
+  await vm.step(node)
   const expr = unwrapExpr(ts, node)
   const K = ts.SyntaxKind
   vm.shortChain.delete(expr)
@@ -214,7 +214,7 @@ export const evaluate = function* (vm: VM, node: Expression, frame: Frame): Eval
   if (ts.isStringLiteralLike(expr)) return expr.text
   if (ts.isNumericLiteral(expr)) return Number(expr.text)
   if (ts.isBigIntLiteral(expr)) return BigInt(expr.text.slice(0, -1))
-  if (ts.isIdentifier(expr)) return vm.lookup(expr, frame)
+  if (ts.isIdentifier(expr)) return await vm.lookup(expr, frame)
   if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return new Closure(expr, frame.scope, frame.receiver)
   if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
     const access = yield* member(vm, expr, frame)
@@ -222,7 +222,7 @@ export const evaluate = function* (vm: VM, node: Expression, frame: Frame): Eval
       vm.shortChain.add(expr)
       return undefined
     }
-    return vm.read(access.target, access.key, expr)
+    return await vm.read(access.target, access.key, expr)
   }
   if (ts.isCallExpression(expr) || ts.isNewExpression(expr)) return yield* calls(vm, expr, frame)
   if (ts.isArrayLiteralExpression(expr)) return yield* argumentsOf(vm, expr.elements, frame)
@@ -250,10 +250,10 @@ export const evaluate = function* (vm: VM, node: Expression, frame: Frame): Eval
   if (ts.isPostfixUnaryExpression(expr) || ts.isPrefixUnaryExpression(expr)) {
     if (expr.operator === K.PlusPlusToken || expr.operator === K.MinusMinusToken) {
       const ref = yield* reference(vm, expr.operand, frame)
-      const previous = asPrimitive(ref.read(), expr)
+      const previous = asPrimitive(await ref.read(), expr)
       const delta = expr.operator === K.PlusPlusToken ? 1 : -1
       const value = typeof previous === "bigint" ? previous + BigInt(delta) : Number(previous) + delta
-      ref.write(value)
+      await ref.write(value)
       return ts.isPostfixUnaryExpression(expr) ? (typeof previous === "bigint" ? previous : Number(previous)) : value
     }
     if (ts.isPrefixUnaryExpression(expr)) {

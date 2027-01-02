@@ -1,10 +1,9 @@
 import { interval, intervalAdd, intervalClamp, intervalDiv, intervalHull, intervalMul, intervalScale, intervalSub, pointInterval, type Interval } from "../layout/interval"
 import { decimal } from "./power"
 
-type Channel = { readonly bounds: Interval; readonly scale: number }
-type ChannelReader = (raw: string, scale: number, allowNone: boolean) => Channel | undefined
+export type Channel = { readonly bounds: Interval; readonly scale: number }
 
-const unitInterval = ({ bounds, scale }: Channel): Interval => {
+export const unitInterval = ({ bounds, scale }: Channel): Interval => {
   if (bounds.hi <= 0) return pointInterval(0)
   if (bounds.lo >= scale) return pointInterval(1)
   return intervalClamp(scale === 1 ? bounds : intervalDiv(bounds, pointInterval(scale)), 0, 1)
@@ -31,21 +30,13 @@ const modulo = (bounds: Interval, period: number): readonly Interval[] => {
   return result
 }
 
-const hue = (raw: string, parse: ChannelReader, allowNone: boolean): readonly Interval[] | undefined => {
-  const unit = /(deg|grad|turn|rad)$/.exec(raw)?.[0]
-  const value = unit === undefined ? raw : raw.slice(0, -unit.length)
-  if (value.endsWith("%")) return undefined
-  const number = parse(value, 1, allowNone)
-  if (number === undefined) return undefined
-  const bound =
-    unit === "grad"
-      ? intervalMul(number.bounds, decimal(0.9))
-      : unit === "turn"
-        ? intervalScale(number.bounds, 360)
-        : unit === "rad"
-          ? intervalDiv(intervalScale(number.bounds, 180), decimal(Math.PI))
-          : number.bounds
-  return modulo(bound, 360)
+/** A hue angle in degrees, reduced to one turn. */
+export const hueDegrees = (amount: Interval, unit: string): readonly Interval[] => modulo(unboundedDegrees(amount, unit), 360)
+
+const unboundedDegrees = (amount: Interval, unit: string): Interval => {
+  if (unit === "grad") return intervalMul(amount, decimal(0.9))
+  if (unit === "turn") return intervalScale(amount, 360)
+  return unit === "rad" ? intervalDiv(intervalScale(amount, 180), decimal(Math.PI)) : amount
 }
 
 const subtractFromOne = (input: Interval): Interval => {
@@ -84,27 +75,9 @@ const convertHwb = (angles: readonly Interval[], w: Interval, b: Interval): read
   })
 }
 
-export type CylindricalColor = { readonly kind: "value"; readonly channels: readonly Interval[] } | { readonly kind: "invalid" | "unsupported" }
-
-export const parseCylindrical = (input: string, parse: ChannelReader, trim: (text: string) => string): CylindricalColor | undefined => {
-  const found = /^(hsl|hsla|hwb)\(([^()]*)\)$/.exec(input)
-  if (found === null) return undefined
-  const whiteBlack = found[1] === "hwb"
-  const body = found[2]!
-  const legacy = body.includes(",")
-  if (whiteBlack && legacy) return { kind: "invalid" }
-  const slash = body.split("/").map(trim)
-  const parts = legacy ? body.split(",").map(trim) : slash[0]!.split(/[\t\n\f\r ]+/)
-  if (!legacy && slash[1] !== undefined) parts.push(slash[1])
-  if (slash.length > 2 || (parts.length !== 3 && parts.length !== 4)) return { kind: "invalid" }
-  if (legacy && (!parts[1]!.endsWith("%") || !parts[2]!.endsWith("%"))) return { kind: "invalid" }
-  const angles = hue(parts[0]!, parse, !legacy)
-  const first = parse(parts[1]!, 100, !legacy)
-  const second = parse(parts[2]!, 100, !legacy)
-  const alpha = parts[3] === undefined ? one : parse(parts[3], 1, !legacy)
-  if (angles === undefined || first === undefined || second === undefined || alpha === undefined) return { kind: "invalid" }
-  if (!whiteBlack && (first.bounds.hi > 100 || second.bounds.lo < 0 || second.bounds.hi > 100)) return { kind: "unsupported" }
+/** Convert validated hsl() or hwb() components to sRGB. The result is undefined when they may need gamut mapping. */
+export const cylindricalChannels = (model: "hsl" | "hwb", angles: readonly Interval[], first: Channel, second: Channel): readonly Interval[] | undefined => {
+  if (model === "hsl" && (first.bounds.hi > 100 || second.bounds.lo < 0 || second.bounds.hi > 100)) return undefined
   const [a, b] = [unitInterval(first), unitInterval(second)]
-  const channels = whiteBlack ? convertHwb(angles, a, b) : convertHsl(angles, a, b)
-  return { kind: "value", channels: [...channels, "scale" in alpha ? unitInterval(alpha) : alpha] }
+  return model === "hwb" ? convertHwb(angles, a, b) : convertHsl(angles, a, b)
 }

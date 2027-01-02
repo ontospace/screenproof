@@ -1,5 +1,6 @@
+import { mapAsync } from "../src/lang/ts/async"
 import { expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { lowerTsModule, resolveCrossModuleUnit, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { verifyFloatBatches } from "../src/verify/ts-dafny/guarded-integers"
 import { rootId } from "../src/verify/ts-dafny/native-batch"
@@ -40,12 +41,12 @@ it("does not attribute a local declaration's proof to an aliased import with the
 
 it("checks a successful dependency closure independently of a same-named failed root", async () => {
   const opts = options(mutation)
-  const unit = resolveCrossModuleUnit({ ts, entryPath: filePath, entryCode: source, files: opts.files })
-  const mod = lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings)
+  const unit = await resolveCrossModuleUnit({ ts, entryPath: filePath, entryCode: source, files: opts.files })
+  const mod = await lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings)
   const roots = mod.functions.filter((fn) => fn.name === "read")
   expect(roots.map((fn) => fn.filePath)).toEqual([filePath, "other.ts"])
   const compiler = createOrderCompiler(mod, true)
-  const compiled = roots.map((root) => compiler.lower(root)!)
+  const compiled = await mapAsync(roots, async (root) => (await compiler.lower(root))!)
   const results = await verifyFloatBatches(mod, compiler.compiledModule(), compiled, opts)
   expect(results.map((item) => item.status)).toEqual(["verified", "sat"])
   const [good, bad] = results

@@ -63,6 +63,7 @@ jobs:
       - run: bun run --bun tsrs --noEmit -p tsconfig.examples.json
       - run: bun run loc:check
       - run: bun run check:ts-lemmascript
+      - run: bun run check:parsers
       - run: bun run verify
       - run: bun run check:docs
       - run: bun run build

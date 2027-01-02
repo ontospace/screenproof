@@ -96,7 +96,7 @@ interface Certified {
 export const runHost = async (ctx: SourceBatch): Promise<void> => {
   const enabled = new Set(hostRules.filter((rule) => ctx.opts.enabledRuleIds.has(rule.id)).map((rule) => rule.id as Rule))
   if (enabled.size === 0) return
-  const lowered = lowerNode(ctx, enabled)
+  const lowered = await lowerNode(ctx, enabled)
   if (lowered.rows.length === 0 && lowered.issues.length === 0) return
   const issues: Issue[] = [...lowered.issues]
   const digest = computeDigest(JSON.stringify(ctx.codeFiles))

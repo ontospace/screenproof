@@ -176,12 +176,12 @@ export const inferSeqElemType = (target: IrExpr, ctx: ExprLowerCtx): IrType | un
 }
 
 /** Lower a pure `arr.filter(x => cond)` call to a verified recursive Dafny helper function. */
-export const lowerFilterCall = (
-  node: import("typescript").CallExpression,
+export const lowerFilterCall = async (
+  node: import("../../lang/ts").CallExpression,
   target: IrExpr,
   ctx: ExprLowerCtx,
-  lowerExpr: (expr: TsExpression, c: ExprLowerCtx) => IrExpr
-): IrExpr | undefined => {
+  lowerExpr: (expr: TsExpression, c: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<IrExpr | undefined> => {
   const { ts } = ctx
   if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
   const cb = node.arguments[0]!
@@ -205,7 +205,7 @@ export const lowerFilterCall = (
       predTrust.push(n)
     },
   }
-  const bodyIr = lowerExpr(bodyNode, predCtx)
+  const bodyIr = await lowerExpr(bodyNode, predCtx)
   if (predTrust.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
 
   const freeSet = new Set<string>()

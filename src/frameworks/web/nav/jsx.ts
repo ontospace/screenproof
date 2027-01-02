@@ -1,9 +1,9 @@
-import type { JsxElement, JsxFragment, JsxSelfClosingElement, JsxChild } from "typescript"
+import type { JsxElement, JsxFragment, JsxSelfClosingElement, JsxChild } from "../../../lang/ts"
 import type { Frame, VM } from "./vm"
 import { Boundary } from "./model"
 import { RecordValue, VirtualElement, type Evaluation, type Value } from "./values"
 
-const children = function* (vm: VM, source: readonly JsxChild[], frame: Frame): Evaluation<Value[]> {
+const children = async function* (vm: VM, source: readonly JsxChild[], frame: Frame): Evaluation<Value[]> {
   const values: Value[] = []
   for (const child of source) {
     if (vm.ts.isJsxText(child)) values.push(child.text)
@@ -14,7 +14,7 @@ const children = function* (vm: VM, source: readonly JsxChild[], frame: Frame): 
   return values
 }
 
-export const jsx = function* (vm: VM, node: JsxElement | JsxSelfClosingElement | JsxFragment, frame: Frame): Evaluation {
+export const jsx = async function* (vm: VM, node: JsxElement | JsxSelfClosingElement | JsxFragment, frame: Frame): Evaluation {
   const { ts } = vm
   if (ts.isJsxFragment(node)) return yield* children(vm, node.children, frame)
   const open = ts.isJsxElement(node) ? node.openingElement : node
@@ -47,5 +47,5 @@ export const jsx = function* (vm: VM, node: JsxElement | JsxSelfClosingElement |
   const attributes = new RecordValue()
   for (const [key, value] of props) attributes.fields.set(key, value)
   if (content.length > 0) attributes.fields.set("children", content.length === 1 ? content[0] : content)
-  return vm.invoke(yield* vm.eval(name, frame), [attributes], name)
+  return await vm.invoke(yield* vm.eval(name, frame), [attributes], name)
 }

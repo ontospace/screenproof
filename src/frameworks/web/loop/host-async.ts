@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "../storage/model"
 import { ListValue, RecordValue, ScriptThrow, isScalar, scalar, string, undef, type Realm, type Run, type Value } from "../storage/values"
 import type { Frame } from "../storage/vm"
@@ -80,7 +80,7 @@ export class LoopAsync {
     return this.host.vm
   }
 
-  *callback(callback: Value, args: readonly Value[], thisValue: Value, node: Node, realm: Realm): Run<void> {
+  async *callback(callback: Value, args: readonly Value[], thisValue: Value, node: Node, realm: Realm): Run<void> {
     if (!this.vm.callable(callback)) throw new ScriptThrow(undefined, "TypeError", "A scheduled callback must be callable.")
     yield* this.vm.invoke(callback, args, thisValue, node, this.host.events.frameFor(realm))
   }
@@ -130,7 +130,7 @@ export class LoopAsync {
     this.cancelFrameIds.add(Number(value.raw) >>> 0)
   }
 
-  private *render(): Run<void> {
+  private async *render(): Run<void> {
     this.queuedRender = false
     const { loop } = this.vm
     let parent = -1
@@ -140,7 +140,7 @@ export class LoopAsync {
     yield* loop.withCause("Rendering opportunity", site, parent, () => this.deliverFrame())
   }
 
-  private *deliverFrame(): Run<void> {
+  private async *deliverFrame(): Run<void> {
     this.rendering = true
     const ready = this.frames
     this.frames = []
@@ -150,14 +150,14 @@ export class LoopAsync {
       for (const frame of ready) {
         if (this.cancelFrameIds.delete(frame.id)) continue
         const site = this.vm.site(frame.node)
-        yield* this.vm.loop.withCause("Run animation frame callback", site, frame.cause, function* () {
+        yield* this.vm.loop.withCause("Run animation frame callback", site, frame.cause, async function* () {
           try {
             yield* host.asynchronous.callback(frame.callback, [new ClockNumber(host.vm.loop.time.current, 0, 0)], undef, frame.node, realm)
           } catch (error) {
             if (!(error instanceof ScriptThrow)) throw error
             host.vm.loop.mark("animation callback threw", site, { name: error.name })
           }
-          host.vm.loop.callbackCheckpoint(realm)
+          await host.vm.loop.callbackCheckpoint(realm)
         })
         if (this.vm.loop.stopped) return
       }
@@ -196,7 +196,7 @@ export class LoopAsync {
       realm,
       "Port",
       "Deliver MessagePort message",
-      function* () {
+      async function* () {
         if (!target.closed) yield* events.dispatch(target, new LoopEvent("message", false, false, true, data), realm, true)
       },
       { site: this.vm.site(node), queue: "port:" + target.id, enabled: () => target.started || target.closed }
@@ -216,7 +216,7 @@ export class LoopAsync {
       realm,
       "Port",
       "Deliver window message",
-      function* () {
+      async function* () {
         const event = new LoopEvent("message", false, false, true, data)
         event.setProperty("origin", scalar(origin === "*" || origin === "/" ? "https://screenproof.invalid" : origin))
         event.setProperty("source", window)

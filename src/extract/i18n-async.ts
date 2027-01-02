@@ -1,4 +1,4 @@
-import type * as ts from "typescript"
+import type * as ts from "../lang/ts"
 import { markOpen, type Context, type PromiseValue, type State } from "./i18n-model"
 
 const canMerge = <T>(current: ReadonlyMap<number, T>, before: ReadonlyMap<number, T>, after: ReadonlyMap<number, T>): boolean =>

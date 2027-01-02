@@ -5,10 +5,10 @@ import type { JsPropertyKey } from "./float-symbols"
 import { propertyKey } from "./float-classes"
 import type { ClassScope } from "./float-class-scope"
 
-export const readObjectField = (m: FloatModel, s: FlowState, receiver: number, key: JsPropertyKey): ExprFlow[] => {
+export const readObjectField = async (m: FloatModel, s: FlowState, receiver: number, key: JsPropertyKey): Promise<ExprFlow[]> => {
   const object = s.heap.get(receiver)!
   const unseen = object.input && !object.fields.has(key)
-  const item = m.getField(s, receiver, key)
+  const item = await m.getField(s, receiver, key)
   const paths = [{ state: s, value: item }]
   if (!unseen || item.kind !== "ref") return paths
   const field = s.heap.get(item.id)
@@ -18,8 +18,8 @@ export const readObjectField = (m: FloatModel, s: FlowState, receiver: number, k
     if (candidate.archived || id === item.id || !candidate.input || !candidate.type) continue
     if (candidate.kind !== field.kind && field.kind !== "record") continue
     if (candidate.typedArrayKind !== field.typedArrayKind && field.kind === "array") continue
-    if (candidate.type !== field.type && !checker.isTypeAssignableTo(candidate.type, field.type)) {
-      if (checker.isTypeAssignableTo(field.type, candidate.type)) s.gaps.add("aliased property requires a narrower store type")
+    if (candidate.type !== field.type && !(await checker.isTypeAssignableTo(candidate.type, field.type))) {
+      if (await checker.isTypeAssignableTo(field.type, candidate.type)) s.gaps.add("aliased property requires a narrower store type")
       continue
     }
     if (paths.length >= 16 || s.notes.length >= 16) {
@@ -41,9 +41,9 @@ export const readObjectField = (m: FloatModel, s: FlowState, receiver: number, k
 /** Materialize paths that the loop's mutation analysis needs before
  * widening. Reference equality must be partitioned the same way here
  * as during an actual read. Do not commit to distinct nested objects. */
-export const loopStores = (m: FloatModel, node: import("../ast-utils").TsNode, initial: FlowState, scope?: ClassScope): FlowState[] => {
+export const loopStores = async (m: FloatModel, node: import("../ast-utils").TsNode, initial: FlowState, scope?: ClassScope): Promise<FlowState[]> => {
   const { ts } = m
-  const accesses: import("typescript").PropertyAccessExpression[] = []
+  const accesses: import("../../lang/ts").PropertyAccessExpression[] = []
   const scan = (n: import("../ast-utils").TsNode): void => {
     if (ts.isFunctionLike(n)) return
     ts.forEachChild(n, scan)
@@ -52,13 +52,13 @@ export const loopStores = (m: FloatModel, node: import("../ast-utils").TsNode, i
   scan(node)
   let cases = [initial]
   for (const access of accesses) {
-    const path = [propertyKey(m, access.name, scope)]
+    const path = [await propertyKey(m, access.name, scope)]
     let recv = access.expression
     while (ts.isPropertyAccessExpression(recv)) {
-      path.unshift(propertyKey(m, recv.name, scope))
+      path.unshift(await propertyKey(m, recv.name, scope))
       recv = recv.expression
     }
-    const id = ts.isIdentifier(recv) ? symbolCell(m, recv) : recv.kind === ts.SyntaxKind.ThisKeyword ? THIS_CELL : undefined
+    const id = ts.isIdentifier(recv) ? await symbolCell(m, recv) : recv.kind === ts.SyntaxKind.ThisKeyword ? THIS_CELL : undefined
     if (id === undefined) continue
     const key = path.pop()!
     const next: FlowState[] = []
@@ -67,7 +67,7 @@ export const loopStores = (m: FloatModel, node: import("../ast-utils").TsNode, i
       for (const name of path) v = v?.kind === "ref" ? s.heap.get(v.id)?.fields.get(name) : undefined
       const object = v?.kind === "ref" ? s.heap.get(v.id) : undefined
       if (!v || v.kind !== "ref" || object?.kind !== "record" || object.classObject) next.push(s)
-      else for (const record of readObjectField(m, s, v.id, key)) next.push(record.state)
+      else for (const record of await readObjectField(m, s, v.id, key)) next.push(record.state)
     }
     cases = next
     if (cases.length > 32) {

@@ -1,5 +1,5 @@
 // Z3 QF_UF Dolev-Yao SMT encoding, fact builders, evaluation, and receipt helpers for auth-protocol verifier.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import type { SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -233,21 +233,21 @@ export const enclosingFnName = (ts: TsModule, node: TsNode): string | undefined 
   return undefined
 }
 
-export const callersConsumeChallenge = (
+export const callersConsumeChallenge = async (
   ts: TsModule,
   fnName: string,
   allSources: readonly AuthProtocolSource[],
-  getSf: (s: AuthProtocolSource) => TsSourceFile,
+  getSf: (s: AuthProtocolSource) => TsSourceFile | Promise<TsSourceFile>,
   selfPath: string,
   leafOf: (n: TsNode) => string,
   hasConsume: (sf: TsSourceFile, scope: TsNode) => boolean
-): boolean => {
+): Promise<boolean> => {
   const target = fnName.trim().toLowerCase()
   let callerCount = 0
   let allConsume = true
   for (const s of allSources) {
     if (s.path === selfPath || !s.code.includes(fnName)) continue
-    const otherSf = getSf(s)
+    const otherSf = await getSf(s)
     const walk = (n: TsNode): void => {
       if (!allConsume) return
       if (ts.isCallExpression(n) && leafOf(n.expression) === target) {

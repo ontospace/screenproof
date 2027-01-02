@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 
 export const HISTORY = "web/history-pushstate-trap"
 export const NAVIGATION = "web/navigation-open-redirect-scheme"

@@ -12,8 +12,8 @@ import { collectionTypes, lengthDomain, typedArrayAnnotation, typedWidths } from
 export { lengthDomain } from "./float-types"
 
 export const THIS_CELL = "@this"
-export type Fn = import("typescript").FunctionLikeDeclaration
-type TsType = import("typescript").Type
+export type Fn = import("../../lang/ts").FunctionLikeDeclaration
+type TsType = import("../../lang/ts").Type
 export type RefKind = "array" | "map" | "record"
 type Payload =
   | { readonly kind: "number" | "bool"; readonly scalar: Term }
@@ -32,7 +32,7 @@ type Payload =
 export type Value = Payload & { readonly reads?: readonly import("./float-demand").Origin[]; readonly nil: Term; readonly undef: Term }
 export type ObjectState = {
   readonly kind: RefKind
-  readonly namespace?: import("typescript").Symbol
+  readonly namespace?: import("../../lang/ts").Symbol
   readonly classObject?: import("./float-classes").ClassObject
   classMembers?: ReadonlyMap<JsPropertyKey, import("./float-classes").ClassMember>
   classInvalidated?: boolean
@@ -130,14 +130,14 @@ export interface Obligation {
 }
 export type ObSpec = Omit<Obligation, "state" | "frame">
 export type CallNode =
-  | import("typescript").NewExpression
-  | import("typescript").ComputedPropertyName
-  | import("typescript").BinaryExpression
-  | import("typescript").AwaitExpression
-  | import("typescript").CallExpression
-  | import("typescript").BindingElement
-  | import("typescript").PropertyAccessExpression
-  | import("typescript").ElementAccessExpression
+  | import("../../lang/ts").NewExpression
+  | import("../../lang/ts").ComputedPropertyName
+  | import("../../lang/ts").BinaryExpression
+  | import("../../lang/ts").AwaitExpression
+  | import("../../lang/ts").CallExpression
+  | import("../../lang/ts").BindingElement
+  | import("../../lang/ts").PropertyAccessExpression
+  | import("../../lang/ts").ElementAccessExpression
 export interface RecursiveEdge {
   readonly entry: FlowState
   readonly call: CallNode
@@ -316,7 +316,7 @@ export class FloatModel {
   replayStarted = false
   compareInput?: (node: TsNode, op: string, a: Value, b: Value, result: Value, caller?: CallNode) => void
   readonly incompleteSites = new WeakSet<TsNode>()
-  readonly classGaps = new Map<import("typescript").ClassLikeDeclaration, string>()
+  readonly classGaps = new Map<import("../../lang/ts").ClassLikeDeclaration, string>()
   readonly entered = new WeakSet<TsNode>()
   readonly directHelpers = new Set<Fn>()
   readonly reachedCalls = new Set<CallNode>()
@@ -337,6 +337,7 @@ export class FloatModel {
   compactPaths = false
   exhausted = false
   hasClasses = false
+  hasCommonJs = false
 
   constructor(
     prog: DataflowProgram,
@@ -379,24 +380,24 @@ export class FloatModel {
     return value({ kind: "ref", id })
   }
 
-  fromAnnotation(s: FlowState, type: TsType, annotation: import("typescript").TypeNode | undefined, label: string, input: boolean, optional = false): Value {
+  async fromAnnotation(s: FlowState, type: TsType, annotation: import("../../lang/ts").TypeNode | undefined, label: string, input: boolean, optional = false): Promise<Value> {
     if (annotation !== undefined && (type.flags & this.ts.TypeFlags.Any) !== 0) {
       const members = this.ts.isUnionTypeNode(annotation) ? annotation.types : [annotation]
       const variants = members.filter((t) => t.kind !== this.ts.SyntaxKind.UndefinedKeyword && !(this.ts.isLiteralTypeNode(t) && t.literal.kind === this.ts.SyntaxKind.NullKeyword))
-      const intrinsic = variants.length === 1 ? typedArrayAnnotation(this.prog, variants[0]!) : undefined
+      const intrinsic = variants.length === 1 ? await typedArrayAnnotation(this.prog, variants[0]!) : undefined
       if (intrinsic !== undefined) {
         const available = Math.floor(Number.MAX_SAFE_INTEGER / typedWidths[intrinsic]!)
         const length = this.fresh(`${label}.length`, "Float64", input)
-        const element = intrinsic.startsWith("Big") ? this.prog.checker.getBigIntType() : this.prog.checker.getNumberType()
+        const element = intrinsic.startsWith("Big") ? await this.prog.checker.getBigIntType() : await this.prog.checker.getNumberType()
         const nil = members.some((t) => this.ts.isLiteralTypeNode(t) && t.literal.kind === this.ts.SyntaxKind.NullKeyword) ? this.fresh(`${label} is null`, "Bool", input) : FALSE
         const undef = optional || members.some((t) => t.kind === this.ts.SyntaxKind.UndefinedKeyword) ? this.fresh(`${label} is undefined`, "Bool", input) : FALSE
         s.domains.push(lengthDomain(length, available), not(term("and", nil, undef)))
         return value(this.allocate(s, "array", label, { length, external: input, input, element, typedArrayLimit: available, typedArrayKind: intrinsic }), nil, undef)
       }
     }
-    return this.fromType(s, type, label, input)
+    return await this.fromType(s, type, label, input)
   }
-  fromType(s: FlowState, t: TsType, label: string, input: boolean, depth = 0): Value {
+  async fromType(s: FlowState, t: TsType, label: string, input: boolean, depth = 0): Promise<Value> {
     if (depth > 3) return this.unknown(label)
     const { ts } = this
     const alternatives = t.isUnion() ? t.types : [t]
@@ -412,18 +413,18 @@ export class FloatModel {
     }
     const first = present[0]!
     if (!(this.runtimeCheck && input) && present.every((member) => (member.flags & ts.TypeFlags.ESSymbolLike) !== 0)) return value({ kind: "symbol" }, nil, undef)
-    const declared = scalarInput(this, s, present, label, input)
+    const declared = await scalarInput(this, s, present, label, input)
     if (declared) {
       const v = value(declared, nil, undef)
       if (input && this.runtimeCheck) this.runtimeInputs.add(v)
       return v
     }
     if (present.length !== 1 || (first.flags & ts.TypeFlags.Object) === 0) return this.unknown(label)
-    if (first.getCallSignatures().length > 0) return value({ kind: "known-object", callable: true }, nil, undef)
+    if ((await first.getCallSignatures()).length > 0) return value({ kind: "known-object", callable: true }, nil, undef)
     const { checker } = this.prog
     const name = first.getSymbol()?.getName() ?? ""
-    if (checker.isArrayType(first) || checker.isTupleType(first) || collectionTypes.has(name) || Object.hasOwn(typedWidths, name)) {
-      const shape = this.runtimeCheck ? undefined : tupleShape(this, first)
+    if ((await checker.isArrayType(first)) || (await checker.isTupleType(first)) || collectionTypes.has(name) || Object.hasOwn(typedWidths, name)) {
+      const shape = this.runtimeCheck ? undefined : await tupleShape(this, first)
       const length = shape?.exact !== undefined ? literal(shape.exact) : this.fresh(`${label}.length`, "Float64", input)
       if (shape !== undefined) {
         s.domains.push(term("ge", length, literal(shape.minimum)))
@@ -432,7 +433,7 @@ export class FloatModel {
       const width = typedWidths[name]
       const typedArrayLimit = width === undefined ? undefined : Math.floor(Number.MAX_SAFE_INTEGER / width)
       s.domains.push(lengthDomain(length, typedArrayLimit))
-      const numericIndex = checker.getIndexTypeOfType(first, ts.IndexKind.Number)
+      const numericIndex = await checker.getIndexTypeOfType(first, ts.IndexKind.Number)
       const ptr = this.allocate(s, "array", label, {
         length,
         external: input,
@@ -446,18 +447,19 @@ export class FloatModel {
     }
     if (name === "Map" || name === "ReadonlyMap" || name === "Set" || name === "ReadonlySet") {
       const isSet = name === "Set" || name === "ReadonlySet"
-      const elt = checker.getTypeArguments(first as import("typescript").TypeReference)[isSet ? 0 : 1]
+      const elt = (await checker.getTypeArguments(first))[isSet ? 0 : 1]
       return value(this.allocate(s, "map", label, { isSet, external: input, input, type: first, ...(elt === undefined ? {} : { element: elt }) }), nil, undef)
     }
     // Empty and still-generic mapped types describe many possible runtime
     // kinds, including arrays and callable objects.
-    if (!first.getProperties().length && !checker.getIndexInfosOfType(first).length && !first.getConstructSignatures().length) return value(this.unknown(label), nil, undef)
+    if (!(await first.getProperties()).length && !(await checker.getIndexInfosOfType(first)).length && !(await first.getConstructSignatures()).length)
+      return value(this.unknown(label), nil, undef)
     const record = value(this.allocate(s, "record", label, { external: input, input, type: first }), nil, undef)
     if (this.runtimeCheck && input) this.runtimeInputs.add(record)
     return record
   }
-  getField(s: FlowState, id: number, field: JsPropertyKey): Value {
-    return modelField(this, s, id, field)
+  async getField(s: FlowState, id: number, field: JsPropertyKey): Promise<Value> {
+    return await modelField(this, s, id, field)
   }
   offer(s: FlowState, spec: ObSpec, frame?: Frame): void {
     if (frame?.secondary && spec.unreachable === true && !this.directHelpers.has(frame.fn)) return
@@ -473,9 +475,9 @@ export class FloatModel {
       ...(frame !== undefined ? { frame: frame.fn, secondary: frame.secondary } : {}),
     })
   }
-  opaqueEffects(s: FlowState, reason: string, callbacks: readonly Value[], allowWitness: boolean, reachableOnly = false): void {
+  async opaqueEffects(s: FlowState, reason: string, callbacks: readonly Value[], allowWitness: boolean, reachableOnly = false): Promise<void> {
     if (this.replayingInput) s.gaps.add("replay reached an unmodelled effect: " + reason)
-    opaqueEffects(this, s, reason, callbacks, allowWitness, reachableOnly)
+    await opaqueEffects(this, s, reason, callbacks, allowWitness, reachableOnly)
   }
   // Spend most of a large entry's budget on covering the remaining
   // statements, rather than replaying a growing tree of concrete prefixes.

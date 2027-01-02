@@ -1,9 +1,8 @@
-import { documentContainers } from "../../../frameworks/web/dom/html"
 import { Cascade, emptyCell, indexStyleRules, type StyledRule } from "../cascade"
 import { canKeyboardFocus, readCssDocument, readInlineDeclarations, type CssDocument, type DocumentElement } from "../document"
 import { buildMediaModel, type MediaEnvironment, type MediaModel } from "../media"
-import { ROOT_SELECTOR, type DocumentInteraction } from "../selectors"
-import { isIdent, parseStylesheets, type CssSite, type CssSource, type Declaration, type Stylesheets } from "../syntax"
+import { ROOT_SELECTOR, type DocumentInteraction, selectorStates } from "../selectors"
+import { parseStylesheets, type CssSite, type CssSource, type Declaration, type Stylesheets } from "../syntax"
 import { StyleValues } from "../values"
 import { embeddedFonts, type FontAdvances } from "./fonts"
 
@@ -88,13 +87,11 @@ const activeStates = (rules: readonly StyledRule[]): DocumentModel["interactions
   const found = new Set<"focus" | "hover" | "active">()
   for (const rule of rules) {
     if (!rule.declarations.some(({ property }) => layoutProperty(property))) continue
-    for (let index = 0; index + 1 < rule.selector.length; index += 1) {
-      const name = rule.selector[index + 1]
-      if (rule.selector[index]?.value !== ":") continue
-      if (isIdent(name, "hover")) found.add("hover")
-      if (isIdent(name, "active")) found.add("active")
-      if (["focus", "focus-visible", "focus-within"].some((state) => isIdent(name, state))) found.add("focus")
-    }
+    for (const selector of rule.selectors)
+      for (const name of selectorStates(selector)) {
+        if (name === "hover" || name === "active") found.add(name)
+        if (name === "focus" || name === "focus-visible" || name === "focus-within") found.add("focus")
+      }
   }
   return found
 }
@@ -134,7 +131,7 @@ export const readLayoutDocument = (source: CssSource, available: ReadonlyMap<str
   // Keep exact source lines even when the browser inserts html/head/body.
   const exact = readCssDocument(source, available, settings)
   if (exact?.root.children.some((node) => node.tag === "head")) return exact
-  return readCssDocument({ ...source, source: documentContainers(source.source) }, available, settings) ?? exact
+  return readCssDocument(source, available, settings) ?? exact
 }
 
 export const styleAccess = (model: DocumentModel, environment: MediaEnvironment, state: ScreenState): ((node: DocumentElement) => StyleValues) => {

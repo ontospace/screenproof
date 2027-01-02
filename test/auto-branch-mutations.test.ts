@@ -4,7 +4,7 @@ import { replayBranchInputs, type BranchInput } from "../src/verify/auto-proof/f
 
 const path = "src/changes.ts"
 const dead = "ts/unreachable-or-assertion-fail"
-const inspect = (code: string) => runAutoProofs([{ path, code }], { enabledRuleIds: new Set([dead]), explainBranches: true })
+const inspect = async (code: string) => runAutoProofs([{ path, code }], { enabledRuleIds: new Set([dead]), explainBranches: true })
 const replay = async (code: string, name: string, line: number, inputs: BranchInput[][]) => {
   const cases = inputs.map((args) => ({ file: path, exportName: name, args }))
   const traces = await replayBranchInputs([{ path, code }], cases)

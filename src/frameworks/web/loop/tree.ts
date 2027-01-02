@@ -1,7 +1,6 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { readCssDocument, type CssDocument, type DocumentElement } from "../../../extract/css/document"
 import { matchDocumentSelector, parseSelectorList, selectorHasKnownSyntax } from "../../../extract/css/selectors"
-import { tokenizeCss } from "../../../extract/css/syntax"
 import { Opaque } from "../storage/model"
 import { ListValue, ScriptThrow, scalar, string, truth, type Run, type Value } from "../storage/values"
 import { LoopDataset, LoopElement, LoopEvent, LoopStyle, LoopTarget } from "./dom-values"
@@ -83,7 +82,7 @@ export class LoopTree {
   }
 
   query(selector: string, node: Node, root = this.html, includeRoot = true): LoopElement[] {
-    const parsed = parseSelectorList(tokenizeCss(selector))
+    const parsed = parseSelectorList(selector)
     if (parsed.length === 0 || parsed.some((item) => !selectorHasKnownSyntax(item))) throw new Opaque(node, "Selector matching needs supported DOM selector semantics.")
     const projected = this.cssNodes(node, root)
     const focused = this.focusTarget === undefined ? undefined : projected.get(this.focusTarget)
@@ -170,7 +169,7 @@ export class LoopTree {
     )
   }
 
-  *focus(next: LoopElement | undefined, native = false): Run<void> {
+  async *focus(next: LoopElement | undefined, native = false): Run<void> {
     if (next !== undefined && !this.canFocus(next)) return
     const previous = this.focusTarget
     if (previous === next) return

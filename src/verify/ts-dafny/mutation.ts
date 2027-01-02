@@ -4,10 +4,10 @@ import { proveDafnyWithBayleaf } from "./../bayleaf"
 import { parseContracts } from "./contracts"
 import { emitTsModuleDafny } from "./emit"
 import { lowerTsModule } from "./lower-stmt"
-import type { ContractMutant, MutationCheckResult, MutationDetail, TsDafnyVerifyOptions } from "./types"
+import type { ContractMutant, IrExpr, IrFunction, MutationCheckResult, MutationDetail, TsDafnyVerifyOptions } from "./types"
 import { verifyTsModuleWithBayleaf } from "./verify"
 
-const buildFlipTable = (ts: TsModule): Readonly<Partial<Record<import("typescript").SyntaxKind, { readonly orig: string; readonly flipped: string }>>> => ({
+const buildFlipTable = (ts: TsModule): Readonly<Partial<Record<import("../../lang/ts").SyntaxKind, { readonly orig: string; readonly flipped: string }>>> => ({
   [ts.SyntaxKind.LessThanToken]: { orig: "<", flipped: "<=" },
   [ts.SyntaxKind.LessThanEqualsToken]: { orig: "<=", flipped: "<" },
   [ts.SyntaxKind.GreaterThanToken]: { orig: ">", flipped: ">=" },
@@ -26,7 +26,7 @@ const buildFlipTable = (ts: TsModule): Readonly<Partial<Record<import("typescrip
 
 const STRING_RETURN_METHODS = new Set(["trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "slice", "join", "concat", "repeat"])
 
-const collectStringNames = (ts: TsModule, fn: import("typescript").FunctionLikeDeclarationBase, body: TsNode): ReadonlySet<string> => {
+const collectStringNames = (ts: TsModule, fn: import("../../lang/ts").FunctionLikeDeclarationBase, body: TsNode): ReadonlySet<string> => {
   const names = new Set<string>()
   for (const p of fn.parameters) {
     if (ts.isIdentifier(p.name) && p.type?.kind === ts.SyntaxKind.StringKeyword) names.add(p.name.text)
@@ -60,13 +60,13 @@ const isStringLikeExpr = (ts: TsModule, n: TsNode, strNames: ReadonlySet<string>
 const isExportDefault = (ts: TsModule, node: TsNode): boolean => ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ?? false)
 
 /** Generate single-operator mutants inside executable bodies of contract-bearing functions (per-function budget). */
-export const generateContractMutants = (ts: TsModule, code: string, filePath = "module.ts", maxMutants = 12): readonly ContractMutant[] => {
-  const sf = parseSourceFile(ts, filePath, code)
+export const generateContractMutants = async (ts: TsModule, code: string, filePath = "module.ts", maxMutants = 12): Promise<readonly ContractMutant[]> => {
+  const sf = await parseSourceFile(ts, filePath, code)
   const parsed = parseContracts(ts, sf)
   const flips = buildFlipTable(ts)
   const mutants: ContractMutant[] = []
 
-  const collectFromBody = (fnName: string, fn: import("typescript").FunctionLikeDeclarationBase, body: TsNode): void => {
+  const collectFromBody = (fnName: string, fn: import("../../lang/ts").FunctionLikeDeclarationBase, body: TsNode): void => {
     const strNames = collectStringNames(ts, fn, body)
     let fnCount = 0
     const visit = (n: TsNode): void => {
@@ -132,22 +132,41 @@ export const generateContractMutants = (ts: TsModule, code: string, filePath = "
 }
 
 const isEquivalentMutant = async (ts: TsModule, origCode: string, mutCode: string, fnName: string, filePath: string, opts: TsDafnyVerifyOptions): Promise<boolean> => {
-  const origMod = lowerTsModule(ts, parseSourceFile(ts, filePath, origCode))
-  const mutMod = lowerTsModule(ts, parseSourceFile(ts, filePath, mutCode))
+  const origMod = await lowerTsModule(ts, await parseSourceFile(ts, filePath, origCode))
+  const mutMod = await lowerTsModule(ts, await parseSourceFile(ts, filePath, mutCode))
   const origFn = origMod.functions.find((f) => f.name === fnName && !f.isMethod && f.bodyExpr !== undefined)
   const mutFn = mutMod.functions.find((f) => f.name === fnName && !f.isMethod && f.bodyExpr !== undefined)
   if (origFn === undefined || mutFn === undefined) return false
-  const origDfy = emitTsModuleDafny({ ...origMod, functions: [{ ...origFn, dafnyName: "spOrig", ensures: [] }] }).dfySource
-  const mutDfy = emitTsModuleDafny({ ...mutMod, functions: [{ ...mutFn, dafnyName: "spMut", ensures: [] }] }).dfySource
-  const mutFnMatch = /function spMut[\s\S]*?(?=\n\})/.exec(mutDfy)
-  const origFnMatch = /function spOrig\(([^)]*)\)[^{]*\{/.exec(origDfy)
-  if (mutFnMatch === null || origFnMatch === null) return false
-  const args = origFn.params.map((p) => p.name).join(", ")
-  const reqs = [...origFnMatch[0].matchAll(/^\s*requires\s+.*$/gm)].map((r) => r[0])
-  const closeIdx = origDfy.lastIndexOf("}")
-  if (closeIdx < 0) return false
-  const lemma = [`  lemma spEq(${origFnMatch[1] ?? ""})`, ...reqs, `    ensures spOrig(${args}) == spMut(${args})`, "  {}"].join("\n")
-  const combined = `${origDfy.slice(0, closeIdx)}\n  ${mutFnMatch[0].trim()}\n\n${lemma}\n}\n`
+  const eqArgs: IrExpr[] = origFn.params.map((p) => ({ kind: "var", name: p.name }))
+  const eqFn: IrFunction = {
+    ...origFn,
+    dafnyName: "spEq",
+    isMethod: true,
+    isLemma: true,
+    isRecursive: false,
+    body: [],
+    bodyExpr: undefined,
+    ensures: [
+      {
+        kind: "binop",
+        op: "==",
+        left: { kind: "call", name: "spOrig", args: eqArgs, returnType: origFn.returnType },
+        right: { kind: "call", name: "spMut", args: eqArgs, returnType: mutFn.returnType },
+      },
+    ],
+    decreases: [],
+    hasContracts: true,
+  }
+  const origHelpers = origMod.helperFunctions ?? []
+  const mutHelpers = (mutMod.helperFunctions ?? []).filter((h) => !origHelpers.some((o) => o.dafnyName === h.dafnyName))
+  const combined = (
+    await emitTsModuleDafny({
+      ...origMod,
+      helperFunctions: [...origHelpers, ...mutHelpers],
+      functions: [{ ...origFn, dafnyName: "spOrig", ensures: [] }, { ...mutFn, dafnyName: "spMut", ensures: [] }, eqFn],
+      preludeHelpers: [...new Set([...origMod.preludeHelpers, ...mutMod.preludeHelpers])],
+    })
+  ).dfySource
   const res = await proveDafnyWithBayleaf(combined, {
     fileName: `${origMod.name}_eq.dfy`,
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
@@ -190,7 +209,7 @@ export const checkContractMutations = async (
     }
   }
 
-  const mutants = generateContractMutants(ts, code, filePath, opts.maxMutants ?? 12)
+  const mutants = await generateContractMutants(ts, code, filePath, opts.maxMutants ?? 12)
   const details: MutationDetail[] = []
   let killed = 0
   let survived = 0

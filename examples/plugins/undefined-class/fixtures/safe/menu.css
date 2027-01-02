@@ -1,0 +1,9 @@
+.menu--open {
+  display: block;
+}
+
+@media (min-width: 40em) {
+  .menu:is(.menu--wide, .menu--narrow) {
+    padding: 1rem;
+  }
+}

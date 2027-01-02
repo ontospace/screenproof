@@ -1,4 +1,5 @@
-import type { ClassElement, ClassLikeDeclaration } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { ClassElement, ClassLikeDeclaration } from "../../lang/ts"
 import { classAt, hasClassModifier } from "./float-classes"
 import type { ExprHost } from "./float-expr"
 import type { Callable } from "./float-functions"
@@ -35,7 +36,7 @@ export const symbolicClassMethod = (s: FlowState, recv: Value, key: Value): Call
 type ElementKey = { readonly element: ClassElement; readonly name: JsPropertyKey }
 type UnknownElementKey = { readonly element: ClassElement; readonly domain: KeyDomain; readonly value?: Value }
 type KeyPlan = { state: FlowState; keys: ElementKey[]; unknown: UnknownElementKey[]; thrown?: Value }
-export const namesOf = (host: ExprHost, node: ClassLikeDeclaration, s: FlowState, frame?: Frame) => {
+export const namesOf = async (host: ExprHost, node: ClassLikeDeclaration, s: FlowState, frame?: Frame) => {
   const { model: m } = host
   const { ts } = m
   let paths: KeyPlan[] = [{ state: s, keys: [], unknown: [] }]
@@ -50,10 +51,10 @@ export const namesOf = (host: ExprHost, node: ClassLikeDeclaration, s: FlowState
       } else paths = paths.map((p) => ({ ...p, unknown: [...p.unknown, { element, domain: "unknown" }] }))
       continue
     }
-    paths = paths.flatMap((p) =>
+    paths = await flatMapAsync(paths, async (p) =>
       p.thrown
         ? [p]
-        : computedKey(host, name, p.state, frame).flatMap((r): KeyPlan[] => {
+        : (await computedKey(host, name, p.state, frame)).flatMap((r): KeyPlan[] => {
             if (r.thrown) return [{ ...p, state: r.state, thrown: r.value }]
             const key = literalKey(r.value)
             const isStatic = hasClassModifier(m, element, ts.ModifierFlags.Static)

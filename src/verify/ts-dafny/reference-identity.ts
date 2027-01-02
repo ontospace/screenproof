@@ -1,4 +1,5 @@
 // Keep JavaScript identity separate from Dafny value equality.
+import { mapAsync } from "../../lang/ts/async"
 import { childrenOf } from "./ir-children"
 import type { ExprLowerCtx } from "./lower-expr"
 import { modelTypeRefinements } from "./lower-type-refinements"
@@ -18,7 +19,7 @@ const usesOutsideOld = (e: IrExpr, name: string): boolean => (e.kind === "var" ?
 const local = (name: string, type: IrType, init: IrExpr, mutable = false): IrStmt => ({ kind: "varDecl", name, type, init, mutable })
 const assign = (target: string, value: IrExpr): IrStmt => ({ kind: "assign", target, value })
 
-export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { readonly fn: IrFunction; readonly reason?: string } => {
+export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx): Promise<{ readonly fn: IrFunction; readonly reason?: string }> => {
   const assignmentSites = collectAssignments(fn.body)
   const deadView = referenceLastUse(fn)
   const tracksMutation = assignmentSites.some((s) => s.mutatesReference !== undefined)
@@ -47,10 +48,10 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   const existingAtAllocation = new WeakMap<IrExpr, Scope["refs"]>()
   type Evaluation = { readonly ids: WeakMap<IrExpr, IrExpr>; readonly statements?: IrStmt[] }
   let activeEvaluation: Evaluation = { ids: new WeakMap() }
-  const evaluate = <T>(produce: () => T, statements?: IrStmt[]): T => {
+  const evaluate = async <T>(produce: () => T | Promise<T>, statements?: IrStmt[]): Promise<T> => {
     const outer = activeEvaluation
     activeEvaluation = { ids: new WeakMap(), ...(statements ? { statements } : {}) }
-    const result = produce()
+    const result = await produce()
     activeEvaluation = outer
     return result
   }
@@ -143,12 +144,12 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     postEntry = bindScope(postEntry, source, type, { ...ref, value: variable(dataOut), metadata: variable(metaOut) })
   }
 
-  const requires = fn.requires.map((e) => evaluate(() => ex.read(e, entry, true)))
+  const requires = await mapAsync(fn.requires, async (e) => await evaluate(async () => ex.read(e, entry, true)))
   const outputTypes = new Map(postEntry.types)
   for (const output of postStateOutputs) outputTypes.set(output.name, output.type)
   const outputScope = { ...postEntry, types: outputTypes }
-  const loweredEnsures = fn.ensures.map((e) => evaluate(() => ex.read(e, postEntry, true)))
-  const decreases = fn.decreases.map((e) => evaluate(() => ex.read(e, entry, true)))
+  const loweredEnsures = await mapAsync(fn.ensures, async (e) => await evaluate(async () => ex.read(e, postEntry, true)))
+  const decreases = await mapAsync(fn.decreases, async (e) => await evaluate(async () => ex.read(e, entry, true)))
 
   const requireVisible = (value: IrExpr, type: IrType, scope: Scope): void => {
     if (tracksMutation && ex.maybeUnmodeled(type) && !ex.shapeOf(type) && ex.concealedReference(value, scope)) {
@@ -295,14 +296,14 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     return { kind: "field", target: value, field: "value", unwrapOption: true }
   }
   const loopTags: { readonly sites: readonly ReferenceTagSite[]; readonly invariants: IrExpr[]; readonly afterShape: number }[] = []
-  const lowerList = (stmts: readonly IrStmt[], initial: Scope): readonly IrStmt[] => {
+  const lowerList = async (stmts: readonly IrStmt[], initial: Scope): Promise<readonly IrStmt[]> => {
     let scope = initial
     const result: IrStmt[] = []
     for (const s of stmts) {
       // Loop condition/specification allocations cannot escape. Only body
       // expressions reserve dynamic IDs. A reserve may run on an unused arm.
-      evaluate(
-        () => {
+      await evaluate(
+        async () => {
           const from = (e: IrExpr, spec = false) => ex.read(e, scope, spec)
           if (s.kind === "varDecl") {
             const type = s.type ?? (s.init ? ex.typeOf(s.init, scope) : { kind: "unknown" })
@@ -378,11 +379,11 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
             result.push({
               ...s,
               cond: from(s.cond),
-              thenBranch: lowerList(s.thenBranch, scope),
-              ...(s.elseBranch !== undefined ? { elseBranch: lowerList(s.elseBranch, scope) } : {}),
+              thenBranch: await lowerList(s.thenBranch, scope),
+              ...(s.elseBranch !== undefined ? { elseBranch: await lowerList(s.elseBranch, scope) } : {}),
             })
           } else if (s.kind === "block") {
-            result.push({ ...s, stmts: lowerList(s.stmts, scope) })
+            result.push({ ...s, stmts: await lowerList(s.stmts, scope) })
           } else if (s.kind === "expr" || s.kind === "assert") {
             result.push({ ...s, expr: from(s.expr, s.kind === "assert") })
           } else if (s.kind === "ghost") {
@@ -403,12 +404,12 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
             } else if (s.declare) scope = bindScope(scope, s.name, type)
             else if (scope.refs.has(s.name)) fail("A ghost assignment changes a reference to a value with unresolved identity.")
           } else if (s.kind === "while") {
-            const cond = evaluate(() => from(s.cond))
-            const invariants = s.invariants.map((inv) => evaluate(() => from(inv, true)))
-            const decreases = s.decreases.map((dec) => evaluate(() => from(dec, true)))
+            const cond = await evaluate(async () => from(s.cond))
+            const invariants = await mapAsync(s.invariants, async (inv) => await evaluate(async () => from(inv, true)))
+            const decreases = await mapAsync(s.decreases, async (dec) => await evaluate(async () => from(dec, true)))
             loopDepth += 1
-            const body = lowerList(s.body, scope)
-            const step = s.step === undefined ? undefined : lowerList(s.step, scope)
+            const body = await lowerList(s.body, scope)
+            const step = s.step === undefined ? undefined : await lowerList(s.step, scope)
             loopDepth -= 1
             const allocationFloor = loopAllocations ? allocationId(allocationCounter) : undefined
             const written = new Set([...collectAssignments(body), ...collectAssignments(step ?? [])].map((write) => write.target))
@@ -432,7 +433,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
               const inputs = checkedInputViews(s.body)
               for (const [name, ref] of scope.refs) {
                 if (!writtenVar(ref.value)) continue
-                for (const refinement of modelTypeRefinements(ref.value, scope.types.get(name)!, ctx.typeEnv, fresh, new Set(), inputs.has(name))) {
+                for (const refinement of await modelTypeRefinements(ref.value, scope.types.get(name)!, ctx.typeEnv, fresh, new Set(), inputs.has(name))) {
                   shapeInvariants.push(ref.ready ? binary("==>", variable(ref.ready), refinement) : refinement)
                 }
               }
@@ -454,7 +455,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     return result
   }
 
-  const loweredBody = lowerList(fn.body, bodyEntry)
+  const loweredBody = await lowerList(fn.body, bodyEntry)
   if (!usesIdentity) return { fn }
   if (readsExternalReference && writesEntryHeap) fail("A module reference may observe an in-place change to an input object.")
   if (unsupported !== undefined) return { fn, reason: unsupported }

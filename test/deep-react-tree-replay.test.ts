@@ -8,7 +8,7 @@ const read = "deep/react/concurrent-use-promise-livelock"
 const reorder = "deep/react/concurrent-optimistic-rollback-clobber"
 
 const source = (code: string) => [{ path: "app.tsx", code }]
-const submit = (body: string) =>
+const submit = async (body: string) =>
   verifyTransitionsSuspense(
     source(`
  import {useActionState} from "react"
@@ -57,7 +57,7 @@ describe("React failure routing and typed optimistic actions", () => {
     expect(report.receipts).toContainEqual(expect.objectContaining({ ruleId: action, engine: "smt" }))
   }, 20000)
   test("an enclosing boundary handles the hook transition, while standalone failures go to the host", async () => {
-    const check = (which: string) =>
+    const check = async (which: string) =>
       verifyTransitionsSuspense(
         source(`
      import {startTransition,useTransition} from 'react'
@@ -88,7 +88,7 @@ describe("React failure routing and typed optimistic actions", () => {
     expect(bad.findings).toContainEqual(expect.objectContaining({ code: policy, level: "smt-proved" }))
   })
   test("a rebase changes declared record fields at arbitrary indices, with no synthetic fields", async () => {
-    const check = (predicate: string) =>
+    const check = async (predicate: string) =>
       verifyConcurrent(
         source(`
     import {useOptimistic} from "react"

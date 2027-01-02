@@ -1,4 +1,6 @@
-import type { ClassLikeDeclaration, ClassStaticBlockDeclaration, ConstructorDeclaration, ParameterDeclaration, PropertyDeclaration } from "typescript"
+import { heritageExpression } from "../../lang/ts"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { ClassLikeDeclaration, ClassStaticBlockDeclaration, ConstructorDeclaration, ParameterDeclaration, PropertyDeclaration } from "../../lang/ts"
 import type { TsNode } from "../ast-utils"
 import { classScope, inferredClassName, type ClassScope } from "./float-class-scope"
 import { errorInitializer } from "./float-error"
@@ -39,7 +41,7 @@ export interface ClassDefinition {
   readonly prototype: number
   readonly scope: ClassScope
   readonly ctor?: ConstructorDeclaration
-  readonly errorInit?: import("typescript").CallExpression
+  readonly errorInit?: import("../../lang/ts").CallExpression
   readonly instanceFields: readonly ClassField[]
   readonly instanceInit: readonly FieldInit[]
   readonly staticFields: readonly ClassField[]
@@ -76,18 +78,18 @@ export const enumerableClassFields = (o: StoredObject): Map<JsPropertyKey, Value
     )
   )
 }
-export const propertyKey = (m: FloatModel, name: import("typescript").MemberName, scope?: ClassScope) =>
-  m.ts.isPrivateIdentifier(name) ? privateKey(name.text, scope?.privateBrands.get(m.prog.symbolId(name) ?? "") ?? scope?.brand ?? -1) : name.text
+export const propertyKey = async (m: FloatModel, name: import("../../lang/ts").MemberName, scope?: ClassScope) =>
+  m.ts.isPrivateIdentifier(name) ? privateKey(name.text, scope?.privateBrands.get((await m.prog.symbolId(name)) ?? "") ?? scope?.brand ?? -1) : name.text
 
-export const hasClassModifier = (m: FloatModel, n: TsNode, kind: import("typescript").ModifierFlags): boolean =>
-  (m.ts.getCombinedModifierFlags(n as import("typescript").Declaration) & kind) !== 0
+export const hasClassModifier = (m: FloatModel, n: TsNode, kind: import("../../lang/ts").ModifierFlags): boolean =>
+  (m.ts.getCombinedModifierFlags(n as import("../../lang/ts").Declaration) & kind) !== 0
 
 export const publiclyCallable = (m: FloatModel, n: TsNode): boolean => {
   const { ts } = m
   return !hasClassModifier(m, n, ts.ModifierFlags.Private | ts.ModifierFlags.Protected)
 }
 
-export const classCell = (m: FloatModel, node: ClassLikeDeclaration): string | undefined => (node.name ? symbolCell(m, node.name) : moduleDefaultCell(node))
+export const classCell = async (m: FloatModel, node: ClassLikeDeclaration): Promise<string | undefined> => (node.name ? await symbolCell(m, node.name) : moduleDefaultCell(node))
 
 export const moduleDefaultCell = (n: TsNode): string => `@default:${n.getSourceFile().fileName}`
 
@@ -199,50 +201,67 @@ export const privateAccessValid = (s: FlowState, v: Value, key: JsPropertyKey): 
   return obj?.fields.has(key) === true || (obj?.classObject?.role !== "prototype" && classMember(s, v, key) !== undefined)
 }
 
-export const classRead = (host: ExprHost, s: FlowState, v: Value, key: JsPropertyKey, node: CallNode, frame?: Frame, privateName = false): ExprFlow[] | undefined => {
+export const classRead = async (
+  host: ExprHost,
+  s: FlowState,
+  v: Value,
+  key: JsPropertyKey,
+  node: CallNode,
+  frame?: Frame,
+  privateName = false
+): Promise<ExprFlow[] | undefined> => {
   if (!privateName && !publicClassKey(key)) {
     if (!classAt(s, v)) return
     s.gaps.add("class property key uses the private field encoding")
-    return one(s, host.model.unknown("class property"))
+    return await one(s, host.model.unknown("class property"))
   }
   const valid = privateAccessValid(s, v, key)
   if (valid === false) return [{ state: s, value: OBJECT, thrown: true }]
   if (valid === undefined) {
     s.gaps.add("unresolved private class brand")
-    return one(s, host.model.unknown("private member"))
+    return await one(s, host.model.unknown("private member"))
   }
   if (v.kind !== "ref" || !s.heap.get(v.id)?.classObject) return
   if (classKeyGap(s, v, key)) {
     s.gaps.add(unresolvedClassKey)
     const gets = possibleAccessors(s, v, key, "get")
-    if (gets.length) host.model.opaqueEffects(s, unresolvedClassKey, [v, ...gets], false, true)
-    const read = one(s, host.model.unknown("unresolved class property"))
+    if (gets.length) await host.model.opaqueEffects(s, unresolvedClassKey, [v, ...gets], false, true)
+    const read = await one(s, host.model.unknown("unresolved class property"))
     return gets.length ? [...read, { state: cloneFlow(s), value: OBJECT, thrown: true }] : read
   }
   if (virtualRead(host.model, s, v, key)) {
     s.gaps.add("member can dispatch to an unresolved subclass override")
-    host.model.opaqueEffects(s, "subclass override", [v], false)
-    return one(s, host.model.unknown("subclass member"))
+    await host.model.opaqueEffects(s, "subclass override", [v], false)
+    return await one(s, host.model.unknown("subclass member"))
   }
   const member = classMember(s, v, key)
   if (member?.kind === "accessor") {
     const get = member.get
-    return get ? [...host.invoke(get.fn, node, [], s, frame, v, false, get.scope)] : one(s, UNDEF)
+    return get ? [...(await host.invoke(get.fn, node, [], s, frame, v, false, get.scope))] : await one(s, UNDEF)
   }
-  return one(s, classData(host.model, s, v, key) ?? UNDEF)
+  return await one(s, classData(host.model, s, v, key) ?? UNDEF)
 }
 
-export const classWrite = (host: ExprHost, s: FlowState, v: Value, key: JsPropertyKey, rhs: Value, node: CallNode, frame?: Frame, privateName = false): ExprFlow[] | undefined => {
+export const classWrite = async (
+  host: ExprHost,
+  s: FlowState,
+  v: Value,
+  key: JsPropertyKey,
+  rhs: Value,
+  node: CallNode,
+  frame?: Frame,
+  privateName = false
+): Promise<ExprFlow[] | undefined> => {
   if (!privateName && !publicClassKey(key)) {
     if (!classAt(s, v)) return
     s.gaps.add("class property key uses the private field encoding")
-    return one(s, rhs)
+    return await one(s, rhs)
   }
   const valid = privateAccessValid(s, v, key)
   if (valid === false) return [{ state: s, value: OBJECT, thrown: true }]
   if (valid === undefined || (v.kind === "ref" && s.heap.get(v.id)?.classInvalidated)) {
     s.gaps.add("class write has an unresolved receiver or private brand")
-    return one(s, rhs)
+    return await one(s, rhs)
   }
   if (v.kind !== "ref") return
   const obj = s.heap.get(v.id)
@@ -250,22 +269,22 @@ export const classWrite = (host: ExprHost, s: FlowState, v: Value, key: JsProper
   if (classKeyGap(s, v, key)) {
     s.gaps.add(unresolvedClassKey)
     const sets = possibleAccessors(s, v, key, "set")
-    if (sets.length) host.model.opaqueEffects(s, unresolvedClassKey, [v, rhs, ...sets], false, true)
-    return [...one(s, rhs), { state: cloneFlow(s), value: OBJECT, thrown: true }]
+    if (sets.length) await host.model.opaqueEffects(s, unresolvedClassKey, [v, rhs, ...sets], false, true)
+    return [...(await one(s, rhs)), { state: cloneFlow(s), value: OBJECT, thrown: true }]
   }
   if (obj.classObject.definition.reason) {
     s.gaps.add(obj.classObject.definition.reason)
-    return one(s, rhs)
+    return await one(s, rhs)
   }
   if (virtualRead(host.model, s, v, key)) {
     s.gaps.add("write can dispatch to an unresolved subclass override")
-    host.model.opaqueEffects(s, "subclass setter", [v], false)
-    return one(s, rhs)
+    await host.model.opaqueEffects(s, "subclass setter", [v], false)
+    return await one(s, rhs)
   }
   const member = classMember(s, v, key)
   if (member?.kind === "accessor") {
     const set = member.set
-    return set ? step(host.invoke(set.fn, node, [rhs], s, frame, v, false, set.scope), (at) => one(at, rhs)) : [{ state: s, value: OBJECT, thrown: true }]
+    return set ? await step(await host.invoke(set.fn, node, [rhs], s, frame, v, false, set.scope), async (at) => await one(at, rhs)) : [{ state: s, value: OBJECT, thrown: true }]
   }
   const intrinsic =
     obj.classObject.role === "constructor" &&
@@ -276,58 +295,49 @@ export const classWrite = (host: ExprHost, s: FlowState, v: Value, key: JsProper
   if (key === "__proto__" && !obj.fields.has(key)) {
     s.gaps.add("class prototype replacement is unmodelled")
     s.heap.edit(v.id).classInvalidated = true
-    return one(s, rhs)
+    return await one(s, rhs)
   }
 }
 
-type FieldInit = ClassField | ClassStaticBlockDeclaration | { readonly unresolved: import("typescript").Expression }
-const fieldInit = (host: ExprHost, previous: readonly ExprFlow[], fields: readonly FieldInit[], scope: ClassScope, frame?: Frame): ExprFlow[] => {
+type FieldInit = ClassField | ClassStaticBlockDeclaration | { readonly unresolved: import("../../lang/ts").Expression }
+const fieldInit = async (host: ExprHost, previous: readonly ExprFlow[], fields: readonly FieldInit[], scope: ClassScope, frame?: Frame): Promise<ExprFlow[]> => {
   let paths = [...previous]
   const { ts } = host.model
   for (const entry of fields) {
-    paths = step(paths, (s, self) => {
-      if (self.kind !== "ref") return one(s, self)
+    paths = await step(paths, async (s, self) => {
+      if (self.kind !== "ref") return await one(s, self)
       const lexical = { receiver: self, scope }
       if ("unresolved" in entry)
-        return step(evaluate({ ...host, lexical }, entry.unresolved, s, frame), (at, item) => {
+        return await step(await evaluate({ ...host, lexical }, entry.unresolved, s, frame), async (at, item) => {
           const own = at.heap.edit(self.id)
           own.classUnknownFields = [...(own.classUnknownFields ?? []), item]
-          return one(at, self)
+          return await one(at, self)
         })
-      if (!("declaration" in entry)) return host.staticBlock?.(entry, s, lexical, frame) ?? one(s, self)
+      if (!("declaration" in entry)) return (await host.staticBlock?.(entry, s, lexical, frame)) ?? (await one(s, self))
       const p = entry.declaration
       const initial = ts.isPropertyDeclaration(p) ? p.initializer : undefined
-      const results = initial ? evaluate({ ...host, lexical }, initial, s, frame) : one(s, UNDEF)
-      return step(results, (at, item) => {
+      const results = initial ? await evaluate({ ...host, lexical }, initial, s, frame) : await one(s, UNDEF)
+      return await step(results, async (at, item) => {
         // Class fields are own data properties: initialization does not invoke
         // a same-named setter or treat __proto__ as a prototype mutation.
         at.heap.edit(self.id).fields.set(entry.name, item)
-        return one(at, self)
+        return await one(at, self)
       })
     })
   }
   return paths
 }
 
-const parameterProperty = (m: FloatModel, p: ParameterDeclaration): boolean => hasClassModifier(m, p, m.ts.ModifierFlags.ParameterPropertyModifier) && m.ts.isIdentifier(p.name)
+export const parameterProperty = (m: FloatModel, p: ParameterDeclaration): boolean =>
+  hasClassModifier(m, p, m.ts.ModifierFlags.ParameterPropertyModifier) && m.ts.isIdentifier(p.name)
 
-export const classParameterProperties = (m: FloatModel, s: FlowState, fn: ConstructorDeclaration, receiver: Value | undefined): void => {
-  if (receiver?.kind !== "ref" || !classAt(s, receiver)) return
-  for (const p of fn.parameters) {
-    if (!parameterProperty(m, p) || !m.ts.isIdentifier(p.name)) continue
-    const key = symbolCell(m, p.name)
-    const item = key !== undefined ? s.cells.get(key) : undefined
-    if (item) s.heap.edit(receiver.id).fields.set(p.name.text, item)
-    else s.gaps.add("unresolved constructor parameter property")
-  }
-}
-
-export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowState, frame?: Frame): ExprFlow[] => {
+export const defineClass = async (host: ExprHost, node: ClassLikeDeclaration, s: FlowState, frame?: Frame): Promise<ExprFlow[]> => {
   const { model: m } = host
   const { ts } = m
-  const base = node.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression
-  const inherited = base ? evaluate(host, base, s, frame) : one(s, UNDEF)
-  return step(inherited, (at, parent) => {
+  const parentClass = node.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]
+  const base = parentClass && (heritageExpression(parentClass) as import("../../lang/ts").Expression)
+  const inherited = base ? await evaluate(host, base, s, frame) : await one(s, UNDEF)
+  return await step(inherited, async (at, parent) => {
     if (
       base &&
       constOf(parent.nil) !== true &&
@@ -341,7 +351,7 @@ export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowS
         (parent.kind === "ref" && !at.heap.get(parent.id)?.external && (symbolReceiver(at, parent.id) || classAt(at, parent)?.role !== "constructor")))
     )
       return [{ state: at, value: OBJECT, thrown: true }]
-    return namesOf(host, node, at, frame).flatMap((plan): ExprFlow[] => {
+    return await flatMapAsync(await namesOf(host, node, at, frame), async (plan): Promise<ExprFlow[]> => {
       if (plan.thrown) return [{ state: plan.state, value: plan.thrown, thrown: true }]
       const state = plan.state
       const name = inferredClassName(m, node)
@@ -349,7 +359,7 @@ export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowS
       const ctor = node.members.find((n): n is ConstructorDeclaration => ts.isConstructorDeclaration(n) && !!n.body)
       const self = m.allocate(state, "record", label) as Ref
       const prototype = m.allocate(state, "record", label + ".prototype") as Ref
-      const scope = classScope(m, state, node, self, self.id, host.lexical?.scope ?? frame?.scope)
+      const scope = await classScope(m, state, node, self, self.id, host.lexical?.scope ?? frame?.scope)
       const instanceFields: ClassField[] = [],
         staticFields: ClassField[] = [],
         instanceInit: FieldInit[] = [],
@@ -357,7 +367,7 @@ export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowS
       const members = new Map<JsPropertyKey, ClassMember>(),
         statics = new Map<JsPropertyKey, ClassMember>()
       const keys = new Map(plan.keys.map((key) => [key.element, key.name]))
-      const errorInit = base && errorInitializer(m, base, node, ctor)
+      const errorInit = base && (await errorInitializer(m, base, node, ctor))
       let reason = base && !errorInit ? "class inheritance is unmodelled" : undefined
       const unknownKeys = plan.unknown.map(({ element, domain, value }): UnknownMemberKey => ({
         role: hasClassModifier(m, element, ts.ModifierFlags.Static) ? "constructor" : ts.isPropertyDeclaration(element) ? "instance" : "prototype",
@@ -439,51 +449,51 @@ export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowS
       if (!statics.has("length")) staticObject.fields.set("length", num(argumentsBeforeDefault < 0 ? params.length : argumentsBeforeDefault))
       staticObject.fields.set("prototype", prototype)
       state.heap.edit(prototype.id).fields.set("constructor", self)
-      return step(fieldInit(host, one(state, self), staticInit, scope, frame), (initialized) => {
+      return await step(await fieldInit(host, await one(state, self), staticInit, scope, frame), async (initialized) => {
         delete initialized.heap.edit(self.id).classInitializing
-        return one(initialized, self)
+        return await one(initialized, self)
       })
     })
   })
 }
 
-type InitializeConstructor = (fn: ConstructorDeclaration, args: readonly Value[], s: FlowState, receiver: Value, scope: ClassScope) => readonly ExprFlow[]
-export const constructClass = (
+type InitializeConstructor = (fn: ConstructorDeclaration, args: readonly Value[], s: FlowState, receiver: Value, scope: ClassScope) => Promise<readonly ExprFlow[]>
+export const constructClass = async (
   host: ExprHost,
   s: FlowState,
   call: CallNode | undefined,
   definition: ClassDefinition,
   args: readonly Value[],
   options: { frame?: Frame; enter?: InitializeConstructor; subclass?: boolean; packed?: boolean } = {}
-): ExprFlow[] => {
+): Promise<ExprFlow[]> => {
   const { model: m } = host
   if (definition.reason) {
     s.gaps.add(definition.reason)
     m.classGaps.set(definition.node, definition.reason)
-    m.opaqueEffects(s, definition.reason, args, false)
-    return [...one(s, m.unknown("class construction")), { state: cloneFlow(s), value: OBJECT, thrown: true }]
+    await m.opaqueEffects(s, definition.reason, args, false)
+    return [...(await one(s, m.unknown("class construction"))), { state: cloneFlow(s), value: OBJECT, thrown: true }]
   }
   const label = definition.node.name?.text ?? "class instance"
   const instance = m.allocate(s, "record", label, { classObject: { role: "instance", definition }, ...(options.subclass ? { classOpenDispatch: true } : {}) })
-  return step(fieldInit(host, one(s, instance), definition.errorInit ? [] : definition.instanceInit, definition.scope, options.frame), (at) => {
+  return await step(await fieldInit(host, await one(s, instance), definition.errorInit ? [] : definition.instanceInit, definition.scope, options.frame), async (at) => {
     const ctor = definition.ctor
-    if (!ctor) return one(at, instance)
+    if (!ctor) return await one(at, instance)
     const paths = options.enter
-      ? options.enter(ctor, args, at, instance, definition.scope)
-      : host.invoke(ctor, call!, args, at, options.frame, instance, options.packed, definition.scope)
-    return step(paths, (done, returned) => {
+      ? await options.enter(ctor, args, at, instance, definition.scope)
+      : await host.invoke(ctor, call!, args, at, options.frame, instance, options.packed, definition.scope)
+    return await step(paths, async (done, returned) => {
       if (returned.kind === "opaque") {
         done.gaps.add("constructor may replace its instance with an unresolved object")
-        return one(done, m.unknown("constructor replacement"))
+        return await one(done, m.unknown("constructor replacement"))
       }
       if (["ref", "fn", "promise", "regex", "known-object", "settler"].includes(returned.kind))
-        return choosePath(
+        return await choosePath(
           done,
           nullish(returned),
-          (none) => one(none, instance),
-          (some) => one(some, returned)
+          async (none) => await one(none, instance),
+          async (some) => await one(some, returned)
         )
-      return one(done, instance)
+      return await one(done, instance)
     })
   })
 }

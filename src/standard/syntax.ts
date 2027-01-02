@@ -1,3 +1,5 @@
+import { analysisFailure } from "../kernel/analysis-isolation"
+import { CompilerLostError, syntaxErrorsOf } from "../lang/ts"
 import type { AnalysisInput, AnalysisReport } from "../kernel/analysis"
 import type { ReceiptFinding } from "../receipt"
 import { getCachedAst, loadTypeScript } from "../verify/ast-utils"
@@ -18,16 +20,16 @@ const parseDiagnostics = async ({ project, astCache, onlyFiles }: Pick<AnalysisI
       findings.push({ severity: "inconclusive", code: "core/parse-error", location: file, message: "Cannot read source in project snapshot.", level: "unverified" })
       continue
     }
-    const sf = getCachedAst(ts, astCache, file, source)
-    const first = (sf as { readonly parseDiagnostics?: readonly import("typescript").DiagnosticWithLocation[] }).parseDiagnostics?.[0]
+    const sf = await getCachedAst(ts, astCache, file, source)
+    const first = syntaxErrorsOf(sf)[0]
     if (!first) continue
-    const { line, character } = sf.getLineAndCharacterOfPosition(first.start ?? 0)
+    const { line, character } = sf.getLineAndCharacterOfPosition(first.pos)
     findings.push({
       severity: "inconclusive",
       code: "core/parse-error",
       location: `${file}:${line + 1}`,
       column: character + 1,
-      message: ts.flattenDiagnosticMessageText(first.messageText, " "),
+      message: first.text,
       level: "unverified",
     })
   }
@@ -48,7 +50,7 @@ const definitions = [...packs("jsx-audit"), ...rules("core/parse-error")]
 const syntaxPass = async (input: AnalysisInput): Promise<AnalysisReport> => {
   const { project, enabledRuleIds, assets, onlyFiles } = input
   const findings: ReceiptFinding[] = []
-  const astCache = input.astCache ?? new Map<string, import("typescript").SourceFile>()
+  const astCache = input.astCache ?? new Map<string, import("../lang/ts").SourceFile>()
   if (enabledRuleIds.has("core/parse-error")) await parseDiagnostics({ ...input, astCache }, findings)
   const sourceRules = input.capHit ? new Set([...enabledRuleIds].filter((id) => id !== "dead-component")) : enabledRuleIds
   const source = SOURCE_RULES.some((rule) => sourceRules.has(rule))
@@ -65,7 +67,7 @@ const syntaxPass = async (input: AnalysisInput): Promise<AnalysisReport> => {
         enabledRuleIds: sourceRules,
       })
     : undefined
-  const built = assets === undefined ? undefined : auditBundleSecurity(assets, enabledRuleIds)
+  const built = assets === undefined ? undefined : await auditBundleSecurity(assets, enabledRuleIds)
   const reports = [source, built].flatMap((report) => (report ? [report] : []))
   if (input.capHit) {
     for (const code of SOURCE_RULES) {
@@ -92,7 +94,15 @@ const syntaxPass = async (input: AnalysisInput): Promise<AnalysisReport> => {
 }
 
 export const syntax = Object.assign(batch("syntax", definitions, "syntax", syntaxPass), {
-  inspect: (input: Omit<AnalysisInput, "enabledRuleIds"> & { readonly enabledRuleIds?: ReadonlySet<string> }) =>
-    syntaxPass({ ...input, enabledRuleIds: input.enabledRuleIds ?? new Set(definitions.map(({ id }) => id)) }),
+  inspect: async (input: Omit<AnalysisInput, "enabledRuleIds"> & { readonly enabledRuleIds?: ReadonlySet<string> }): Promise<AnalysisReport> => {
+    const enabledRuleIds = input.enabledRuleIds ?? new Set(definitions.map(({ id }) => id))
+    try {
+      return await syntaxPass({ ...input, enabledRuleIds })
+    } catch (error) {
+      if (!(error instanceof CompilerLostError)) throw error
+      const lost = definitions.filter(({ id }) => enabledRuleIds.has(id)).map(({ id }) => analysisFailure(id, input.project.rootDir, error))
+      return { findings: lost, proved: [], trustBoundary: [], coveredRuleIds: new Set() }
+    }
+  },
   inspectAssets: auditBundleSecurity,
 })

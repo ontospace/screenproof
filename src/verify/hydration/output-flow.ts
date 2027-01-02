@@ -1,4 +1,6 @@
-import type { Expression, FunctionLikeDeclaration, Identifier, NewExpression, Node } from "typescript"
+import { forEachChildAsync } from "../../lang/ts/async"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import type { Expression, FunctionLikeDeclaration, Identifier, NewExpression, Node } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import { buildCfg, type DataflowProgram } from "../ts-dataflow"
 import { SYNTHETIC_LIB_PATH } from "../ts-dataflow/lib-source"
@@ -8,38 +10,44 @@ import { functionNode } from "./scope"
 
 /** Resolve an external binding through immutable aliases. A local replacement
  * supplied by project path mapping must use its actual source semantics. */
-export const importedMember = (p: DataflowProgram, raw: Expression, seen = new Set<Node>()): string | undefined => {
+export const importedMember = async (p: DataflowProgram, raw: Expression, seen = new Set<Node>()): Promise<string | undefined> => {
   const { ts, checker } = p
   const target = unwrapExpr(ts, raw)
   if (seen.has(target)) return
   seen.add(target)
   if (ts.isPropertyAccessExpression(target)) {
-    const source = importedMember(p, target.expression, seen)
+    const source = await importedMember(p, target.expression, seen)
     return source?.endsWith(".*") ? source.slice(0, -1) + target.name.text : undefined
   }
   if (!ts.isIdentifier(target)) return
-  const decl = checker.getSymbolAtLocation(target)?.declarations?.[0]
+  const decl = (await checker.getSymbolAtLocation(target))?.declarations?.[0]
   if (!decl) return
   if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer && ts.isVariableDeclarationList(decl.parent) && decl.parent.flags & ts.NodeFlags.Const)
-    return importedMember(p, decl.initializer, seen)
+    return await importedMember(p, decl.initializer, seen)
   const group = ts.isImportSpecifier(decl) ? decl.parent.parent : ts.isNamespaceImport(decl) ? decl.parent : undefined
-  if (!group || group.isTypeOnly || !ts.isImportDeclaration(group.parent)) return
+  if (!group || isTypeOnlyImport(group) || !ts.isImportDeclaration(group.parent)) return
   const source = group.parent.moduleSpecifier
   if (!ts.isStringLiteralLike(source) || p.resolveSourceFile(decl.getSourceFile().fileName, source.text)) return
   if (ts.isImportSpecifier(decl) && !decl.isTypeOnly) return source.text + "." + (decl.propertyName ?? decl.name).text
   return ts.isNamespaceImport(decl) ? source.text + ".*" : undefined
 }
 
-const standardDate = (p: DataflowProgram, id: Identifier) => {
-  const decl = p.symbolOf(id)?.valueDeclaration
+const standardDate = async (p: DataflowProgram, id: Identifier) => {
+  const decl = (await p.symbolOf(id))?.valueDeclaration
   return id.text === "Date" && (!decl || decl.getSourceFile().fileName === SYNTHETIC_LIB_PATH)
 }
-export const clockValue = (p: DataflowProgram, node: Node) => {
+export const clockValue = async (p: DataflowProgram, node: Node) => {
   const { ts } = p
-  if (ts.isNewExpression(node)) return !node.arguments?.length && ts.isIdentifier(node.expression) && standardDate(p, node.expression)
+  if (ts.isNewExpression(node)) return !node.arguments?.length && ts.isIdentifier(node.expression) && (await standardDate(p, node.expression))
   if (!ts.isCallExpression(node)) return false
   const target = unwrapExpr(ts, node.expression)
-  return !node.arguments.length && ts.isPropertyAccessExpression(target) && target.name.text === "now" && ts.isIdentifier(target.expression) && standardDate(p, target.expression)
+  return (
+    !node.arguments.length &&
+    ts.isPropertyAccessExpression(target) &&
+    target.name.text === "now" &&
+    ts.isIdentifier(target.expression) &&
+    (await standardDate(p, target.expression))
+  )
 }
 
 const Fallthrough = 1,
@@ -49,19 +57,19 @@ const Fallthrough = 1,
  * initializer, rejected request or failed constructor produces no returned
  * markup. A direct standard ImageResponse is a non-thenable response whose
  * JSX argument is consumed in the image renderer. */
-const returnedImages = (p: DataflowProgram, fn: FunctionLikeDeclaration) => {
+const returnedImages = async (p: DataflowProgram, fn: FunctionLikeDeclaration) => {
   const { ts } = p
   if (!fn.body || fn.asteriskToken) return
-  const graph = buildCfg(p, fn)
+  const graph = await buildCfg(p, fn)
   const sites = new Set<NewExpression>()
-  const shape = (raw: Expression): number => {
+  const shape = async (raw: Expression): Promise<number> => {
     const expr = unwrapExpr(ts, raw)
-    if (ts.isAwaitExpression(expr)) return shape(expr.expression)
+    if (ts.isAwaitExpression(expr)) return await shape(expr.expression)
     if (ts.isConditionalExpression(expr)) {
-      const cond = p.isKnownConstantBool(expr.condition)
-      return (cond === false ? 0 : shape(expr.whenTrue)) | (cond === true ? 0 : shape(expr.whenFalse))
+      const cond = await p.isKnownConstantBool(expr.condition)
+      return (cond === false ? 0 : await shape(expr.whenTrue)) | (cond === true ? 0 : await shape(expr.whenFalse))
     }
-    if (ts.isNewExpression(expr) && importedMember(p, expr.expression) === "next/og.ImageResponse") {
+    if (ts.isNewExpression(expr) && (await importedMember(p, expr.expression)) === "next/og.ImageResponse") {
       sites.add(expr)
       return Image
     }
@@ -79,7 +87,7 @@ const returnedImages = (p: DataflowProgram, fn: FunctionLikeDeclaration) => {
     let state = states.get(id)!
     for (const op of block.ops) {
       if (op.kind === "unmodeled") return
-      if (op.kind === "return") state = op.expr ? shape(op.expr) : Unknown
+      if (op.kind === "return") state = op.expr ? await shape(op.expr) : Unknown
     }
     if (block.isExit) outcomes |= state
     for (const edge of block.succs) {
@@ -94,7 +102,7 @@ const returnedImages = (p: DataflowProgram, fn: FunctionLikeDeclaration) => {
   return { sites, blocks: states.size }
 }
 
-export const serverImageOutput = (p: DataflowProgram, entry: RenderEntry, ruleId: string, file: string, digest: string): RenderProof[] | undefined => {
+export const serverImageOutput = async (p: DataflowProgram, entry: RenderEntry, ruleId: string, file: string, digest: string): Promise<RenderProof[] | undefined> => {
   const { ts } = p
   const node = ts.isVariableDeclaration(entry.node) && entry.node.initializer ? unwrapExpr(ts, entry.node.initializer) : entry.node
   if (!functionNode({ program: p }, node)) return
@@ -102,17 +110,17 @@ export const serverImageOutput = (p: DataflowProgram, entry: RenderEntry, ruleId
     .getSourceFile()
     .statements.some((stmt) => ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier) && stmt.moduleSpecifier.text === "next/og")
   if (!imported) return
-  const response = returnedImages(p, node)
+  const response = await returnedImages(p, node)
   if (!response) return
   const claims: RenderProof[] = []
   for (const creation of response.sites) {
     const sites: Node[] = []
-    const visit = (child: Node) => {
+    const visit = async (child: Node) => {
       if (ts.isFunctionLike(child) || ts.isClassLike(child)) return
-      if (clockValue(p, child)) sites.push(child)
-      ts.forEachChild(child, visit)
+      if (await clockValue(p, child)) sites.push(child)
+      await forEachChildAsync(child, visit)
     }
-    if (creation.arguments?.[0]) visit(creation.arguments[0])
+    if (creation.arguments?.[0]) await visit(creation.arguments[0])
     if (!sites.length) sites.push(creation)
     for (const at of sites) {
       const line = sourceSite(at).line

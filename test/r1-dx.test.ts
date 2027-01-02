@@ -71,7 +71,7 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
     expect(bad.status).toBe(2)
   }, 30000)
 
-  test("help includes guard, --preset, and all 16 SKILL_TOPICS", () => {
+  test("help includes guard, --preset, and all 15 SKILL_TOPICS", () => {
     const top = runCli(["--help"])
     expect(top.status).toBe(0)
     expect(top.stdout).toContain("guard [PATH]")
@@ -142,7 +142,7 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
     }
   })
 
-  test("formatGithubReceipt never emits %3Aentity in file= and SARIF results include properties.proofLevel", () => {
+  test("formatGithubReceipt never emits %3Aentity in file= and SARIF results include properties.proofLevel", async () => {
     const parsed = parseFindingLocation("effect/InfiniteFeed.ts:activity-feed")
     expect(parsed.file).toBe("effect/InfiniteFeed.ts")
     expect(parsed.entity).toBe("activity-feed")
@@ -159,18 +159,18 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
     expect(gh).toContain("[activity-feed]")
 
     const receipt = createReceipt({ target: ".", proved: [], findings: [finding] })
-    const sarif = JSON.parse(formatReceiptOutput(receipt, { format: "sarif" })) as {
+    const sarif = JSON.parse(await formatReceiptOutput(receipt, { format: "sarif" })) as {
       runs: Array<{ results: Array<{ properties?: { proofLevel?: string } }> }>
     }
     expect(sarif.runs[0]?.results[0]?.properties?.proofLevel).toBe("unverified")
     const confirmed = createReceipt({ target: ".", proved: [], findings: [{ ...finding, level: "bounded-model-checked" }] })
-    const rendered = JSON.parse(formatReceiptOutput(confirmed, { format: "sarif" })) as typeof sarif
+    const rendered = JSON.parse(await formatReceiptOutput(confirmed, { format: "sarif" })) as typeof sarif
     expect(rendered.runs[0]?.results[0]?.properties?.proofLevel).toBe("bounded-model-checked")
   })
 
-  test("formatPrettyReceipt counts scannedFiles separately and clarifies fixable rule wording", () => {
+  test("formatPrettyReceipt counts scannedFiles separately and clarifies fixable rule wording", async () => {
     const clean = createReceipt({ target: ".", proved: [], findings: [] })
-    const text = formatPrettyReceipt(clean, [], { color: false, scannedFiles: 9, durationMs: 250 })
+    const text = await formatPrettyReceipt(clean, [], { color: false, scannedFiles: 9, durationMs: 250 })
     expect(text).toContain("across 9 file(s)")
 
     const withFix = createReceipt({
@@ -181,10 +181,10 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
         { severity: "error", code: "react/lost-updates", location: "a.tsx:2", message: "m2" },
       ],
     })
-    const missing = formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3 })
+    const missing = await formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3 })
     expect(missing).not.toContain("fixable rule(s)")
     const fixableKeys = new Set(withFix.findings.map(autofixFindingKey))
-    const fixText = formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3, fixableKeys })
+    const fixText = await formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3, fixableKeys })
     expect(fixText).toContain("2 finding(s) in 1 fixable rule(s)")
     expect(fixText).toContain("across 3 file(s)")
   })

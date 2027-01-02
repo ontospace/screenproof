@@ -10,7 +10,7 @@ import { verifyEngineReceipt } from "../src/receipt"
 import { sourceBatch } from "../src/standard/define"
 
 const execute = sourceBatch("test-node-host", hostRules, "source", runHost).rules[0]!.analysis!.run
-const run = (rule: string, input: string | Record<string, string>, options: Partial<AnalysisInput> = {}) => {
+const run = async (rule: string, input: string | Record<string, string>, options: Partial<AnalysisInput> = {}) => {
   const sources = typeof input === "string" ? { "entry.ts": input } : input
   return execute({
     project: { rootDir: "/node-host-fixture", files: Object.keys(sources), readFile: (file) => sources[file] },

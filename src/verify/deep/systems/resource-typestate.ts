@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../../lang/ts/async"
 import type { ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript, type TsNode } from "../../ast-utils"
 import { createDataflowProgram } from "../../ts-dataflow"
@@ -37,13 +38,13 @@ export const verifyResourceTypestate = async (input: ResourceTypestateInput): Pr
     for (const code of CODES)
       incomplete.push(missingSystemEvidence(fileName, 1, code, !ts ? "TypeScript source parser is unavailable." : "Resource graph evaluation was interrupted."))
   } else {
-    const program = createDataflowProgram(ts, [{ path: fileName, code: input.source }])
+    const program = await createDataflowProgram(ts, [{ path: fileName, code: input.source }])
     const sf = program.getSourceFile(fileName)
     if (sf) {
       const deadline = Date.now() + (input.timeoutMs ?? 4_000)
       const stop = () =>
         input.signal?.aborted ? "Resource graph evaluation was interrupted." : Date.now() > deadline ? "Resource graph evaluation exceeded its time budget." : undefined
-      const visit = (n: TsNode): void => {
+      const visit = async (n: TsNode): Promise<void> => {
         if ((ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)) && n.body) {
           const parent = n.parent
           const effect =
@@ -52,12 +53,12 @@ export const verifyResourceTypestate = async (input: ResourceTypestateInput): Pr
             ((ts.isIdentifier(parent.expression) && parent.expression.text === "useEffect") ||
               (ts.isPropertyAccessExpression(parent.expression) && parent.expression.name.text === "useEffect"))
           const graph = lowerResourceFlow(program, n)
-          if (graph) checked = verifyResourceFlow(program, n, graph, effect, fileName, findings, incomplete, stop) || checked
+          if (graph) checked = (await verifyResourceFlow(program, n, graph, effect, fileName, findings, incomplete, stop)) || checked
         }
-        ts.forEachChild(n, visit)
+        await forEachChildAsync(n, visit)
       }
-      visit(sf)
-      checked = checkSharedBufferAccesses(program, sf, { fileName, input, findings, incomplete }) || checked
+      await visit(sf)
+      checked = (await checkSharedBufferAccesses(program, sf, { fileName, input, findings, incomplete })) || checked
     }
   }
   return {

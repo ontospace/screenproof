@@ -1,14 +1,20 @@
 // Model the built-in Error allocation in direct derived constructors for
 // concrete calls. More general inheritance still needs a prototype model.
-import type { CallExpression, ClassLikeDeclaration, ConstructorDeclaration, Expression, Node } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { CallExpression, ClassLikeDeclaration, ConstructorDeclaration, Expression, Node } from "../../lang/ts"
 import { liveBuiltin } from "./float-primitives"
-import { classParameterProperties } from "./float-classes"
 import { argumentsOf, one, type ExprHost } from "./float-expr"
 import { concreteValue, OBJECT, textValue, UNDEF, type ExprFlow, type FloatModel, type FlowState, type Frame } from "./float-model"
 import { constOf } from "./float-terms"
+import { classParameterProperties } from "./float-class-parameters"
 
-export const errorInitializer = (m: FloatModel, base: Expression, node: ClassLikeDeclaration, ctor: ConstructorDeclaration | undefined): CallExpression | undefined => {
-  if (!m.replayingInput || !liveBuiltin(m, base, "Error") || !ctor?.body || node.members.length !== 1) return
+export const errorInitializer = async (
+  m: FloatModel,
+  base: Expression,
+  node: ClassLikeDeclaration,
+  ctor: ConstructorDeclaration | undefined
+): Promise<CallExpression | undefined> => {
+  if (!m.replayingInput || !(await liveBuiltin(m, base, "Error")) || !ctor?.body || node.members.length !== 1) return
   const { ts } = m
   const first = ctor.body.statements[0]
   if (!first || !ts.isExpressionStatement(first) || !ts.isCallExpression(first.expression)) return
@@ -30,12 +36,12 @@ export const errorInitializer = (m: FloatModel, base: Expression, node: ClassLik
   return unsupported(ctor.body) ? undefined : call
 }
 
-export const initializeError = (host: ExprHost, call: CallExpression, s: FlowState, frame?: Frame): ExprFlow[] | undefined => {
+export const initializeError = async (host: ExprHost, call: CallExpression, s: FlowState, frame?: Frame): Promise<ExprFlow[] | undefined> => {
   const self = frame?.receiver
   const m = host.model
   if (!frame || !m.ts.isConstructorDeclaration(frame.fn) || self?.kind !== "ref" || s.heap.get(self.id)?.classObject?.definition.errorInit !== call) return
   const ctor = frame.fn
-  return argumentsOf(host, call.arguments, s, frame).flatMap((result): ExprFlow[] => {
+  return await flatMapAsync(await argumentsOf(host, call.arguments, s, frame), async (result): Promise<ExprFlow[]> => {
     const { state } = result
     const v = result.values[0] ?? UNDEF
     if (result.thrown) return [{ state, value: v, thrown: true }]
@@ -43,9 +49,9 @@ export const initializeError = (host: ExprHost, call: CallExpression, s: FlowSta
     if (message === undefined) {
       if (v.kind === "symbol" && constOf(v.undef) === false) return [{ state, value: OBJECT, thrown: true }]
       state.gaps.add("derived Error requires a concrete message")
-      if (constOf(v.undef) !== true) m.opaqueEffects(state, "Error message conversion", [v], false)
+      if (constOf(v.undef) !== true) await m.opaqueEffects(state, "Error message conversion", [v], false)
     } else state.heap.edit(self.id).fields.set("message", textValue(String(message)))
-    classParameterProperties(m, state, ctor, self)
-    return one(state, self)
+    await classParameterProperties(m, state, ctor, self)
+    return await one(state, self)
   })
 }

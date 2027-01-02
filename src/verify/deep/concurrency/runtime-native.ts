@@ -1,7 +1,7 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { ApiValue, ObjectValue, PromiseValue, truth, type Eval, type RuntimeContext, type Value } from "./runtime-values"
 
-export const standardCall = function* (ctx: RuntimeContext, fn: ApiValue, args: readonly Value[], node: Node, limit: (node: Node, reason: string) => never): Eval {
+export const standardCall = async function* (ctx: RuntimeContext, fn: ApiValue, args: readonly Value[], node: Node, limit: (node: Node, reason: string) => never): Eval {
   switch (fn.name) {
     case "react.useRef":
       return new ObjectValue("Ref", { current: args[0] })
@@ -81,7 +81,7 @@ const standardString = function (fn: ApiValue, args: readonly Value[], node: Nod
   }
 }
 
-const standardArray = function* (ctx: RuntimeContext, fn: ApiValue, args: readonly Value[], node: Node, limit: (node: Node, reason: string) => never): Eval {
+const standardArray = async function* (ctx: RuntimeContext, fn: ApiValue, args: readonly Value[], node: Node, limit: (node: Node, reason: string) => never): Eval {
   if (!Array.isArray(fn.receiver)) return limit(node, "Cannot resolve array receiver")
   switch (fn.name) {
     case "Array.push":

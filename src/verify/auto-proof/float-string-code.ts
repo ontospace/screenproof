@@ -9,7 +9,7 @@ type Text = Extract<Value, { kind: "string" }>
 // stateful regexes, callbacks and replacement substitutions on the effect path.
 export const replaceLiteral = (
   m: FloatModel,
-  node: import("typescript").CallExpression,
+  node: import("../../lang/ts").CallExpression,
   text: string,
   method: "replace" | "replaceAll",
   args: readonly Value[]

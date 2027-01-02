@@ -3,7 +3,7 @@ import { loadTypeScript } from "../src/verify/ast-utils"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "src/list.ts", resolveImports: false, backend: "native", timeoutMs: 15_000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "src/list.ts", resolveImports: false, backend: "native", timeoutMs: 15_000 })
 
 const append = String.raw`
 export function appendMissing(list: string[], x: string): string[] {

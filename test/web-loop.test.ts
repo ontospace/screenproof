@@ -9,7 +9,7 @@ import { CAUSE, DRIFT, RACE, REJECT, STARVE, type LoopRule } from "../src/framew
 import { verifyEngineReceipt } from "../src/receipt"
 import { createVcCache, type VcCache } from "../src/verify/cache"
 
-const run = (rule: LoopRule, source: string | Readonly<Record<string, string>>, opts: Partial<FrameworkVerifyContext> = {}): Promise<AnalysisReport> => {
+const run = async (rule: LoopRule, source: string | Readonly<Record<string, string>>, opts: Partial<FrameworkVerifyContext> = {}): Promise<AnalysisReport> => {
   const files: Readonly<Record<string, string>> = typeof source === "string" ? { "main.ts": source } : source
   return webFrameworkPlugin.verify({
     codeFiles: [],

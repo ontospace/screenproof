@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { dispatch } from "./events"
 import { Database, Connection, ObjectStore, RequestValue, Transaction, finished, type StoreData, type TxMode } from "./idb-types"
 import { IDB, Opaque, ints, seq, siteOf, type Projection } from "./model"
@@ -164,7 +164,7 @@ export class Transactions {
     tx.properties.set("error", reason.value)
     this.finishConnection(tx.connection)
     const schedule = this.schedule
-    schedule.task(tx.frame.realm, "Dispatch IndexedDB abort", "tx-result:" + tx.id, function* () {
+    schedule.task(tx.frame.realm, "Dispatch IndexedDB abort", "tx-result:" + tx.id, async function* () {
       yield* dispatch(vm, tx, "abort", tx.frame, node)
       schedule.settle(tx.completion, { ok: false, error: reason })
       tx.finishUpgrade?.(false)
@@ -179,7 +179,7 @@ export class Transactions {
     })
   }
 
-  private *commitJob(tx: Transaction, vm: Vm): Run<void> {
+  private async *commitJob(tx: Transaction, vm: Vm): Run<void> {
     if (finished(tx)) return
     this.start(tx, tx.node)
     tx.phase = "FinishedTx"
@@ -236,7 +236,7 @@ export class Transactions {
     return tx.connection.wrapper ? request.promise : request
   }
 
-  private *deliver(work: RequestWork, vm: Vm): Run<void> {
+  private async *deliver(work: RequestWork, vm: Vm): Run<void> {
     const { tx, data, request, method, key, recordKey, generated, write, value, node, frame } = work
     tx.pending -= 1
     if (finished(tx)) return

@@ -4,7 +4,7 @@ import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 import type { TsDafnyVerifyOptions } from "../src/verify/ts-dafny/types"
 
 const z3Path = findZ3Binary(process.env.Z3_PATH)
-const verify = (name: string, code: string, options: TsDafnyVerifyOptions = {}) =>
+const verify = async (name: string, code: string, options: TsDafnyVerifyOptions = {}) =>
   verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 12_000, ...(z3Path === undefined ? {} : { z3Path }), ...options })
 
 const climbing = (exit: string, name = "climb"): string => String.raw`

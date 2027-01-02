@@ -1,6 +1,6 @@
 # CLI, configuration, and presets
 
-Point `@ontoapp/screenproof` at any TypeScript project on Node `>= 22.5.0` or Bun `>= 1.4.0`. Zero extra solver installs: `@ontoapp/bayleaf` runs Dafny and statically linked Z3 in-process via a SHA-256-verified native addon (auto-downloaded on first run, with WASM fallback). Optional overrides: `BAYLEAF_PATH`, `Z3_PATH`, `BAYLEAF_NATIVE_ADDON_PATH`, `BAYLEAF_MODE=wasm`.
+Point `@ontoapp/screenproof` at any TypeScript, JavaScript, CSS, SCSS/Sass, or Tailwind project on Node `>= 22.5.0` or Bun `>= 1.4.0`. Zero extra solver installs: `@ontoapp/bayleaf` runs Dafny and statically linked Z3 in-process via a SHA-256-verified native addon (auto-downloaded on first run, with WASM fallback). Optional overrides: `BAYLEAF_PATH`, `Z3_PATH`, `BAYLEAF_NATIVE_ADDON_PATH`, `BAYLEAF_MODE=wasm`.
 
 ```sh
 bunx screenproof check src/                              # run static, formal, deep, prove, fuzz & plugin checks
@@ -20,11 +20,11 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 | `check [PATH]`                        | Unified pass over all enabled engines and optional `--crawl` URL                            |
 | `init [PATH]`                         | Detect stack/mode and write `screenproof.config.json`                                       |
 | `guard [PATH]`                        | Emit zero-dep `*.guarded.ts` runtime precondition validators (`--out`, `--mode throw\|log`) |
-| `rules [--profile P] [--preset NAME]` | List all 311 catalog rule IDs, optionally filtered by profile or preset                     |
+| `rules [--profile P] [--preset NAME]` | List all 335 catalog rule IDs, optionally filtered by profile or preset                     |
 | `explain <rule-id>`                   | Print proof level, severity, summary, and remediation                                       |
 | `skill [topic]`                       | Print read-only agent guidance (`screenproof skill prisma`, etc.)                           |
 | `replay <token>`                      | Validate and decode an `sp1_...` counterexample replay token                                |
-| `doctor`                              | Check Node/Bun version, Z3, Bayleaf, TypeScript, browser, config                            |
+| `doctor`                              | Check Node/Bun version, Z3, Bayleaf, `tsrs` compiler, browser, config                       |
 | `prove [PATH]`                        | Run only UI machine / lens proving (pass `--strict` to exit non-zero on `inconclusive`)     |
 | `fuzz <file>`                         | Run deterministic seeded fuzzing (`--runs`, `--seed`, `--twice`)                            |
 | `crawl <url>`                         | Run only the live browser oracle (`--engine auto\|blood\|chromium`)                         |
@@ -110,11 +110,11 @@ Use `defineConfig(...)` in `.ts` or `.mjs` when passing custom `plugins`. Set `"
 
 | Preset           | Default | Focus                                                                                                 |
 | ---------------- | ------- | ----------------------------------------------------------------------------------------------------- |
-| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 12)                            |
+| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 13)                            |
 | `strict`         | Off     | `recommended` + `a11yStrict` + `securityStrict` + `performance` (excludes `compliance` and `agentic`) |
-| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect/Exact, pure TS contracts & security bugs                         |
+| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect, pure TS/JS contracts & security bugs                            |
 | `frontend`       | Off     | UI frameworks, React/Vue/Svelte/Solid/Angular/Expo, browser, CSS & core jank                          |
-| `contracts`      | Off     | Formal proofs only (`auto-proof`, `ts-dafny`, JSDoc, Exact, fuzz, statechart)                         |
+| `contracts`      | Off     | Formal proofs only (`auto-proof`, `ts-dafny`, JSDoc, fuzz, statechart)                                |
 | `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                                        |
 | `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil, XS-Leaks                            |
 | `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                                              |

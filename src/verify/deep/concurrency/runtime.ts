@@ -1,4 +1,4 @@
-import type { BindingName, Expression, Identifier, Node, Statement, VariableDeclaration } from "typescript"
+import type { BindingName, Expression, Identifier, Node, Statement, VariableDeclaration } from "../../../lang/ts"
 import { unwrapExpr } from "../../ast-utils"
 import { ModelLimit } from "./model-check"
 import { standardCall } from "./runtime-native"
@@ -41,13 +41,13 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     return scope
   }
 
-  const lookup = function* (node: Identifier, scope: Scope): Eval {
-    const key = model.key(node)
+  const lookup = async function* (node: Identifier, scope: Scope): Eval {
+    const key = await model.key(node)
     const override = hooks.binding?.(node, key, ctx)
     if (override !== undefined && override !== UNMODELED) return override
     const frame = scope.owner(key)
     if (frame) return frame.values.get(key)
-    const sym = model.program.checker.getSymbolAtLocation(node)
+    const sym = await model.program.checker.getSymbolAtLocation(node)
     const declaration = sym?.valueDeclaration ?? sym?.declarations?.[0]
     if (declaration?.getSourceFile() === model.sf && isBody(ts, declaration) && declaration.body) {
       const fn = new FunctionValue(declaration, scope)
@@ -72,7 +72,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
       }
     }
     if (node.text === "undefined" && !declaration) return undefined
-    const api = model.api(node)
+    const api = await model.api(node)
     const resolved = hooks.ambient?.(api ?? node.text, node, ctx)
     if (resolved !== undefined && resolved !== UNMODELED) return resolved
     if (api !== undefined) return new ApiValue(api)
@@ -116,22 +116,22 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     else limit(node, `Cannot assign property ${key}`)
   }
 
-  const bind = function* (name: BindingName, value: Value, scope: Scope): Eval<void> {
+  const bind = async function* (name: BindingName, value: Value, scope: Scope): Eval<void> {
     if (ts.isIdentifier(name)) {
-      scope.values.set(model.key(name), value)
+      scope.values.set(await model.key(name), value)
       return
     }
     for (const [index, item] of name.elements.entries()) {
       if (ts.isOmittedExpression(item)) continue
       if (item.dotDotDotToken) limit(item, "Cannot lower rest destructuring")
-      const prop = ts.isArrayBindingPattern(name) ? String(index) : propertyName(ts, item.propertyName ?? item.name)
+      const prop = ts.isArrayBindingPattern(name) ? String(index) : propertyName(ts, item.propertyName ?? item.name!)
       if (prop === undefined) limit(item, "Cannot lower computed destructuring key")
       const member = read(value, prop!, item)
-      yield* bind(item.name, member === undefined && item.initializer ? yield* evaluate(item.initializer, scope) : member, scope)
+      yield* bind(item.name!, member === undefined && item.initializer ? yield* evaluate(item.initializer, scope) : member, scope)
     }
   }
 
-  const wait = function* (value: Value, node: Node): Eval {
+  const wait = async function* (value: Value, node: Node): Eval {
     hooks.await?.(value, node, ctx)
     if (value instanceof PromiseValue && value.chain) {
       const { parent, fulfilled, rejected, finalizer, node: site } = value.chain
@@ -166,7 +166,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     return resume.value as Value
   }
 
-  const invoke = function* (fn: Value, args: readonly Value[], node: Node): Eval {
+  const invoke = async function* (fn: Value, args: readonly Value[], node: Node): Eval {
     if (fn instanceof ApiValue) {
       const res = hooks.call ? yield* evaluateResult(hooks.call(fn, args, node, ctx)) : UNMODELED
       if (res !== UNMODELED) return res
@@ -196,10 +196,10 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     }
   }
 
-  const reference = function* (expr: Expression, scope: Scope, thisValue: Value): Eval<{ read(): Eval | Value; set(value: Value): void }> {
+  const reference = async function* (expr: Expression, scope: Scope, thisValue: Value): Eval<{ read(): Eval | Value; set(value: Value): void }> {
     if (ts.isIdentifier(expr)) {
-      const key = model.key(expr)
-      const declaration = model.program.symbolOf(expr)?.valueDeclaration
+      const key = await model.key(expr)
+      const declaration = (await model.program.symbolOf(expr))?.valueDeclaration
       return {
         read: () => lookup(expr, scope),
         set: (value) => (scope.owner(key) ?? (declaration ? ambientScope(declaration) : heap.root)).values.set(key, value),
@@ -216,7 +216,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     return limit(expr, "Cannot lower assignment target")
   }
 
-  const evaluate = function* (expr: Expression, scope: Scope, thisValue?: Value): Eval {
+  const evaluate = async function* (expr: Expression, scope: Scope, thisValue?: Value): Eval {
     heap.fuel()
     const e = unwrapExpr(ts, expr)
     const K = ts.SyntaxKind
@@ -241,7 +241,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
         if (name === undefined || name === "__proto__") return limit(p, "Cannot lower object member")
         if (ts.isPropertyAssignment(p)) obj.properties.set(name, yield* evaluate(p.initializer, scope, thisValue))
         else if (ts.isShorthandPropertyAssignment(p)) {
-          const sym = model.program.checker.getShorthandAssignmentValueSymbol(p)
+          const sym = await model.program.checker.getShorthandAssignmentValueSymbol(p)
           const decl = sym?.valueDeclaration
           const id = decl && "name" in decl && ts.isIdentifier(decl.name as Node) ? (decl.name as Identifier) : p.name
           obj.properties.set(name, yield* lookup(id, scope))
@@ -321,7 +321,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     return parent !== undefined && (ts.isAwaitExpression(parent) || ts.isReturnStatement(parent) || (ts.isArrowFunction(parent) && parent.body === child))
   }
 
-  const list = function* (expressions: readonly Expression[], scope: Scope, thisValue: Value): Eval<Value[]> {
+  const list = async function* (expressions: readonly Expression[], scope: Scope, thisValue: Value): Eval<Value[]> {
     const values: Value[] = []
     for (const expr of expressions) {
       if (ts.isOmittedExpression(expr)) values.push(undefined)
@@ -334,7 +334,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     return values
   }
 
-  const binary = function* (e: import("typescript").BinaryExpression, scope: Scope, thisValue: Value): Eval {
+  const binary = async function* (e: import("../../../lang/ts").BinaryExpression, scope: Scope, thisValue: Value): Eval {
     const op = e.operatorToken.kind
     const K = ts.SyntaxKind
     if (op === K.EqualsToken || op === K.PlusEqualsToken || op === K.MinusEqualsToken) {
@@ -398,7 +398,7 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
     }
   }
 
-  const statement = function* (s: Statement, scope: Scope, thisValue?: Value): Eval<void> {
+  const statement = async function* (s: Statement, scope: Scope, thisValue?: Value): Eval<void> {
     heap.fuel()
     if (ts.isBlock(s)) {
       const frame = new Scope(scope)

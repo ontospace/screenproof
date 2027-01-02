@@ -253,7 +253,7 @@ describe("fail-closed syntax and solver checks via built CLI", () => {
   test("prove and check --strict fail closed with inconclusive exit 3 when Z3 and Bayleaf are missing", () => {
     const dir = makeTempDir("sp-pi-nosolver-")
     const escrowContract = readFileSync(join(EXAMPLES, "typescript/EscrowSplitContracts.ts"), "utf8")
-    const tabMachine = readFileSync(join(EXAMPLES, "exact/TabSelection.ts"), "utf8")
+    const tabMachine = readFileSync(join(EXAMPLES, "machines/TabSelection.ts"), "utf8")
     writeFileSync(join(dir, "TabSelection.ts"), tabMachine, "utf8")
 
     const isolatedEnv: NodeJS.ProcessEnv = {
@@ -300,7 +300,7 @@ describe("fail-closed syntax and solver checks via built CLI", () => {
   test("zero-install check passes without z3 or bayleaf on PATH and direct calls avoid child processes", async () => {
     const dir = makeTempDir("sp-pi-zero-")
     writeFileSync(join(dir, "EscrowSplitContracts.ts"), readFileSync(join(EXAMPLES, "typescript/EscrowSplitContracts.ts"), "utf8"), "utf8")
-    writeFileSync(join(dir, "TabSelection.ts"), readFileSync(join(EXAMPLES, "exact/TabSelection.ts"), "utf8"), "utf8")
+    writeFileSync(join(dir, "TabSelection.ts"), readFileSync(join(EXAMPLES, "machines/TabSelection.ts"), "utf8"), "utf8")
 
     const res = runDistCli(["check", dir, "--json", "--no-cache"], { ...process.env, PATH: dirname(process.execPath), Z3_PATH: "", BAYLEAF_PATH: "" }, 45_000)
     expect([0, 1]).toContain(res.status)

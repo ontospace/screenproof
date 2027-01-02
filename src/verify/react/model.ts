@@ -1,4 +1,5 @@
-import type * as TypeScript from "typescript"
+import { flatMapAsync, reduceAsync } from "../../lang/ts/async"
+import type * as TypeScript from "../../lang/ts"
 import { lineOf, type TsNode } from "../ast-utils"
 import type { DataflowProgram } from "../ts-dataflow"
 import type { ReactEffectKind, ReactFinding, ReactVerifyOptions } from "./types"
@@ -162,7 +163,7 @@ export interface Deferred {
   readonly waitsFor?: string
   readonly owner?: string
   readonly transitionOrigin?: TsNode
-  readonly run: (state: RunState) => readonly Outcome<Value>[]
+  readonly run: (state: RunState) => Promise<readonly Outcome<Value>[]>
 }
 export interface Settlement {
   readonly kind: "fulfilled" | "rejected"
@@ -211,7 +212,7 @@ export interface RuntimeAdapter {
   readonly projectReturns?: (before: RunState, paths: readonly Outcome<Value>[]) => readonly Outcome<Value>[]
   readonly globalValue?: (rt: Runtime, s: RunState, name: string, node: TsNode) => Value | undefined
   readonly importValue?: (module: string, name: string) => Value | undefined
-  readonly call?: (rt: Runtime, s: RunState, frame: Frame, node: TsNode, target: Value, args: readonly Value[]) => readonly Outcome<Value>[] | undefined
+  readonly call?: (rt: Runtime, s: RunState, frame: Frame, node: TsNode, target: Value, args: readonly Value[]) => Promise<readonly Outcome<Value>[] | undefined>
   readonly construct?: (rt: Runtime, s: RunState, node: TsNode, target: Value, args: readonly Value[]) => readonly Outcome<Value>[] | undefined
   readonly member?: (rt: Runtime, s: RunState, target: Value, key: string, node: TsNode) => Value | undefined
   readonly iterate?: (s: RunState, target: Value, node: TsNode) => readonly Value[] | undefined
@@ -295,7 +296,7 @@ export type Outcome<T> =
       readonly state: RunState
       readonly node: TsNode
       readonly promise: Value
-      readonly resume: (state: RunState, rejected: boolean, resolved?: Value) => readonly Outcome<T>[]
+      readonly resume: (state: RunState, rejected: boolean, resolved?: Value) => Promise<readonly Outcome<T>[]>
     }
 
 export const createState = (): RunState => ({
@@ -394,15 +395,26 @@ export const gap = (s: RunState, node: TsNode, reason: string, rule?: Rule, opaq
 }
 export const done = <T>(state: RunState, value: T): readonly Outcome<T>[] => [{ kind: "done", state, value }]
 
-export const chain = <T, U>(xs: readonly Outcome<T>[], fn: (s: RunState, value: T) => readonly Outcome<U>[]): readonly Outcome<U>[] =>
-  xs.flatMap((x): readonly Outcome<U>[] => {
-    if (x.kind === "done") return fn(x.state, x.value)
+export const chain = async <T, U>(
+  xs: readonly Outcome<T>[],
+  fn: (s: RunState, value: T) => readonly Outcome<U>[] | Promise<readonly Outcome<U>[]>
+): Promise<readonly Outcome<U>[]> =>
+  await flatMapAsync(xs, async (x): Promise<readonly Outcome<U>[]> => {
+    if (x.kind === "done") return await fn(x.state, x.value)
     if (x.kind === "throw") return [x]
-    return [{ ...x, resume: (s, rejected, resolved) => chain(x.resume(s, rejected, resolved), fn) }]
+    return [{ ...x, resume: async (s, rejected, resolved) => await chain(await x.resume(s, rejected, resolved), fn) }]
   })
 
-export const sequence = <T, U>(s: RunState, values: readonly T[], step: (state: RunState, value: T, index: number) => readonly Outcome<U>[]): readonly Outcome<readonly U[]>[] =>
-  values.reduce<readonly Outcome<readonly U[]>[]>((next, v, i) => chain(next, (state, acc) => chain(step(state, v, i), (out, item) => done(out, [...acc, item]))), done(s, []))
+export const sequence = async <T, U>(
+  s: RunState,
+  values: readonly T[],
+  step: (state: RunState, value: T, index: number) => readonly Outcome<U>[] | Promise<readonly Outcome<U>[]>
+): Promise<readonly Outcome<readonly U[]>[]> =>
+  await reduceAsync<T, readonly Outcome<readonly U[]>[]>(
+    values,
+    async (next, v, i) => await chain(next, async (state, acc) => await chain(await step(state, v, i), async (out, item) => done(out, [...acc, item]))),
+    done(s, [])
+  )
 
 export const describeValue = (v: Value): string => {
   switch (v.kind) {

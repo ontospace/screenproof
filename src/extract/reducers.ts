@@ -3,12 +3,12 @@ import type { StateNode, Statechart, Transition } from "../check/statechart/type
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 import { getCalleeName, getObjProp, propNameText } from "./ast-helpers"
 
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
-type TsExpression = import("typescript").Expression
-type TsStatement = import("typescript").Statement
-type TsFnLike = import("typescript").FunctionLikeDeclarationBase
-type TsObj = import("typescript").ObjectLiteralExpression
+type TsNode = import("../lang/ts").Node
+type TsSourceFile = import("../lang/ts").SourceFile
+type TsExpression = import("../lang/ts").Expression
+type TsStatement = import("../lang/ts").Statement
+type TsFnLike = import("../lang/ts").FunctionLikeDeclarationBase
+type TsObj = import("../lang/ts").ObjectLiteralExpression
 
 /** Metadata and extracted `Statechart` returned by `extractReducers`. */
 export interface ExtractedStatechart {
@@ -116,7 +116,7 @@ interface RawTransition {
 
 const collectClauseGroups = (
   ts: TsModule,
-  sw: import("typescript").SwitchStatement,
+  sw: import("../lang/ts").SwitchStatement,
   extractKey: (expr: TsExpression) => string | undefined
 ): readonly { readonly keys: readonly string[]; readonly stmts: readonly TsStatement[] }[] => {
   const groups: { keys: string[]; stmts: readonly TsStatement[] }[] = []
@@ -353,7 +353,7 @@ const extractXstateMachine = (ts: TsModule, obj: TsObj, fallbackId: string): Sta
 export const extractReducers = async (options: ExtractReducersOptions): Promise<readonly ExtractedStatechart[]> => {
   const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return []
-  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? await parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined) return []
 
   const fnDefs = new Map<string, TsFnLike>()

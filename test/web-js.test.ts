@@ -7,7 +7,7 @@ import { sourceBatch } from "../src/standard/define"
 import { createVcCache } from "../src/verify/cache"
 
 const execute = sourceBatch("test-web-js", jsRules, "source", runJs).rules[0]!.analysis!.run
-const run = (code: string, source: string, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
+const run = async (code: string, source: string, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
   execute({
     project: { rootDir: "/web-js-fixture", files: ["fixture.ts"], readFile: () => source },
     enabledRuleIds: new Set([code]),

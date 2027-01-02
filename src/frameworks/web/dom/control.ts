@@ -1,10 +1,10 @@
-import type { Statement } from "typescript"
+import type { Statement } from "../../../lang/ts"
 import { Unsupported } from "./model"
 import { type DomVm, type Eval } from "./vm"
 import { Collection, JsError, Scope, normal, truth, type Flow, type Value } from "./values"
 
-export const executeBlock = function* (vm: DomVm, statements: readonly Statement[], scope: Scope): Eval<Flow> {
-  vm.installFunctions(statements, scope)
+export const executeBlock = async function* (vm: DomVm, statements: readonly Statement[], scope: Scope): Eval<Flow> {
+  await vm.installFunctions(statements, scope)
   for (const statement of statements) {
     const result = yield* executeStatement(vm, statement, scope)
     if (result.kind !== "normal") return result
@@ -12,7 +12,7 @@ export const executeBlock = function* (vm: DomVm, statements: readonly Statement
   return normal
 }
 
-export const executeStatement = function* (vm: DomVm, statement: Statement, scope: Scope): Eval<Flow> {
+export const executeStatement = async function* (vm: DomVm, statement: Statement, scope: Scope): Eval<Flow> {
   const { ts } = vm
   const site = vm.site(statement)
   vm.step(statement)

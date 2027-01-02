@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process"
 import { diffStatecharts } from "../check/statechart/diff"
 import type { Statechart, StatechartDiff } from "../check/statechart/types"
+import * as ts from "../lang/ts"
 
 export interface RouteSnapshotEntry {
   readonly id: string
@@ -98,28 +99,46 @@ const listFilesAtRef = (cwd: string, ref: string): readonly string[] => {
   }
 }
 
-const extractExportedNames = (source: string): readonly string[] => {
-  const names = new Set<string>()
-  const declRe = /export\s+(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
-  let m = declRe.exec(source)
-  while (m !== null) {
-    if (m[1] !== undefined) names.add(m[1])
-    m = declRe.exec(source)
+const collectBindingNames = (name: ts.BindingName, out: Set<string>): void => {
+  if (ts.isIdentifier(name)) {
+    if (name.text.length > 0 && name.text !== "default") out.add(name.text)
+    return
   }
-  const blockRe = /export\s+(?:type\s+)?\{([^}]+)\}/g
-  let b = blockRe.exec(source)
-  while (b !== null) {
-    const body = b[1] ?? ""
-    for (const part of body.split(",")) {
-      const cleaned = part.replace(/^\s*type\s+/, "").trim()
-      if (cleaned.length === 0) continue
-      const alias = cleaned
-        .split(/\s+as\s+/)
-        .pop()
-        ?.trim()
-      if (alias !== undefined && alias.length > 0 && alias !== "default") names.add(alias)
+  for (const element of name.elements) {
+    if (ts.isBindingElement(element)) collectBindingNames(element.name, out)
+  }
+}
+
+const hasModifier = (node: ts.Node, kind: ts.SyntaxKind): boolean => ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((m) => m.kind === kind) ?? false)
+
+const extractExportedNames = async (source: string, filePath: string): Promise<readonly string[]> => {
+  const sf = await ts.parseSource(filePath, source)
+  const names = new Set<string>()
+  for (const stmt of sf.statements) {
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.exportClause !== undefined && ts.isNamedExports(stmt.exportClause)) {
+        for (const element of stmt.exportClause.elements) {
+          if (element.name.text.length > 0 && element.name.text !== "default") names.add(element.name.text)
+        }
+      }
+      continue
     }
-    b = blockRe.exec(source)
+    if (!hasModifier(stmt, ts.SyntaxKind.ExportKeyword) || hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)) continue
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) collectBindingNames(decl.name, names)
+    } else if (
+      (ts.isFunctionDeclaration(stmt) ||
+        ts.isClassDeclaration(stmt) ||
+        ts.isInterfaceDeclaration(stmt) ||
+        ts.isTypeAliasDeclaration(stmt) ||
+        ts.isEnumDeclaration(stmt) ||
+        ts.isModuleDeclaration(stmt)) &&
+      stmt.name !== undefined &&
+      ts.isIdentifier(stmt.name) &&
+      stmt.name.text !== "default"
+    ) {
+      names.add(stmt.name.text)
+    }
   }
   return [...names].sort()
 }
@@ -183,7 +202,7 @@ export const diffBehavioralSnapshots = (before: BehavioralSnapshot, after: Behav
   return { equivalent, statecharts, addedStatecharts, removedStatecharts, routes, exports: exportsDiff }
 }
 
-const loadSnapshotAtRef = (cwd: string, ref: string, files: readonly string[], apiEntryPaths: readonly string[]): BehavioralSnapshot => {
+const loadSnapshotAtRef = async (cwd: string, ref: string, files: readonly string[], apiEntryPaths: readonly string[]): Promise<BehavioralSnapshot> => {
   const statecharts: Record<string, Statechart> = {}
   const routes: RouteSnapshotEntry[] = []
   const exportSet = new Set<string>()
@@ -214,21 +233,21 @@ const loadSnapshotAtRef = (cwd: string, ref: string, files: readonly string[], a
   for (const entry of apiEntryPaths) {
     const raw = contents.get(entry)
     if (raw === undefined) continue
-    for (const name of extractExportedNames(raw)) exportSet.add(name)
+    for (const name of await extractExportedNames(raw, entry)) exportSet.add(name)
   }
 
   return { statecharts, routes, exports: [...exportSet].sort() }
 }
 
 /** Compare behavioral statechart, route table, and API export snapshots between two git refs. */
-export const diffGitBehavior = (options: GitBehavioralDiffOptions): BehavioralDiffReport => {
+export const diffGitBehavior = async (options: GitBehavioralDiffOptions): Promise<BehavioralDiffReport> => {
   if (!isSafeGitRef(options.baseRef) || !isSafeGitRef(options.headRef)) {
     throw new Error("git refs must be non-empty and must not start with '-'")
   }
   const baseFiles = options.snapshotPaths ?? listFilesAtRef(options.cwd, options.baseRef)
   const headFiles = options.snapshotPaths ?? listFilesAtRef(options.cwd, options.headRef)
   const apiEntries = options.apiEntryPaths ?? ["src/index.ts"]
-  const before = loadSnapshotAtRef(options.cwd, options.baseRef, baseFiles, apiEntries)
-  const after = loadSnapshotAtRef(options.cwd, options.headRef, headFiles, apiEntries)
+  const before = await loadSnapshotAtRef(options.cwd, options.baseRef, baseFiles, apiEntries)
+  const after = await loadSnapshotAtRef(options.cwd, options.headRef, headFiles, apiEntries)
   return diffBehavioralSnapshots(before, after)
 }

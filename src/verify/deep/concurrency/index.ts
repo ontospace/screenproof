@@ -49,7 +49,7 @@ export type DeepConcurrencyFinding = QueryCacheFinding | EventLoopFinding | Prom
 
 export interface DeepConcurrencyOptions {
   readonly fileName?: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../../lang/ts").SourceFile
   readonly astCache?: SharedAstCache
   readonly useSmt?: boolean
   readonly smtTimeoutMs?: number
@@ -80,7 +80,7 @@ export const verifyConcurrencyDeep = async function (source: string, opts: DeepC
   const fileName = opts.fileName ?? "module.tsx"
   const ts = await loadTypeScript()
   const text = opts.sourceFile?.text ?? source
-  const model = ts ? sourceModel(ts, fileName, text) : undefined
+  const model = ts ? await sourceModel(ts, fileName, text) : undefined
   const options = { ...opts, fileName }
   const [queryCache, eventLoop, promiseGraph, swMultitab] = await Promise.all([
     verifyQueryCache(text, options, model),

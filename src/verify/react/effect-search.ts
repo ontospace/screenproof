@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { forEachChildAsync } from "../../lang/ts/async"
+import type { Node } from "../../lang/ts"
 import { ReactProvider, type ReactEffectScenario, type ReactInput } from "./effect-environment"
 import { externalInputs, type Shape, type RequestSpace, type Registration } from "./effect-inputs"
 import { runEffectScenario, type EffectScenarioResult } from "./effect-scenario"
@@ -8,46 +9,46 @@ import { importInfo, REACT_FAMILY } from "./bindings"
 
 // This selects work only. An alias, registration or conditional write can
 // never itself conclude that a component schedules a follow-up render.
-export const needsSamples = (rt: Runtime): boolean => {
+export const needsSamples = async (rt: Runtime): Promise<boolean> => {
   const { ts, checker } = rt.program
   const body = rt.component.fn.body
   if (!body || !ts.isBlock(body)) return false
   const pairs = new Map<unknown, unknown>()
-  const effects: import("typescript").CallExpression[] = []
+  const effects: import("../../lang/ts").CallExpression[] = []
   for (const statement of body.statements) {
     const declarations = ts.isVariableStatement(statement) ? statement.declarationList.declarations : []
     for (const declaration of declarations) {
       if (!declaration.initializer || !ts.isCallExpression(declaration.initializer) || !ts.isArrayBindingPattern(declaration.name)) continue
       const [slot, dispatch] = declaration.name.elements
       if (!slot || !dispatch || !ts.isBindingElement(slot) || !ts.isBindingElement(dispatch)) continue
-      const state = checker.getSymbolAtLocation(slot.name)
-      const setter = checker.getSymbolAtLocation(dispatch.name)
+      const state = await checker.getSymbolAtLocation(slot.name!)
+      const setter = await checker.getSymbolAtLocation(dispatch.name!)
       if (state && setter) pairs.set(setter, state)
     }
     if (ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression)) effects.push(statement.expression)
   }
   if (!pairs.size) return false
-  const symbols = (node: Node) => {
+  const symbols = async (node: Node) => {
     const out = new Set<unknown>()
-    const visit = (n: Node): void => {
-      if (ts.isIdentifier(n)) out.add(checker.getSymbolAtLocation(n))
-      ts.forEachChild(n, visit)
+    const visit = async (n: Node): Promise<void> => {
+      if (ts.isIdentifier(n)) out.add(await checker.getSymbolAtLocation(n))
+      await forEachChildAsync(n, visit)
     }
-    visit(node)
+    await visit(node)
     return out
   }
   for (const effect of effects) {
     const expression = effect.expression
     const callee = ts.isPropertyAccessExpression(expression) ? expression.expression : expression
-    const declaration = checker.getSymbolAtLocation(callee)?.declarations?.[0]
+    const declaration = (await checker.getSymbolAtLocation(callee))?.declarations?.[0]
     const imported = declaration && importInfo(rt, declaration)
     if (!imported || !REACT_FAMILY.has(imported.from)) continue
     const name = ts.isPropertyAccessExpression(expression) ? expression.name.text : imported.name
     if (!["useEffect", "useLayoutEffect", "useInsertionEffect"].includes(name)) continue
     const [action, deps] = effect.arguments
     if (!action) continue
-    const captures = symbols(action)
-    const watched = deps && symbols(deps)
+    const captures = await symbols(action)
+    const watched = deps && (await symbols(deps))
     for (const [setter, slot] of pairs) if (captures.has(setter) && (!watched || watched.has(slot))) return true
   }
   return false
@@ -145,8 +146,8 @@ const seeds = function* (space: RequestSpace): Generator<Seed> {
 /** A bounded search for witnesses only. No unobserved path or input is certified. */
 export const searchEffectWitness = async (rt: Runtime, options: DecisionOptions): Promise<{ scenario: ReactEffectScenario; report: EffectScenarioResult } | undefined> => {
   if (rt.options.enabledRuleIds && !rt.options.enabledRuleIds.has("react/effect-termination")) return
-  if (rt.options.hookSummaries || rt.options.signal?.aborted || !needsSamples(rt)) return
-  const space = externalInputs(rt)
+  if (rt.options.hookSummaries || rt.options.signal?.aborted || !(await needsSamples(rt))) return
+  const space = await externalInputs(rt)
   if (!space.imports.size) return
   const work = rt.work ?? { remaining: rt.options.maxStateCells ?? 1_000_000, signal: rt.options.signal }
   const executor = { ...rt, work }

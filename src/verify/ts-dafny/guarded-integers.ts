@@ -28,7 +28,7 @@ export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFun
   for (const root of roots) {
     if (opts.signal?.aborted || !worthTrying(root)) continue
     compiler ??= createOrderCompiler(mod, false, true)
-    const lowered = compiler.lower(root)
+    const lowered = await compiler.lower(root)
     if (!lowered) continue
     const [proof] = await verifyNativeBatches(compiler.compiledModule(), [lowered], opts)
     // A failed precondition here is a limitation of this encoding, not a
@@ -71,11 +71,11 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
   const candidates: IrFunction[] = []
   for (const fn of source.functions) {
     if (!active.has(rootId(fn)) || !signedCandidate(fn)) continue
-    const compiled = compiler.lower(fn)
+    const compiled = await compiler.lower(fn)
     if (compiled) candidates.push(compiled)
   }
   const covered = new Set<string>()
-  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, (mod, stage, options) => certifiedSubset(mod, stage, options, covered), true)
+  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, async (mod, stage, options) => certifiedSubset(mod, stage, options, covered), true)
   for (const batch of ranked) for (const id of batch.verifiedRootIds) covered.add(id)
   return [
     ...ranked,

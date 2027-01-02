@@ -1,6 +1,7 @@
 // Vacuity checker rejecting contradictory preconditions, (assert false), and zero-assertion queries.
 
 import { parseSmtScript, type SmtForm, type SmtScript } from "./smt-forms"
+import { scanSmtTokens } from "./smt-output"
 
 export { checkDafnyVacuity, stripDafnyComments } from "./vacuity-dafny"
 
@@ -15,42 +16,16 @@ export interface VacuityReport {
 
 /** Strip SMT-LIB2 `; ...` line comments and double-quoted string contents while preserving layout. */
 export const stripSmtCommentsAndStrings = (smt2: string): string => {
-  const len = smt2.length
   let out = ""
-  let i = 0
-  while (i < len) {
-    const ch = smt2[i] ?? ""
-    if (ch === "|") {
-      const end = smt2.indexOf("|", i + 1)
-      const next = end < 0 ? len : end + 1
-      out += smt2.slice(i, next)
-      i = next
-      continue
-    }
-    if (ch === ";") {
-      while (i < len && smt2[i] !== "\n") i += 1
-      out += "\n"
-      continue
-    }
-    if (ch === '"') {
-      out += '""'
-      i += 1
-      while (i < len) {
-        if (smt2[i] === '"' && i + 1 < len && smt2[i + 1] === '"') {
-          i += 2
-          continue
-        }
-        if (smt2[i] === '"') {
-          i += 1
-          break
-        }
-        i += 1
-      }
-      continue
-    }
-    out += ch
-    i += 1
-  }
+  let prev = 0
+  scanSmtTokens(smt2, (kind, start, end) => {
+    out += smt2.slice(prev, start).replace(/;[^\r\n]*/g, "")
+    if (kind === "string" || (kind === "unclosed" && smt2.startsWith('"', start))) out += '""'
+    else out += smt2.slice(start, end)
+    prev = end
+    return true
+  })
+  out += smt2.slice(prev).replace(/;[^\r\n]*/g, "")
   return out
 }
 

@@ -2,6 +2,7 @@
 // Evaluate the older continuation while the newer request is pending or
 // after the newer response. A serial run checks that both requests actually
 // deliver their data. An unsupported path never counts as a successful run.
+import { isTypeOnlyImport } from "../lang/ts/compat"
 import type { CycleDecision } from "./symbolic-reactive-cycle"
 import type { ReactiveFunction, ReactiveObject, ReactiveProgram, ReactiveValue } from "./symbolic-reactive-program"
 import {
@@ -21,15 +22,15 @@ const contains = (v: ReactiveValue, target: ReactiveValue, depth = 0): boolean =
 
 const record = (runtime: ReactiveRuntime, fields: Record<string, ReactiveValue>) => makeRecord(runtime, new Map(Object.entries(fields)), false)
 
-const importedValues = (program: ReactiveProgram, runtime: ReactiveRuntime, environment: Map<string, ReactiveValue>) => {
+const importedValues = async (program: ReactiveProgram, runtime: ReactiveRuntime, environment: Map<string, ReactiveValue>) => {
   const names = new Map<ReactiveObject, string>()
   const { ts, sf, key } = program.bindings
   for (const stmt of sf.statements) {
-    if (!ts.isImportDeclaration(stmt) || stmt.importClause?.isTypeOnly) continue
+    if (!ts.isImportDeclaration(stmt) || isTypeOnlyImport(stmt.importClause)) continue
     const entries = stmt.importClause?.namedBindings
     if (!entries || !ts.isNamedImports(entries)) continue
     for (const binding of entries.elements) {
-      const id = key(binding.name)
+      const id = await key(binding.name)
       if (!id || binding.isTypeOnly) continue
       const token = record(runtime, {})
       names.set(token, binding.name.text)
@@ -45,7 +46,7 @@ const importedValues = (program: ReactiveProgram, runtime: ReactiveRuntime, envi
 const payloadFields = (program: ReactiveProgram) => {
   const { ts, sf } = program.bindings
   const names = new Set<string>()
-  const visit = (n: import("typescript").Node): void => {
+  const visit = (n: import("../lang/ts").Node): void => {
     if (ts.isPropertyAccessExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "right") names.add(n.name.text)
     ts.forEachChild(n, visit)
   }
@@ -65,10 +66,10 @@ const stop = (why: string): never => {
   throw new OpaqueReactiveExecution(why)
 }
 
-const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, field: string, firstFails: boolean, newer: Newer): Replay => {
+const replay = async (program: ReactiveProgram, fn: ReactiveFunction, id: string, field: string, firstFails: boolean, newer: Newer): Promise<Replay> => {
   const environment = new Map<string, ReactiveValue>()
   const ctx = reactiveRuntime(program, environment)
-  const tokens = importedValues(program, ctx, environment)
+  const tokens = await importedValues(program, ctx, environment)
   const assumptions = new Set<string>()
   ctx.externalLimit = (length, limit) => {
     const name = tokens.get(limit)
@@ -78,7 +79,7 @@ const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, fiel
   }
   for (const [key, cell] of program.cells) {
     try {
-      ctx.values.set(key, evaluate(cell.initial, ctx))
+      ctx.values.set(key, await evaluate(cell.initial, ctx))
     } catch (error) {
       if (!(error instanceof OpaqueReactiveExecution)) throw error
     }
@@ -90,8 +91,8 @@ const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, fiel
   if (!ctx.values.has(id)) return stop("Unknown initial selection")
   // Model the immediate invocation as part of setup, including generation
   // increments. A request there would put this run beyond the two-request bound.
-  ctx.deferredRequest = () => stop("Request during registration")
-  if (program.callbacks.find((site) => site.fn === fn)?.immediate) executeReactiveFunction(ctx, fn, [prior, undefined])
+  ctx.deferredRequest = async () => stop("Request during registration")
+  if (program.callbacks.find((site) => site.fn === fn)?.immediate) await executeReactiveFunction(ctx, fn, [prior, undefined])
   if (ctx.values.get(id) !== prior) return stop("Setup changed the selection")
   const earlier = prior === "A" ? "C" : "A"
   const later = "B"
@@ -112,7 +113,7 @@ const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, fiel
   let firstRequest: string | undefined
   let cut: number | undefined
   let pendingStart = 0
-  ctx.deferredRequest = (name, args) => {
+  ctx.deferredRequest = async (name, args) => {
     const selection = ctx.values.get(id)
     if (!args.some((arg) => contains(arg, selection))) return stop("Request does not carry the current selection")
     if (++dispatches > 2) return stop("Beyond the two-request bound")
@@ -133,7 +134,7 @@ const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, fiel
       pendingStart = ctx.events.length
       ctx.values.set(id, later)
       try {
-        executeReactiveFunction(ctx, fn, [later, earlier])
+        await executeReactiveFunction(ctx, fn, [later, earlier])
       } catch (error) {
         if (!(error instanceof Pending)) throw error
       }
@@ -147,11 +148,11 @@ const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, fiel
     return result(a)
   }
   ctx.values.set(id, earlier)
-  executeReactiveFunction(ctx, fn, [earlier, prior])
+  await executeReactiveFunction(ctx, fn, [earlier, prior])
   if (newer === "serial") {
     const wrote = ctx.events.filter((e) => e.kind === "write" && contains(e.value, a)).map((e) => (e.kind === "write" ? e.id : ""))
     ctx.values.set(id, later)
-    executeReactiveFunction(ctx, fn, [later, earlier])
+    await executeReactiveFunction(ctx, fn, [later, earlier])
     if (!wrote.some((key) => contains(ctx.values.get(key), b))) return stop("Missing data delivery on serial path")
     cut = ctx.events.length
   }
@@ -173,7 +174,7 @@ const replay = (program: ReactiveProgram, fn: ReactiveFunction, id: string, fiel
   return summary
 }
 
-export const deferredWatchDecision = (program: ReactiveProgram, fn: ReactiveFunction): CycleDecision | undefined => {
+export const deferredWatchDecision = async (program: ReactiveProgram, fn: ReactiveFunction): Promise<CycleDecision | undefined> => {
   const source = program.callbacks.find((site) => site.fn === fn)?.source?.body[0]
   if (source?.kind !== "return" || source.value.kind !== "signal" || !program.cells.get(source.value.id)?.stringInputs) return undefined
   const access = reactiveFootprint(program, fn)
@@ -187,7 +188,7 @@ export const deferredWatchDecision = (program: ReactiveProgram, fn: ReactiveFunc
     for (const newer of ["serial", "Right", "Left", "pending"] as const) {
       for (const error of newer === "serial" ? [false] : [false, true]) {
         try {
-          const r = replay(program, fn, source.value.id, field, error, newer)
+          const r = await replay(program, fn, source.value.id, field, error, newer)
           if (r.witness) traces.add(r.witness)
           if (!r.noOlderWrites) complete = false
           for (const assumption of r.assumptions) assumptions.add(assumption)

@@ -1,3 +1,4 @@
+import { flatMapAsync, forEachChildAsync } from "../../lang/ts/async"
 import { extractVueDestructure } from "./destructure"
 import type { ReactiveProgram } from "../../verify/symbolic-reactive-program"
 import { previewReactiveCheck, reactiveSourceChecks, setReactiveCheck, type ReactiveCheck } from "../../verify/symbolic-reactive-analysis"
@@ -6,15 +7,16 @@ import { lowerReactiveProgram } from "../../verify/symbolic-reactive-source"
 // TypeScript AST extractor for Vue 3 reactivity obligations across SFCs and composables.
 import { getCachedAst, type SharedAstCache, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { VUE_RULE_IDS, mappedLine, scanImports, type FnNode, type VueCtx, type VueObligation, type VueRuleId } from "./extract-helpers"
-import { extractVueScriptBlocks, mapSfcLine, syntheticSfcPath } from "./sfc"
+import { SfcRejectedError, type SfcRejection } from "../../lang/vue/project-package"
+import { extractVueScriptBlocks, mapSfcLine, syntheticSfcPath, type VueScriptBlock } from "./sfc"
 
 export { VUE_RULE_IDS, type VueObligation, type VueRuleId }
 
 /** Return true when a parsed TypeScript/JavaScript source file imports `vue`, `@vue/*`, or `pinia`. */
 export const hasVueImport = (ts: TsModule, sf: TsSourceFile): boolean => scanImports(ts, sf).hasVue
 
-const checkCycles = (ctx: VueCtx, program: ReactiveProgram): void => {
-  for (const site of analyzeReactiveCycles(program)) {
+const checkCycles = async (ctx: VueCtx, program: ReactiveProgram): Promise<void> => {
+  for (const site of await analyzeReactiveCycles(program)) {
     const ob: VueObligation = {
       ruleId: "vue/watch-cycle-divergence",
       file: ctx.file,
@@ -39,19 +41,19 @@ const recordCheck = (ctx: VueCtx, node: TsNode, subject: string, check: Reactive
   ctx.obs.push(ob)
   setReactiveCheck(ob, check)
 }
-const runAnalysis = (ctx: VueCtx): readonly VueObligation[] => {
-  const program = lowerReactiveProgram(ctx.ts, ctx.sf, "vue", ctx.isSfc)
-  ctx.obs.push(...extractVueDestructure(program, ctx.file, ctx.lineOffset))
-  checkCycles(ctx, program)
+const runAnalysis = async (ctx: VueCtx): Promise<readonly VueObligation[]> => {
+  const program = await lowerReactiveProgram(ctx.ts, ctx.sf, "vue", ctx.isSfc)
+  ctx.obs.push(...(await extractVueDestructure(program, ctx.file, ctx.lineOffset)))
+  await checkCycles(ctx, program)
   for (const { site, check } of reactiveSourceChecks(program)) recordCheck(ctx, site.node, site.nodeName, check)
-  const visitSetup = (node: TsNode): void => {
+  const visitSetup = async (node: TsNode): Promise<void> => {
     if (isSetupFn(ctx, node) && ctx.ts.getCombinedModifierFlags(node) & ctx.ts.ModifierFlags.Async) {
-      const check: ReactiveCheck = { kind: "async-boundary", program, fn: program.lower.lowerFunction(node) }
+      const check: ReactiveCheck = { kind: "async-boundary", program, fn: await program.lower.lowerFunction(node) }
       recordCheck(ctx, node, "setup", check)
     }
-    ctx.ts.forEachChild(node, visitSetup)
+    await forEachChildAsync(node, visitSetup)
   }
-  visitSetup(program.bindings.sf)
+  await visitSetup(program.bindings.sf)
   return ctx.obs
 }
 
@@ -72,21 +74,44 @@ const makeCtx = (ts: TsModule, sf: TsSourceFile, file: string, lineOffset: numbe
 })
 
 /** Extract Vue 3 reactivity obligations from a `.ts`/`.tsx`/`.js`/`.jsx` file (no-op unless importing Vue/Pinia). */
-export const extractVueObligationsFromCodeFile = (
+export const extractVueObligationsFromCodeFile = async (
   ts: TsModule,
   astCache: SharedAstCache | undefined,
   filePath: string,
   code: string,
   existingSf?: TsSourceFile
-): readonly VueObligation[] => {
-  const sf = existingSf ?? getCachedAst(ts, astCache, filePath, code)
+): Promise<readonly VueObligation[]> => {
+  const sf = existingSf ?? (await getCachedAst(ts, astCache, filePath, code))
   const imp = scanImports(ts, sf)
-  return imp.hasVue ? runAnalysis(makeCtx(ts, sf, filePath, 0, false, false, imp)) : []
+  return imp.hasVue ? await runAnalysis(makeCtx(ts, sf, filePath, 0, false, false, imp)) : []
 }
 
-/** Extract Vue 3 reactivity obligations from all `<script>` / `<script setup>` blocks of a `.vue` SFC with exact line mapping. */
-export const extractVueObligationsFromSfc = (ts: TsModule, astCache: SharedAstCache | undefined, vuePath: string, source: string): readonly VueObligation[] =>
-  extractVueScriptBlocks(source).flatMap((block) => {
-    const sf = getCachedAst(ts, astCache, syntheticSfcPath(vuePath, block), block.content)
-    return runAnalysis(makeCtx(ts, sf, vuePath, mapSfcLine(block, 1) - 1, true, block.isSetup, scanImports(ts, sf)))
+/** One undecided obligation per rule, so that a component the compiler rejects never counts as checked. */
+const rejectedObligations = (file: string, { reason, line }: SfcRejection): readonly VueObligation[] =>
+  VUE_RULE_IDS.map((ruleId) => {
+    const ob: VueObligation = { ruleId, file, line, subject: "component", safe: false, message: reason }
+    setReactiveCycleDecision(ob, { status: "unknown", level: "unverified", detail: reason })
+    return ob
   })
+
+/** Extract Vue 3 reactivity obligations from all `<script>` / `<script setup>` blocks of a `.vue` SFC with exact line mapping.
+ * `root` is the project directory whose Vue compiler has priority. */
+export const extractVueObligationsFromSfc = async (
+  ts: TsModule,
+  astCache: SharedAstCache | undefined,
+  vuePath: string,
+  source: string,
+  root?: string
+): Promise<readonly VueObligation[]> => {
+  let blocks: readonly VueScriptBlock[]
+  try {
+    blocks = extractVueScriptBlocks(source, vuePath, root)
+  } catch (error) {
+    if (error instanceof SfcRejectedError) return rejectedObligations(vuePath, error.rejection)
+    throw error
+  }
+  return await flatMapAsync(blocks, async (block) => {
+    const sf = await getCachedAst(ts, astCache, syntheticSfcPath(vuePath, block), block.content)
+    return await runAnalysis(makeCtx(ts, sf, vuePath, mapSfcLine(block, 1) - 1, true, block.isSetup, scanImports(ts, sf)))
+  })
+}

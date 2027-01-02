@@ -2,7 +2,7 @@
 // JSON values form trees. Every finite combination of observed own fields,
 // array elements and scalar classes has a JSON encoding. For an operation
 // which can distinguish two values in a class we must split again or stop.
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 
 export class Unsupported extends Error {}
 export class Split {

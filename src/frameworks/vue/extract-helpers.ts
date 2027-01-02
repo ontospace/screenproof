@@ -49,12 +49,12 @@ export interface WriteHit {
   readonly node: TsNode
 }
 
-export type FnNode = import("typescript").FunctionLikeDeclaration
-export type CallNode = import("typescript").CallExpression
-export type BinNode = import("typescript").BinaryExpression
-export type UnaryNode = import("typescript").PrefixUnaryExpression | import("typescript").PostfixUnaryExpression
-export type VarDecl = import("typescript").VariableDeclaration
-export type ObjPat = import("typescript").ObjectBindingPattern
+export type FnNode = import("../../lang/ts").FunctionLikeDeclaration
+export type CallNode = import("../../lang/ts").CallExpression
+export type BinNode = import("../../lang/ts").BinaryExpression
+export type UnaryNode = import("../../lang/ts").PrefixUnaryExpression | import("../../lang/ts").PostfixUnaryExpression
+export type VarDecl = import("../../lang/ts").VariableDeclaration
+export type ObjPat = import("../../lang/ts").ObjectBindingPattern
 
 export const VUE_PKGS = new Set(["vue", "@vue/reactivity", "@vue/runtime-core", "pinia"])
 export const REF_FACTORIES = new Set(["ref", "shallowRef", "customRef", "computed", "toRef"])
@@ -80,10 +80,10 @@ export const STORE_RE = /^use[A-Z]\w*Store$/
 export const CANCEL_RE = /^(?:is)?(?:cancel(?:l?ed)?|stale|aborted|active|disposed)$/i
 
 export const isFn = (ts: TsModule, n: TsNode): n is FnNode => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
-export const isAssign = (ts: TsModule, kind: import("typescript").SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
+export const isAssign = (ts: TsModule, kind: import("../../lang/ts").SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
 export const isTrackedVar = (ctx: VueCtx, name: string): boolean => ctx.reactiveVars.has(name) || ctx.storeVars.has(name)
 export const isAnyStateVar = (ctx: VueCtx, name: string): boolean => ctx.refVars.has(name) || isTrackedVar(ctx, name)
-export const isAccess = (ts: TsModule, n: TsNode): n is import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression =>
+export const isAccess = (ts: TsModule, n: TsNode): n is import("../../lang/ts").PropertyAccessExpression | import("../../lang/ts").ElementAccessExpression =>
   ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)
 export const isUnaryNode = (ts: TsModule, n: TsNode): n is UnaryNode => ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)
 export const isStepUnary = (ts: TsModule, n: UnaryNode): boolean => n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken
@@ -132,13 +132,13 @@ export const pushOb = (
   })
 }
 
-const recordNamedEl = (el: import("typescript").ImportSpecifier, isVue: boolean, aliases: Map<string, string>, shadowed: Set<string>): void => {
+const recordNamedEl = (el: import("../../lang/ts").ImportSpecifier, isVue: boolean, aliases: Map<string, string>, shadowed: Set<string>): void => {
   const local = el.name.text
   if (isVue) aliases.set(local, el.propertyName?.text ?? local)
   else shadowed.add(local)
 }
 
-const recordImportDecl = (ts: TsModule, d: import("typescript").ImportDeclaration, aliases: Map<string, string>, shadowed: Set<string>): boolean => {
+const recordImportDecl = (ts: TsModule, d: import("../../lang/ts").ImportDeclaration, aliases: Map<string, string>, shadowed: Set<string>): boolean => {
   const isVue = ts.isStringLiteral(d.moduleSpecifier) && VUE_PKGS.has(d.moduleSpecifier.text)
   const named = d.importClause?.namedBindings
   if (named === undefined || !ts.isNamedImports(named)) return isVue
@@ -185,7 +185,7 @@ const isIdentIn = (ctx: VueCtx, e: TsExpression, set: ReadonlySet<string>): bool
 const isReactiveExpr = (ctx: VueCtx, e: TsExpression): boolean => isReactiveCall(ctx, e) || isIdentIn(ctx, e, ctx.reactiveVars)
 export const isStoreExpr = (ctx: VueCtx, e: TsExpression): boolean => isStoreCall(ctx.ts, e) || isIdentIn(ctx, e, ctx.storeVars)
 export const isSourceExpr = (ctx: VueCtx, e: TsExpression): boolean => isReactiveExpr(ctx, e) || isStoreExpr(ctx, e)
-export const patNames = (pat: ObjPat, sf: TsSourceFile): string => pat.elements.map((el) => el.name.getText(sf)).join(", ")
+export const patNames = (pat: ObjPat, sf: TsSourceFile): string => pat.elements.map((el) => el.name!.getText(sf)).join(", ")
 
 const isValueAccess = (ts: TsModule, n: TsNode): boolean => ts.isPropertyAccessExpression(n) && n.name.text === "value"
 const memberInfo = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): { readonly root: string; readonly path: string; readonly hasValue: boolean } | undefined => {
@@ -279,7 +279,7 @@ const isInnerAccess = (ts: TsModule, n: TsNode): boolean => {
   const p = n.parent
   return p !== undefined && isAccess(ts, p) && p.expression === n
 }
-const readNameOf = (ctx: VueCtx, n: import("typescript").PropertyAccessExpression): string | undefined => {
+const readNameOf = (ctx: VueCtx, n: import("../../lang/ts").PropertyAccessExpression): string | undefined => {
   const info = memberInfo(ctx.ts, ctx.sf, n)
   if (info === undefined) return undefined
   if (n.name.text === "value") return info.root

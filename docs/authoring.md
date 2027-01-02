@@ -10,7 +10,7 @@ Five ways to extend `@ontoapp/screenproof` for your own libraries, internal conv
 
 ## 1. Zero-plugin JSDoc contracts
 
-Add tags directly to exported TypeScript functions, hooks, or composables (also read from installed `.d.ts` files in `node_modules`):
+Add tags directly to exported TypeScript or JavaScript functions, hooks, or composables (also read from installed `.d.ts` files in `node_modules`):
 
 | Tag                             | Rule emitted                      | What it verifies                                                                      |
 | ------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------- |
@@ -31,9 +31,108 @@ export function watchWorkspace(id: string): () => void {
 
 ## 2. Custom proof rules (`defineRule` / `definePlugin`)
 
-Write rules in `screenproof.config.ts` using `ctx.parseAst(...)` (cached TypeScript AST with lazy query helpers, immune to comments and strings) together with `ctx.smt.check(...)` (Z3) or `ctx.bayleaf.prove(...)` (Dafny). Avoid regex or substring matching on raw source text.
+Write rules in `screenproof.config.ts` using `ctx.source(...)` (the parsed model of a file in any supported language) or `ctx.parseAst(...)` (TypeScript and JavaScript only) together with `ctx.smt.check(...)` (Z3) or `ctx.bayleaf.prove(...)` (Dafny). Avoid regex or substring matching on raw source text.
 
-`ctx.parseAst(relPath)` returns a `PluginAstFile` (or `undefined` when the file is missing) with:
+### Languages
+
+A rule can read one language or several. Set `languages` on the rule, or on the plugin as the default for its rules:
+
+```ts
+import { definePlugin, defineRule } from "@ontoapp/screenproof/authoring"
+
+export default definePlugin({
+  name: "design-system",
+  version: "1.0.0",
+  languages: ["css"], // the default for each rule
+  extensions: [".tokens"], // more files for the project scan
+  rules: [cssOnlyRule, defineRule({ languages: ["js", "ts", "css"], ...crossLanguageRule })],
+})
+```
+
+The language ids are `ts`, `js`, `css`, `scss`, `sass`, `html`, `vue`, `svelte`, `prisma` and `sql`. The final extension of a file selects its language: `.tsx` is `ts`, and `.cjs` is `js`.
+
+- The runner calls a rule **once** for a project, not once for each file or language.
+- It calls the rule when the project has a file in **at least one** of the listed languages. A rule with `["js", "css"]` also runs in a project without CSS. If the rule needs both, examine `ctx.files({ languages: ["css"] })` first.
+- `ctx.files()` lists all files in the languages of the rule, in project order. `ctx.files({ languages })` lists other languages. `ctx.project.files` always has the complete project.
+- If the project has no file in a listed language, the rule does not run and the receipt has no claim for it.
+- `appliesTo` is optional in `defineRule`. When it is present, it must also accept the project.
+- A rule without `languages` runs as `appliesTo` decides, and `ctx.files()` then lists every project file.
+- An unknown id or an empty list is an error, because it would silently disable the rule.
+
+The project scan includes the extensions of each language that an active plugin lists, and the plugin's own `extensions`. Each entry is one suffix with a dot, such as `".graphql"`. Ignored, generated and test files stay excluded. A plugin is inactive when the config turns off all its rules.
+
+### Read a file with `ctx.source`
+
+`await ctx.source(path)` parses a file with the parser of its language. Use `switch (source.language)` to get the model:
+
+| `language`          | Model                                                        | Parser                      |
+| ------------------- | ------------------------------------------------------------ | --------------------------- |
+| `"ts"`, `"js"`      | `ast`, a `PluginAstFile`                                     | tsrs                        |
+| `"css"`             | `stylesheet`, with each `@import` and the Tailwind utilities | lightningcss, css-tree      |
+| `"scss"`, `"sass"`  | `stylesheet`, compiled, with authored positions              | sass-embedded               |
+| `"html"`            | `tree`                                                       | parse5                      |
+| `"vue"`, `"svelte"` | `sfc`, with `scripts` and `styles`                           | The compiler of the project |
+| `"prisma"`          | `schema`, the complete schema that the file belongs to       | Prisma schema engine        |
+| `"sql"`             | `statements` and `tokens`                                    | libpg-query                 |
+| `"unavailable"`     | `reason`, and no model                                       |                             |
+
+Each model also has `path`, `text` and `issues`. The rules of one run share each model, so do not change it. A Sass partial has the rules that other stylesheets generate from it, and the receipt states the Sass options as a trust boundary. A parser failure is not cached, and the next call tries again.
+
+Screenproof compiles stylesheets for `ctx.source` in the same way as for its own CSS rules. `ctx.files` returns the paths of the source files, not of compiled files.
+
+- **Tailwind.** A CSS file with Tailwind directives has the utilities for the classes in the HTML, component, JavaScript and TypeScript files of the project. The `tailwindcss` package of the project generates them, and the receipt states this as a trust boundary. If the package is not available, the file has an entry in `issues`.
+- **Sass load paths.** Set the `sassLoadPaths` option of the rule to the load paths of the build, as directories below the project root. Declare the option in the `optionsSchema` of the rule, because an unknown option is an error:
+
+```ts
+const rule = defineRule({
+  // ...
+  languages: ["scss"],
+  optionsSchema: { type: "object", properties: { sassLoadPaths: { type: "array" } }, additionalProperties: false },
+})
+// screenproof.config.ts
+rules: { "acme/motion": ["error", { sassLoadPaths: ["src/styles"] }] }
+```
+
+```ts
+for (const path of ctx.files()) {
+  const source = await ctx.source(path)
+  switch (source.language) {
+    case "css":
+      for (const { selector, declarations, file, line } of source.stylesheet.rules) lowerRule(selector, declarations, `${file}:${line}`)
+      break
+    case "js":
+    case "ts":
+      for (const call of source.ast.findCalls("classList.add")) lowerCall(call)
+      break
+  }
+}
+```
+
+**You cannot lose an unread file.** When a source is `"unavailable"` or has `issues`, the runner adds an inconclusive finding at that location and does not record the rule as proved. Report your own inconclusive diagnostic for the file if you have a better message. Then the runner does not add one. A stylesheet that Sass cannot compile has an entry in `issues` with the reason.
+
+A rule still needs a verdict from an engine. Lower what you read to `ctx.smt.check`, `ctx.bayleaf.prove` or an operation of `ctx.check`, and attach the receipt. The [example plugins](../examples/plugins/README.md) show one JavaScript rule, one CSS rule and one cross-language rule.
+
+`defineSourceRule` accepts `languages` too. It gives you the compiler-backed helpers for TypeScript and JavaScript: `calls()` returns a promise, and `context` is the `RuleContext` with `source` and `files`.
+
+To test a plugin, give `runPlugin` from `@ontoapp/screenproof/authoring` a record of paths and texts in any language:
+
+```ts
+const receipt = await runPlugin(plugin, { "menu.js": 'menu.classList.add("open")', "menu.css": ".open { display: block }" })
+```
+
+If you call `runRules` yourself, pass `source: readSource` in `providers`. Without it, `ctx.source` is always `"unavailable"`.
+
+### Add a language to Screenproof
+
+1. Add one entry to `src/lang/registry.ts` with the id, the extensions, the capabilities and the parser package. The scan, `languages`, `ctx.files` and the plugin fixtures then accept the language. `ctx.source` gives an inconclusive result.
+2. Write an adapter over an existing parser in `src/lang/<name>/`. Do not write a parser.
+3. Add the model type to `SourceModels` and the adapter to `ADAPTERS` in `src/lang/sources.ts`. `ProjectSource` then has the new case.
+
+Each language keeps the model of its own parser. There is no common syntax tree, so a cross-language rule lowers each model to constraints.
+
+### TypeScript syntax with `ctx.parseAst`
+
+`ctx.parseAst(relPath)` returns a promise of a `PluginAstFile` (or `undefined` when the file is missing). `ctx.source` gives the same object as `ast`. It has:
 
 - `imports` / `exports` — lazily collected top-level declarations (`specifier`, `isTypeOnly`, `defaultName`, `namespaceName`, `named`).
 - `hasImportFrom(pkgOrPrefix, opts?)` — exact or `pkg/...` subpath check over real `import` statements only. Returns `false` for empty strings. Matches type-only imports by default; pass `{ includeTypeOnly: false }` to exclude them.
@@ -56,12 +155,12 @@ const retryFloorRule = defineRule({
   proofLevel: "smt-proved",
   trustBoundary: "Checks literal baseMs arguments passed to configureRetry().",
   needs: ["ast", "smt"],
-  appliesTo: (project) => project.files.some((f) => /\.[cm]?[jt]sx?$/.test(f)),
+  languages: ["ts", "js"],
   run: async (ctx) => {
     const out = []
-    for (const file of ctx.project.files) {
-      const ast = ctx.parseAst?.(file)
-      if (!ast || !ast.hasImportFrom("@acme/retry")) continue
+    for (const file of ctx.files()) {
+      const ast = await ctx.parseAst?.(file)
+      if (!ast?.hasImportFrom("@acme/retry")) continue
       for (const call of ast.findCalls("configureRetry")) {
         const arg = call.args[0]
         if (!arg || !ast.ts.isObjectLiteralExpression(arg)) continue
@@ -122,11 +221,15 @@ export const myFrameworkPlugin = defineFrameworkPlugin({
       remediation: "Return a disposer.",
     },
   ],
-  cue: (ctx) => ctx.codeFiles.some((f) => ctx.parseAst?.(f)?.hasImportFrom("my-framework") ?? false),
+  languages: ["ts", "js"],
+  cue: async (ctx) => {
+    const files = await Promise.all(ctx.codeFiles.map((file) => ctx.parseAst?.(file)))
+    return files.some((ast) => ast?.hasImportFrom("my-framework"))
+  },
   verify: async (ctx) => {
     for (const file of ctx.codeFiles) {
-      const ast = ctx.parseAst?.(file)
-      if (!ast || !ast.hasImportFrom("my-framework")) continue
+      const ast = await ctx.parseAst?.(file)
+      if (!ast?.hasImportFrom("my-framework")) continue
       const jsx = ast.findJsxElements(/^MyWidget/)
       for (const fn of ast.findFunctions()) {
         if (!fn.body || !ast.ts.isBlock(fn.body)) continue
@@ -157,6 +260,10 @@ await testFrameworkPlugin(myFrameworkPlugin, {
 ```
 
 `testFrameworkPlugin` checks kernel vacuity, runs the prover on every declared kernel, verifies positive fixtures fire expected rules with clean counterexamples (no `DafnyDt!`/`poly!` noise), and verifies negative fixtures produce zero findings.
+
+`cue` can return a boolean or a promise. `languages` and `extensions` work as in section 2: `verify` runs once when the project has a file in at least one language of an enabled rule, and `enabledRuleIds` has only the rules whose languages are present. `defineFrameworkPlugin` gives `cue` and `verify` the same `ctx.source` and `ctx.files`. Because one call serves every rule, an unread file is inconclusive for each enabled rule that reads its language.
+
+A fixture can have files in any language. As in the CLI, `ctx.codeFiles` has only TypeScript and JavaScript. Use `ctx.files` and `ctx.source` for the others.
 
 ## 4. Extending an existing built-in framework
 

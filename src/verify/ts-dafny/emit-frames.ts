@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../../lang/ts/async"
 import { bindFrame, type FrameCapture as Capture } from "./frame-bindings"
 import { withEmitBindings, type EmitCtx } from "./emit-scope"
 import { collectExprsFromStmts } from "./lower-soundness-helpers"
@@ -6,8 +7,8 @@ import { mapOperands, visitStatements, visitDistinctExpressions } from "./refere
 import type { IrExpr, IrStmt, IrModule, IrFunction, IrType, IrCallFrame } from "./types"
 
 type Block = Extract<IrStmt, { kind: "block" }>
-type Render = (e: IrExpr, ctx: EmitCtx) => string
-type Statements = (s: IrStmt, indent: string, ctx: EmitCtx, real: boolean, unit: boolean) => readonly string[]
+type Render = (e: IrExpr, ctx: EmitCtx) => Promise<string>
+type Statements = (s: IrStmt, indent: string, ctx: EmitCtx, real: boolean, unit: boolean) => Promise<readonly string[]>
 const variable = (name: string): IrExpr => ({ kind: "var", name })
 
 // Only lexical blocks with normal exits can become methods. Reading and
@@ -49,7 +50,7 @@ const capture = (block: Block, frame: IrCallFrame, ctx: EmitCtx): Capture | unde
 // The contract is only a proposal. The new method verifies this exact
 // block for all inputs satisfying its requires. The caller must establish
 // every requires at the point after evaluating the arguments.
-const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, entry: Map<string, string>, render: Render) => {
+const contract = async (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, entry: Map<string, string>, render: Render) => {
   const inputs = new Map<string, string>(),
     post = new Map<string, string>()
   const requires = new Set<string>(),
@@ -70,9 +71,9 @@ const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, 
     if (after) names.set(p.name, after)
     else hidden.add(p.name)
   }
-  const translate = (expr: IrExpr, bindings: Map<string, string>) => {
+  const translate = async (expr: IrExpr, bindings: Map<string, string>) => {
     let valid = true
-    const subst = (node: IrExpr): IrExpr => {
+    const subst = async (node: IrExpr): Promise<IrExpr> => {
       if (node.kind === "result") return variable(frame.slot)
       if (node.kind === "old" || node.kind === "raw") valid = false
       if (node.kind === "var") {
@@ -80,19 +81,19 @@ const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, 
         const name = bindings.get(node.name)
         if (name) return variable(name)
       }
-      return mapOperands(node, subst)
+      return await mapOperands(node, subst)
     }
-    const claim = subst(expr)
-    return valid ? render(claim, ctx) : undefined
+    const claim = await subst(expr)
+    return valid ? await render(claim, ctx) : undefined
   }
   requires.add(`!${entry.get(frame.ready)}`)
   ensures.add(frame.ready)
   for (const clause of fn.requires) {
-    const check = translate(clause, inputs)
+    const check = await translate(clause, inputs)
     if (check) requires.add(check)
   }
   for (const clause of fn.ensures) {
-    const check = translate(clause, names)
+    const check = await translate(clause, names)
     if (check) ensures.add(check)
   }
   const result = fn.returnType
@@ -120,8 +121,8 @@ const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, 
         if (e.kind === "var" && e.name === same.name) uses = true
       })
       if (!uses) continue
-      const after = translate(clause, new Map([[same.name, name]]))
-      const prior = translate(clause, new Map([[same.name, before]]))
+      const after = await translate(clause, new Map([[same.name, name]]))
+      const prior = await translate(clause, new Map([[same.name, before]]))
       if (after && prior) ensures.add(name === frame.slot ? after : `${prior} ==> ${after}`)
     }
   }
@@ -131,7 +132,7 @@ const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, 
 export const extractFrames = (mod: IrModule, reserved: Set<string>, methods: Map<string, string>) => {
   let serial = 0
   const checked = new Map<string, string>()
-  return (block: Block, ctx: EmitCtx, render: Render, statements: Statements): string | undefined => {
+  return async (block: Block, ctx: EmitCtx, render: Render, statements: Statements): Promise<string | undefined> => {
     const frame = block.frame
     if (!frame || ctx.inFrame) return undefined
     const fn = mod.proofFrames?.get(frame.callee)
@@ -139,7 +140,7 @@ export const extractFrames = (mod: IrModule, reserved: Set<string>, methods: Map
       return undefined
     const original = capture(block, frame, ctx)
     if (!original) return undefined
-    const bound = bindFrame(frame, block.stmts, original, reserved, !!ctx.bigintArithmetic)
+    const bound = await bindFrame(frame, block.stmts, original, reserved, !!ctx.bigintArithmetic)
     const c = bound.mapped
     const fresh = (prefix: string) => {
       let name = prefix
@@ -154,11 +155,11 @@ export const extractFrames = (mod: IrModule, reserved: Set<string>, methods: Map
     })
     const outputsAsLocals = [...c.reads].map(([name, type]) => ({ name, type }))
     const local = { ...withEmitBindings(ctx, [...vars, ...outputsAsLocals]), inFrame: true as const, realNames: new Set(ctx.realNames) }
-    const clauses = contract(bound.frame, fn, local, c, entry, render)
+    const clauses = await contract(bound.frame, fn, local, c, entry, render)
     if (!clauses) return undefined
     const params = vars.map((v) => `${v.name}: ${formatIrType(v.type)}`)
     const outputs = [...c.writes].map((key) => `${key}: ${formatIrType(c.reads.get(key)!)}`)
-    const body = bound.code.flatMap((s) => statements(s, "    ", local, false, true))
+    const body = await flatMapAsync(bound.code, async (s) => await statements(s, "    ", local, false, true))
 
     const initial = [...c.writes].map((key) => `    ${key} := ${entry.get(key)};`)
     const signature = [`(${params.join(", ")}) returns (${outputs.join(", ")})`, ...clauses, "  {", ...initial, ...body, "  }"].join("\n")

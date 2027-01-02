@@ -1,4 +1,4 @@
-import type { Expression, Identifier, Node } from "typescript"
+import type { Expression, Identifier, Node } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import { Opaque } from "../storage/model"
 import { ambient, type Project } from "../storage/source"
@@ -111,23 +111,23 @@ export class LoopVm extends Vm {
     return target
   }
 
-  override lookup(node: Identifier, frame: Frame, shorthand = false): Value {
-    const key = this.key(node)
+  override async lookup(node: Identifier, frame: Frame, shorthand = false): Promise<Value> {
+    const key = await this.key(node)
     const local = frame.scope.get(key)
-    if (local === undefined && ambient(this.project.df, node)) {
+    if (local === undefined && (await ambient(this.project.df, node))) {
       const host = this.browser.exposed(node.text)
       if (host !== undefined) return host
       if (frame.realm.global.properties.has(node.text)) return frame.realm.global.properties.get(node.text)!
     }
-    const value = super.lookup(node, frame, shorthand)
+    const value = await super.lookup(node, frame, shorthand)
     if (local?.readonly !== true && !(value instanceof Closure)) this.access("read", this.bindingRef(frame.scope, key), value, node)
     return value
   }
 
-  override assign(node: Identifier, value: Value, frame: Frame): void {
-    if (frame.scope.get(this.key(node)) === undefined && ambient(this.project.df, node) && this.browser.assignGlobal(node, value)) return
-    super.assign(node, value, frame)
-    this.access("write", this.bindingRef(frame.scope, this.key(node)), value, node)
+  override async assign(node: Identifier, value: Value, frame: Frame): Promise<void> {
+    if (frame.scope.get(await this.key(node)) === undefined && (await ambient(this.project.df, node)) && this.browser.assignGlobal(node, value)) return
+    await super.assign(node, value, frame)
+    this.access("write", this.bindingRef(frame.scope, await this.key(node)), value, node)
   }
 
   private objectRef(receiver: Value, key: string): string | undefined {
@@ -136,18 +136,18 @@ export class LoopVm extends Vm {
     return objectKey === undefined ? undefined : "property:" + JSON.stringify([objectKey, key])
   }
 
-  override *get(receiver: Value, key: string, node: Node, frame: Frame): Run {
+  override async *get(receiver: Value, key: string, node: Node, frame: Frame): Run {
     const value = yield* super.get(receiver, key, node, frame)
     this.access("read", this.objectRef(receiver, key), value, node)
     return value
   }
 
-  override *set(receiver: Value, key: string, value: Value, node: Node, frame: Frame): Run<void> {
+  override async *set(receiver: Value, key: string, value: Value, node: Node, frame: Frame): Run<void> {
     yield* super.set(receiver, key, value, node, frame)
     this.access("write", this.objectRef(receiver, key), value, node)
   }
 
-  override *invoke(target: Value, args: readonly Value[], receiver: Value, node: Node, frame: Frame): Run {
+  override async *invoke(target: Value, args: readonly Value[], receiver: Value, node: Node, frame: Frame): Run {
     const old = receiver instanceof ListValue ? [...receiver.elements] : undefined
     const before = this.loop.cause
     const savedSite = this.loop.callSite
@@ -181,7 +181,7 @@ export class LoopVm extends Vm {
     return source
   }
 
-  override *eval(expression: Expression, frame: Frame): Run {
+  override async *eval(expression: Expression, frame: Frame): Run {
     const { ts } = this
     const node = unwrapExpr(ts, expression)
     // Only the clock operators need a specialized lowering. The shared

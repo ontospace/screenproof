@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { type TsDafnyVerifyResult, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "lib/check.ts"
@@ -8,7 +8,7 @@ const helpers = `
   export const fields = <Value>(obj:Record<string,Value>):string[] => enumerate(obj)
   export const copy = <Payload>(pairs:Map<string,Payload>):Record<string,Payload> => Object.fromEntries(pairs)
 `
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath, ts, files: new Map([["lib/data.ts", helpers]]), timeoutMs: 15000 })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath, ts, files: new Map([["lib/data.ts", helpers]]), timeoutMs: 15000 })
 const verified = (result: TsDafnyVerifyResult, name: string) => {
   expect(result.status, result.reason).toBe("verified")
   expect(result.verifiedFunctions).toEqual([name])

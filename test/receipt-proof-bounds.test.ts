@@ -17,14 +17,14 @@ test("list budgets stay next to solver claims and change the digest", async () =
   const alternate = createReceipt({ target: "feed", proved: [{ ...claim, bounds: [{ dimension: "list length", min: 0, max: 26 }] }] })
   expect(alternate.digest).not.toBe(receipt.digest)
   for (const text of [
-    formatReceiptOutput(receipt, { format: "pretty", color: false }),
-    formatReceiptOutput(receipt, { format: "pretty", color: false, verbose: true }),
-    formatReceiptOutput(receipt, { format: "compact" }),
+    await formatReceiptOutput(receipt, { format: "pretty", color: false }),
+    await formatReceiptOutput(receipt, { format: "pretty", color: false, verbose: true }),
+    await formatReceiptOutput(receipt, { format: "compact" }),
     formatReceiptText(receipt),
     formatReceiptMarkdown(receipt),
   ])
     expect(text).toContain("list length ≤ 27")
-  expect(JSON.parse(formatAgentReceiptOutput(receipt, 0)).boundedClaims[0].bounds).toEqual(claim.bounds)
+  expect(JSON.parse(await formatAgentReceiptOutput(receipt, 0)).boundedClaims[0].bounds).toEqual(claim.bounds)
 })
 
 test("discrete sample sizes do not imply coverage of intermediate lengths", () => {

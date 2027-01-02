@@ -29,8 +29,8 @@ export const parameters = (ts: TsModule, fn: Fn) => {
 export const directEntry = (ts: TsModule, live: Value | undefined, fn: Fn) =>
   live?.kind === "fn" && live.fn === fn && (!live.binding || (ts.isArrowFunction(fn) && !live.binding.head.length && live.binding.receiver === UNDEF))
 
-export const applyFunction = (host: ExprHost, f: Callable, node: CallNode, args: readonly Value[], s: FlowState, frame?: Frame, receiver?: Value) =>
-  host.invoke(
+export const applyFunction = async (host: ExprHost, f: Callable, node: CallNode, args: readonly Value[], s: FlowState, frame?: Frame, receiver?: Value) =>
+  await host.invoke(
     f.fn,
     node,
     f.binding ? [...f.binding.head, ...args] : args,

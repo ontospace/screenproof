@@ -1,7 +1,0 @@
-{
-  "name": "screenproof-fixture-exact-app",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "description": "Isolated Exact 0.x .contract fixture with valid contract, unknown-directive contract, unsupported-version contract, and mock transport."
-}

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "read.ts"
-const check = (source: string, library?: string) =>
+const check = async (source: string, library?: string) =>
   verifyTsModuleWithBayleaf(source, { filePath, ts, backend: "native", ...(library ? { files: new Map([["units.ts", library]]) } : {}) })
 const reads = String.raw`import { units as labels } from "./units"
 export function accepts(text:string):boolean {

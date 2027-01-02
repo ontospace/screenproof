@@ -11,7 +11,7 @@ const ROOT = resolve(import.meta.dir, "..")
 const HAS_Z3 = findExecutableOnPath("z3") !== undefined
 const HAS_BAYLEAF = findBayleafBinary() !== undefined
 
-const verify = (code: string, filePath: string, timeoutMs = 15_000) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, timeoutMs })
+const verify = async (code: string, filePath: string, timeoutMs = 15_000) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, timeoutMs })
 
 describe("Float64 QF_FP held-out probes", () => {
   it("refutes all 5 buggy Float64 probes with real counterexamples", async () => {
@@ -87,7 +87,7 @@ describe("EscrowSplitContracts and Number.isSafeInteger soundness", () => {
   it("enforces integer-ness in Number.isSafeInteger under QF_FP and rejects range-only assumptions", async () => {
     if (!HAS_Z3) return
     const prelude: string[] = []
-    const parsed = parseContractExpr("Number.isSafeInteger(a)", { usePrelude: (h) => prelude.push(h) })
+    const parsed = await parseContractExpr("Number.isSafeInteger(a)", { usePrelude: (h) => prelude.push(h) })
     expect(parsed).toEqual({ kind: "call", name: "IsSafeInt", args: [{ kind: "var", name: "a" }] })
     expect(prelude).toContain("IsSafeInt")
 
@@ -134,7 +134,7 @@ describe("Bare result scoping and NaN/Infinity edge cases", () => {
       expect(explicit.status).toBe("verified")
     }
 
-    const quant = parseContractExpr("forall result: int :: result >= 0", { usePrelude: () => {}, allowBareResult: true })
+    const quant = await parseContractExpr("forall result: int :: result >= 0", { usePrelude: () => {}, allowBareResult: true })
     expect(quant.kind).toBe("quant")
     if (quant.kind === "quant") {
       expect(quant.body.kind).toBe("binop")

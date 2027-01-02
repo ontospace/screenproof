@@ -1,3 +1,4 @@
+import { RegExpParser, type AST } from "@eslint-community/regexpp"
 import { jsString } from "./financial-model"
 
 const literal = (c: string): string => `(str.to_re ${jsString(c)})`
@@ -15,84 +16,93 @@ const EMAIL_LABEL = `(re.++ ${ALNUM} (re.* (re.union ${ALNUM} ${literal("-")})) 
 // Supported conventional email contract: no leading, trailing or consecutive local dots and a letter-only TLD.
 export const EMAIL = `(re.++ (re.+ ${EMAIL_LOCAL}) (re.* (re.++ ${literal(".")} (re.+ ${EMAIL_LOCAL}))) ${literal("@")} (re.+ ${EMAIL_LABEL}) ((_ re.loop 2 63) ${LETTER}))`
 
-export const lowerPattern = (raw: string): string | undefined => {
-  if (raw.length > 300) return undefined
-  let text = raw.startsWith("^") ? raw.slice(1) : raw
-  if (text.endsWith("$") && !text.endsWith("\\$")) text = text.slice(0, -1)
-  let i = 0
-  let errors = false
-  const char = (): { readonly term: string; readonly unit?: string } => {
-    const c = text[i++]
-    if (c === "\\") {
-      const escape = text[i++]
-      if (escape === "d") return { term: DIGIT }
-      if (escape === "w") return { term: `(re.union ${ALNUM} ${literal("_")})` }
-      if (escape && /^[.()[\]{}+*?$^|\\/-]$/.test(escape)) return { term: literal(escape), unit: escape }
-      errors = true
-      return { term: literal("") }
-    }
-    if (c === undefined || !/^[ -~]$/.test(c)) errors = true
-    return { term: literal(c ?? ""), ...(c !== undefined ? { unit: c } : {}) }
+export type LoweredPattern = { readonly regex: string } | { readonly unsupported: string }
+const MAX_REPETITION = 512
+const WORD = `(re.union ${ALNUM} ${literal("_")})`
+const without = (terms: string): string => `(re.diff ${alphabet} ${terms})`
+
+class UnsupportedPattern extends Error {}
+const reject = (construct: string): never => {
+  throw new UnsupportedPattern(construct)
+}
+
+const unit = (node: AST.Character): string => (node.value > 0xffff ? reject(`astral character ${node.raw} in a character class`) : String.fromCharCode(node.value))
+
+const lowerSet = (node: AST.CharacterSet): string => {
+  if (node.kind === "any") return without(chars("\r\n\u2028\u2029"))
+  if (node.kind !== "digit" && node.kind !== "word") return reject(`character set ${node.raw}`)
+  const terms = node.kind === "digit" ? DIGIT : WORD
+  return node.negate ? without(terms) : terms
+}
+
+const lowerClass = (node: AST.CharacterClass): string => {
+  const members = node.elements.map((element): string => {
+    if (element.type === "Character") return literal(unit(element))
+    if (element.type === "CharacterClassRange") return range(unit(element.min), unit(element.max))
+    if (element.type === "CharacterSet") return lowerSet(element)
+    return element.type === "CharacterClass" ? lowerClass(element) : reject(`${element.type} ${element.raw}`)
+  })
+  const terms = members.length === 0 ? "re.none" : compose("re.union", members)
+  return node.negate ? without(terms) : terms
+}
+
+const lowerQuantifier = (node: AST.Quantifier): string => {
+  const { min, max } = node
+  const element = lowerElement(node.element)
+  if (max === Infinity && min <= 1) return `(re.${min === 0 ? "*" : "+"} ${element})`
+  if (min === 0 && max === 1) return `(re.opt ${element})`
+  if (min > MAX_REPETITION || (max !== Infinity && max > MAX_REPETITION)) return reject(`large quantifier ${node.raw}`)
+  const loop = `((_ re.loop ${min} ${max === Infinity ? min : max}) ${element})`
+  return max === Infinity ? `(re.++ ${loop} (re.* ${element}))` : loop
+}
+
+const lowerElement = (node: AST.Element): string => {
+  switch (node.type) {
+    case "Character":
+      return literal(String.fromCodePoint(node.value))
+    case "CharacterSet":
+      return lowerSet(node)
+    case "CharacterClass":
+      return lowerClass(node)
+    case "Group":
+      return node.modifiers === null ? lowerAlternatives(node.alternatives, false) : reject(`group modifiers ${node.modifiers.raw}`)
+    case "CapturingGroup":
+      return lowerAlternatives(node.alternatives, false)
+    case "Quantifier":
+      return lowerQuantifier(node)
+    default:
+      return reject(`${node.type} ${node.raw}`)
   }
-  const atom = (): string => {
-    const c = text[i]
-    if (c === "[") {
-      i += 1
-      const negate = text[i] === "^"
-      if (negate) i += 1
-      const group: string[] = []
-      while (i < text.length && text[i] !== "]") {
-        const start = char()
-        if (text[i] === "-" && text[i + 1] !== "]") {
-          i += 1
-          const end = char()
-          if (start.unit && end.unit && start.unit <= end.unit) group.push(range(start.unit, end.unit))
-          else errors = true
-        } else group.push(start.term)
-      }
-      if (text[i++] !== "]" || group.length === 0) errors = true
-      const terms = compose("re.union", group)
-      return negate ? `(re.diff ${alphabet} ${terms})` : terms
-    }
-    if (c === "(") {
-      i += 1
-      if (text.slice(i, i + 2) === "?:") i += 2
-      const sub = alternatives()
-      if (text[i++] !== ")") errors = true
-      return sub
-    }
-    if (c === ".") {
-      i += 1
-      return `(re.diff ${alphabet} ${chars("\r\n\u2028\u2029")})`
-    }
-    if (c === undefined || /[\^$*+?{}\]]/.test(c)) errors = true
-    return char().term
+}
+
+const isAnchor = (node: AST.Element | undefined, kind: "start" | "end"): boolean => node?.type === "Assertion" && node.kind === kind
+
+// The browser already anchors the whole pattern, so an outer `^` or `$` adds nothing.
+const lowerAlternatives = (alternatives: readonly AST.Alternative[], topLevel: boolean): string =>
+  compose(
+    "re.union",
+    alternatives.map(({ elements }) => {
+      const first = topLevel && isAnchor(elements[0], "start") ? 1 : 0
+      const last = topLevel && elements.length > first && isAnchor(elements.at(-1), "end") ? -1 : undefined
+      return compose("re.++", elements.slice(first, last).map(lowerElement))
+    })
+  )
+
+const parser = new RegExpParser()
+
+/** Lower an HTML `pattern` attribute. Browsers compile it with the `v` flag and ignore it when that fails. */
+export const lowerPattern = (raw: string): LoweredPattern => {
+  if (raw.length > 300) return { unsupported: "pattern longer than 300 characters" }
+  let ast: AST.Pattern
+  try {
+    ast = parser.parsePattern(raw, 0, raw.length, { unicode: false, unicodeSets: true })
+  } catch (error) {
+    return { unsupported: error instanceof Error ? error.message : String(error) }
   }
-  const alternatives = (): string => {
-    const parts: string[] = []
-    while (true) {
-      const sequence: string[] = []
-      while (i < text.length && text[i] !== ")" && text[i] !== "|") {
-        let a = atom()
-        const quantifier = text[i]
-        if (quantifier === "*" || quantifier === "+" || quantifier === "?") {
-          a = `(re.${quantifier === "?" ? "opt" : quantifier} ${a})`
-          i += 1
-        } else if (quantifier === "{") {
-          const m = /^\{(\d+)(?:,(\d+))?\}/.exec(text.slice(i))
-          if (m && Number(m[2] ?? m[1]) <= 512 && Number(m[1]) <= Number(m[2] ?? m[1])) {
-            a = `((_ re.loop ${Number(m[1])} ${Number(m[2] ?? m[1])}) ${a})`
-            i += m[0].length
-          } else errors = true
-        }
-        sequence.push(a)
-      }
-      parts.push(compose("re.++", sequence))
-      if (text[i] !== "|") break
-      i += 1
-    }
-    return compose("re.union", parts)
+  try {
+    return { regex: lowerAlternatives(ast.alternatives, true) }
+  } catch (error) {
+    if (error instanceof UnsupportedPattern) return { unsupported: error.message }
+    throw error
   }
-  const regex = alternatives()
-  return !errors && i === text.length ? regex : undefined
 }

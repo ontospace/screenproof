@@ -1,10 +1,12 @@
+import { syntaxErrorsOf } from "../../lang/ts"
+import { parseSource } from "../../lang/ts/client"
 import type { TsModule, TsNode, TsSourceFile } from "../ast-utils"
 import type { ParsedContracts } from "./contracts"
 import { freshTypeName, toDafnyIdent } from "./lower-type-shapes"
 import { lowerTypeDeclaration, type TypeEnv } from "./lower-types"
 import type { ContractDirective } from "./types"
 
-type TypeAliasDeclaration = import("typescript").TypeAliasDeclaration
+type TypeAliasDeclaration = import("../../lang/ts").TypeAliasDeclaration
 export type AnnotationDiagnostic = (directive: ContractDirective, message: string) => void
 
 export interface DeclarationCheck {
@@ -14,10 +16,10 @@ export interface DeclarationCheck {
   readonly repeated?: boolean
 }
 
-export const hintSyntax = (ts: TsModule, sf: TsSourceFile, env: TypeEnv, text: string, scope: TsNode = sf): TypeAliasDeclaration | undefined => {
+export const hintSyntax = async (ts: TsModule, sf: TsSourceFile, env: TypeEnv, text: string, scope: TsNode = sf): Promise<TypeAliasDeclaration | undefined> => {
   if (text.length === 0) return undefined
-  const proof = ts.createSourceFile(`${sf.fileName}.screenproof-annotation.ts`, `type ScreenproofAnnotation = ${text}`, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS)
-  const diagnostics = (proof as TsSourceFile & { readonly parseDiagnostics?: readonly import("typescript").Diagnostic[] }).parseDiagnostics
+  const proof = await parseSource(`${sf.fileName}.screenproof-annotation.ts`, `type ScreenproofAnnotation = ${text}`)
+  const diagnostics = syntaxErrorsOf(proof)
   const decl = proof.statements[0]
   if (proof.statements.length !== 1 || decl === undefined || !ts.isTypeAliasDeclaration(decl) || (diagnostics?.length ?? 0) > 0) return undefined
   env.annotationSources?.set(proof, sf)
@@ -35,12 +37,18 @@ const declaredShape = (text: string): { readonly name: string; readonly type?: s
   return suffix.startsWith("=") ? { name, type: suffix.slice(1).trim() } : undefined
 }
 
-const sourceDeclName = (ts: TsModule, sf: TsSourceFile, env: TypeEnv, raw: string): string => {
-  const alias = hintSyntax(ts, sf, env, raw)
-  return alias !== undefined && ts.isTypeReferenceNode(alias.type) ? (env.resolveName?.(alias.type, raw) ?? toDafnyIdent(raw)) : toDafnyIdent(raw)
+const sourceDeclName = async (ts: TsModule, sf: TsSourceFile, env: TypeEnv, raw: string): Promise<string> => {
+  const alias = await hintSyntax(ts, sf, env, raw)
+  return alias !== undefined && ts.isTypeReferenceNode(alias.type) ? ((await env.resolveName?.(alias.type, raw)) ?? toDafnyIdent(raw)) : toDafnyIdent(raw)
 }
 
-export const registerDeclaredTypes = (ts: TsModule, sf: TsSourceFile, parsed: ParsedContracts, env: TypeEnv, warn: AnnotationDiagnostic): readonly DeclarationCheck[] => {
+export const registerDeclaredTypes = async (
+  ts: TsModule,
+  sf: TsSourceFile,
+  parsed: ParsedContracts,
+  env: TypeEnv,
+  warn: AnnotationDiagnostic
+): Promise<readonly DeclarationCheck[]> => {
   const checks: DeclarationCheck[] = []
   const checked = new Map<string, { readonly name: string; readonly shape?: string }>()
   const names = new Map<string, string>()
@@ -55,7 +63,7 @@ export const registerDeclaredTypes = (ts: TsModule, sf: TsSourceFile, parsed: Pa
       continue
     }
     const previous = checked.get(shape.name)
-    const source = sourceDeclName(ts, sf, env, shape.name)
+    const source = await sourceDeclName(ts, sf, env, shape.name)
     const occupied = env.decls.has(source) || env.declLoaders?.has(source) === true
     const hasSourceType = occupied && env.annotationTypeNames?.has(source) !== true
     const name = occupied || previous !== undefined ? freshTypeName(`spDeclared_${toDafnyIdent(shape.name)}`, env) : source
@@ -74,7 +82,7 @@ export const registerDeclaredTypes = (ts: TsModule, sf: TsSourceFile, parsed: Pa
       }
       continue
     }
-    const declaration = hintSyntax(ts, sf, env, shape.type)
+    const declaration = await hintSyntax(ts, sf, env, shape.type)
     if (declaration === undefined) {
       warn(directive, `Invalid type shape for "${shape.name}".`)
       continue
@@ -83,7 +91,7 @@ export const registerDeclaredTypes = (ts: TsModule, sf: TsSourceFile, parsed: Pa
     else if (hasSourceType) checks.push({ directive, prior: source, model: name })
     if (previous === undefined) names.set(shape.name, name)
     env.annotationTypeNames?.add(name)
-    env.declLoaders?.set(name, () => lowerTypeDeclaration(ts, declaration, env, name))
+    env.declLoaders?.set(name, async () => await lowerTypeDeclaration(ts, declaration, env, name))
   }
   return checks
 }

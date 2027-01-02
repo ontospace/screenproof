@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { LIVE, DomNode, label, relation, seq, type Projection } from "./model"
 import type { DomTree } from "./tree"
 import type { Context, Collection } from "./values"

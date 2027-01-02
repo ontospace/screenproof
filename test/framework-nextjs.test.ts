@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { extractNextjsObligations, NEXTJS_RULE_IDS } from "../src/frameworks/nextjs/extract"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
@@ -38,9 +38,9 @@ describe("Next.js Server framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThanOrEqual(15)
   })
 
-  test("cue returns false quickly on non-Next.js projects and true on Next.js Server files", () => {
+  test("cue returns false quickly on non-Next.js projects and true on Next.js Server files", async () => {
     const start = performance.now()
-    const noCue = nextjsFrameworkPlugin.cue({
+    const noCue = await nextjsFrameworkPlugin.cue({
       codeFiles: [{ path: "src/app.ts", code: 'import { useState } from "react"\nexport const x = 1' }],
       tsxFiles: [],
       allProjectPaths: ["src/app.ts"],
@@ -49,7 +49,7 @@ describe("Next.js Server framework plugin", () => {
     expect(performance.now() - start).toBeLessThan(10)
 
     expect(
-      nextjsFrameworkPlugin.cue({
+      await nextjsFrameworkPlugin.cue({
         codeFiles: [{ path: "app/actions.ts", code: '"use server"\nexport async function save() {}' }],
         tsxFiles: [],
         allProjectPaths: ["app/actions.ts"],
@@ -57,7 +57,7 @@ describe("Next.js Server framework plugin", () => {
     ).toBe(true)
 
     expect(
-      nextjsFrameworkPlugin.cue({
+      await nextjsFrameworkPlugin.cue({
         codeFiles: [{ path: "app/api/items/route.ts", code: "export async function POST() { return new Response('ok') }" }],
         tsxFiles: [],
         allProjectPaths: ["app/api/items/route.ts"],
@@ -65,7 +65,7 @@ describe("Next.js Server framework plugin", () => {
     ).toBe(true)
   })
 
-  test("rule 1: server-action-auth catches unauth/late writes and clears authed or read-only actions", () => {
+  test("rule 1: server-action-auth catches unauth/late writes and clears authed or read-only actions", async () => {
     const bad = [
       '"use server"',
       STORE,
@@ -77,7 +77,7 @@ describe("Next.js Server framework plugin", () => {
       "  await auth()",
       "}",
     ].join("\n")
-    const badObs = extractNextjsObligations(ts, undefined, "app/actions.ts", bad).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const badObs = (await extractNextjsObligations(ts, undefined, "app/actions.ts", bad)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(badObs.filter((o) => !o.safe).length).toBe(2)
 
     const good = [
@@ -93,7 +93,7 @@ describe("Next.js Server framework plugin", () => {
       "  return db.post.findMany()",
       "}",
     ].join("\n")
-    const goodObs = extractNextjsObligations(ts, undefined, "app/actions.ts", good).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const goodObs = (await extractNextjsObligations(ts, undefined, "app/actions.ts", good)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
@@ -113,7 +113,7 @@ describe("Next.js Server framework plugin", () => {
       "  await db.user.delete({ where: { id } })",
       "}",
     ].join("\n")
-    const stubObs = extractNextjsObligations(ts, undefined, "app/stub.ts", noopStub).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const stubObs = (await extractNextjsObligations(ts, undefined, "app/stub.ts", noopStub)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(stubObs.length).toBe(1)
     expect(stubObs.every((o) => !o.safe)).toBe(true)
 
@@ -130,7 +130,7 @@ describe("Next.js Server framework plugin", () => {
       "  return session",
       "}",
     ].join("\n")
-    const uncheckedObs = extractNextjsObligations(ts, undefined, "app/unchecked.ts", unchecked).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const uncheckedObs = (await extractNextjsObligations(ts, undefined, "app/unchecked.ts", unchecked)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(uncheckedObs.length).toBe(2)
     expect(uncheckedObs.every((o) => !o.safe)).toBe(true)
 
@@ -147,9 +147,9 @@ describe("Next.js Server framework plugin", () => {
       "  await db.user.delete({ where: { id } })",
       "}",
     ].join("\n")
-    const structuralObs = extractNextjsObligations(ts, undefined, "app/structural.ts", structural, undefined, { authFunctions: ["verifyOrgCaller", "loadPrincipal"] }).filter(
-      (o) => o.ruleId === "nextjs/server-action-auth"
-    )
+    const structuralObs = (
+      await extractNextjsObligations(ts, undefined, "app/structural.ts", structural, undefined, { authFunctions: ["verifyOrgCaller", "loadPrincipal"] })
+    ).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(structuralObs.length).toBe(2)
     expect(structuralObs.every((o) => o.safe)).toBe(true)
 
@@ -247,9 +247,9 @@ describe("Next.js Server framework plugin", () => {
     expect(out.findings.filter((f) => f.code === "nextjs/server-action-auth" && f.level === "smt-proved").length).toBe(6)
   }, 45_000)
 
-  test("rule 2: cache-tenant-isolation flags unkeyed tenant/session reads and clears keyed/public caches", () => {
+  test("rule 2: cache-tenant-isolation flags unkeyed tenant/session reads and clears keyed/public caches", async () => {
     const leakSource = readFileSync(TENANT_LEAK_PATH, "utf8")
-    const leakObs = extractNextjsObligations(ts, undefined, "examples/nextjs/UncachedTenantLeak.ts", leakSource)
+    const leakObs = await extractNextjsObligations(ts, undefined, "examples/nextjs/UncachedTenantLeak.ts", leakSource)
     expect(leakObs.filter((o) => o.ruleId === "nextjs/cache-tenant-isolation" && !o.safe).length).toBe(1)
 
     const useCacheLeak = [
@@ -259,7 +259,7 @@ describe("Next.js Server framework plugin", () => {
       "  return db.billing.findFirst({ where: { userId: session.userId } })",
       "}",
     ].join("\n")
-    const useCacheObs = extractNextjsObligations(ts, undefined, "app/billing.ts", useCacheLeak)
+    const useCacheObs = await extractNextjsObligations(ts, undefined, "app/billing.ts", useCacheLeak)
     expect(useCacheObs.filter((o) => o.ruleId === "nextjs/cache-tenant-isolation" && !o.safe).length).toBe(1)
 
     const safe = [
@@ -275,7 +275,7 @@ describe("Next.js Server framework plugin", () => {
       "  return db.doc.findMany()",
       "}",
     ].join("\n")
-    const safeObs = extractNextjsObligations(ts, undefined, "app/safe-cache.ts", safe)
+    const safeObs = await extractNextjsObligations(ts, undefined, "app/safe-cache.ts", safe)
     expect(safeObs.filter((o) => !o.safe)).toEqual([])
     expect(safeObs.filter((o) => o.safe).length).toBe(2)
 
@@ -286,14 +286,14 @@ describe("Next.js Server framework plugin", () => {
       '  return fetch("https://example.com/" + orgId)',
       '}, ["orgId"])',
     ].join("\n")
-    const staticObs = extractNextjsObligations(ts, undefined, "app/static-key.ts", staticKeyLeak).filter((o) => o.ruleId === "nextjs/cache-tenant-isolation")
+    const staticObs = (await extractNextjsObligations(ts, undefined, "app/static-key.ts", staticKeyLeak)).filter((o) => o.ruleId === "nextjs/cache-tenant-isolation")
     expect(staticObs.length).toBe(1)
     expect(staticObs[0]?.safe).toBe(false)
   })
 
-  test("rule 3: redirect-swallowed catches swallowed control-flow helpers and allows rethrow or outside-try", () => {
+  test("rule 3: redirect-swallowed catches swallowed control-flow helpers and allows rethrow or outside-try", async () => {
     const bugSource = readFileSync(SWALLOWED_REDIRECT_PATH, "utf8")
-    const bugObs = extractNextjsObligations(ts, undefined, "examples/nextjs/SwallowedRedirect.ts", bugSource)
+    const bugObs = await extractNextjsObligations(ts, undefined, "examples/nextjs/SwallowedRedirect.ts", bugSource)
     expect(bugObs.filter((o) => o.ruleId === "nextjs/redirect-swallowed" && !o.safe).length).toBe(1)
 
     const safe = [
@@ -308,12 +308,12 @@ describe("Next.js Server framework plugin", () => {
       '  redirect("/done")',
       "}",
     ].join("\n")
-    const safeObs = extractNextjsObligations(ts, undefined, "app/safe-flow.ts", safe)
+    const safeObs = await extractNextjsObligations(ts, undefined, "app/safe-flow.ts", safe)
     expect(safeObs.filter((o) => !o.safe)).toEqual([])
     expect(safeObs.filter((o) => o.safe).length).toBe(2)
   })
 
-  test("rule 4: route-handler-auth warns on mutating route.ts without in-handler auth and ignores GET/authed", () => {
+  test("rule 4: route-handler-auth warns on mutating route.ts without in-handler auth and ignores GET/authed", async () => {
     const badRoute = [
       STORE,
       "export async function POST(req: Request) {",
@@ -324,7 +324,7 @@ describe("Next.js Server framework plugin", () => {
       "  return Response.json(await db.order.findMany())",
       "}",
     ].join("\n")
-    const badObs = extractNextjsObligations(ts, undefined, "app/api/orders/route.ts", badRoute).filter((o) => o.ruleId === "nextjs/route-handler-auth")
+    const badObs = (await extractNextjsObligations(ts, undefined, "app/api/orders/route.ts", badRoute)).filter((o) => o.ruleId === "nextjs/route-handler-auth")
     expect(badObs.filter((o) => !o.safe).length).toBe(1)
 
     const goodRoute = [
@@ -335,7 +335,7 @@ describe("Next.js Server framework plugin", () => {
       "  return Response.json(await db.order.delete({ where: { id: session.id } }))",
       "}",
     ].join("\n")
-    const goodObs = extractNextjsObligations(ts, undefined, "app/api/orders/route.ts", goodRoute).filter((o) => o.ruleId === "nextjs/route-handler-auth")
+    const goodObs = (await extractNextjsObligations(ts, undefined, "app/api/orders/route.ts", goodRoute)).filter((o) => o.ruleId === "nextjs/route-handler-auth")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })

@@ -1,5 +1,6 @@
+import { mapAsync } from "../../lang/ts/async"
 import { sampleRef } from "./ref-presence"
-import type * as TypeScript from "typescript"
+import type * as TypeScript from "../../lang/ts"
 import { unwrapExpr, type TsNode, type TsSourceFile } from "../ast-utils"
 import { SYNTHETIC_LIB_PATH } from "../ts-dataflow/lib-source"
 import { api, atom, fresh, gap, literal, UNDEFINED, type Atom, type Primitive, type Fn, type FnValue, type Frame, type RunState, type Runtime, type Value } from "./model"
@@ -74,10 +75,10 @@ export const importInfo = (rt: Runtime, decl: TsNode): { readonly from: string; 
   return undefined
 }
 
-const classify = (rt: Runtime, t: TypeScript.Type): Atom["type"] => {
+const classify = async (rt: Runtime, t: TypeScript.Type): Promise<Atom["type"]> => {
   const { ts, checker } = rt.program
   if (t.isUnion()) {
-    const cases = new Set(t.types.map((x) => classify(rt, x)))
+    const cases = new Set(await mapAsync(t.types, async (x) => await classify(rt, x)))
     return cases.size === 1 ? [...cases][0]! : "unknown"
   }
   const flags = ts.TypeFlags
@@ -85,36 +86,41 @@ const classify = (rt: Runtime, t: TypeScript.Type): Atom["type"] => {
   if ((t.flags & flags.NumberLike) !== 0) return "number"
   if ((t.flags & flags.StringLike) !== 0) return "string"
   if ((t.flags & (flags.Object | flags.NonPrimitive)) !== 0) {
-    if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return "function"
-    if ((t.flags & flags.NonPrimitive) !== 0 || checker.isTupleType(t) || checker.isArrayType(t) || t.getProperties().some((p) => (p.flags & ts.SymbolFlags.Optional) === 0))
+    if ((await checker.getSignaturesOfType(t, ts.SignatureKind.Call)).length > 0) return "function"
+    if (
+      (t.flags & flags.NonPrimitive) !== 0 ||
+      (await checker.isTupleType(t)) ||
+      (await checker.isArrayType(t)) ||
+      (await t.getProperties()).some((p) => (p.flags & ts.SymbolFlags.Optional) === 0)
+    )
       return "object"
   }
   return "unknown"
 }
-export const inputType = (rt: Runtime, n: TsNode): Atom["type"] => classify(rt, rt.program.checker.getTypeAtLocation(n))
+export const inputType = async (rt: Runtime, n: TsNode): Promise<Atom["type"]> => await classify(rt, await rt.program.checker.getTypeAtLocation(n))
 
 const scalarDomain = (rt: Runtime, t: TypeScript.Type): readonly Primitive[] | undefined => {
   const result: Primitive[] = []
   const f = rt.program.ts.TypeFlags
   for (const branch of t.isUnion() ? t.types : [t]) {
     if (branch.isNumberLiteral() || branch.isStringLiteral()) result.push(branch.value)
-    else if (branch.flags & f.BooleanLiteral) result.push((branch as TypeScript.Type & { intrinsicName: string }).intrinsicName === "true")
+    else if (branch.flags & f.BooleanLiteral) result.push(branch.intrinsicName === "true")
     else if (branch.flags & f.Undefined) result.push(undefined)
     else if (branch.flags & f.Null) result.push(null)
     else return undefined
   }
   return result.length ? result : undefined
 }
-export const typedInput = (rt: Runtime, n: TsNode, id: string, label: string, origin: Atom["origin"], root?: string): Atom => {
-  const t = rt.program.checker.getTypeAtLocation(n)
+export const typedInput = async (rt: Runtime, n: TsNode, id: string, label: string, origin: Atom["origin"], root?: string): Promise<Atom> => {
+  const t = await rt.program.checker.getTypeAtLocation(n)
   const domain = scalarDomain(rt, t)
-  const value = atom(id, label, origin, classify(rt, t), root)
+  const value = atom(id, label, origin, await classify(rt, t), root)
   const f = rt.program.ts.TypeFlags
   if (t.isUnion() && value.type === "unknown") {
     const absent = t.types.flatMap((u): (null | undefined)[] => (u.flags & f.Null ? [null] : u.flags & f.Undefined ? [undefined] : []))
-    const base = rt.program.checker.getNonNullableType(t)
-    let present = classify(rt, base)
-    if (present === "unknown" && (base.flags & f.Object) !== 0 && base.getProperties().length > 0) present = "object"
+    const base = await rt.program.checker.getNonNullableType(t)
+    let present = await classify(rt, base)
+    if (present === "unknown" && (base.flags & f.Object) !== 0 && (await base.getProperties()).length > 0) present = "object"
     if (absent.length && present !== "unknown") return { ...value, nullable: { present, absent }, ...(domain ? { domain } : {}) }
   }
   return domain ? { ...value, domain } : value
@@ -129,10 +135,10 @@ const scope = (rt: Runtime, decl: TsNode): Fn | undefined => {
   return cursor as Fn | undefined
 }
 
-const address = (rt: Runtime, frame: Frame, n: TsNode): string | undefined => {
-  const id = rt.program.symbolId(n)
+const address = async (rt: Runtime, frame: Frame, n: TsNode): Promise<string | undefined> => {
+  const id = await rt.program.symbolId(n)
   if (id === undefined) return undefined
-  const symbol = rt.program.symbolOf(n)
+  const symbol = await rt.program.symbolOf(n)
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
   if (decl === undefined) return `0:${id}`
   const owner = scope(rt, decl)
@@ -146,15 +152,15 @@ const address = (rt: Runtime, frame: Frame, n: TsNode): string | undefined => {
 
 export const functionValue = (s: RunState, node: Fn, outer: Frame, named?: string): FnValue => ({ kind: "function", id: named ?? fresh(s, "function"), node, outer })
 
-export const readName = (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.Identifier): Value => {
+export const readName = async (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.Identifier): Promise<Value> => {
   const { ts } = rt.program
   const sym =
     ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n
-      ? (rt.program.checker.getShorthandAssignmentValueSymbol(n.parent) ?? rt.program.symbolOf(n))
-      : rt.program.symbolOf(n)
+      ? ((await rt.program.checker.getShorthandAssignmentValueSymbol(n.parent)) ?? (await rt.program.symbolOf(n)))
+      : await rt.program.symbolOf(n)
   const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
   const ref = ts.isShorthandPropertyAssignment(n.parent) && decl !== undefined && "name" in decl && decl.name !== undefined ? (decl.name as TsNode) : n
-  const addr = address(rt, frame, ref)
+  const addr = await address(rt, frame, ref)
   if (addr !== undefined && s.env.has(addr)) {
     const value = s.env.get(addr)!
     s.events?.push({ kind: "read", address: addr, value, node: n, phase: s.phase })
@@ -170,7 +176,7 @@ export const readName = (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.I
     if (name === "React") return api("react:*")
     if (REACT_EXPORTS.has(name) || isHookName(name)) return api(`react:${name}`)
     if (GLOBALS.has(name)) return api(`global:${name}`)
-    return atom(`global:${name}`, name, "global", inputType(rt, n))
+    return atom(`global:${name}`, name, "global", await inputType(rt, n))
   }
   const imported = importInfo(rt, decl)
   if (imported !== undefined) {
@@ -184,9 +190,9 @@ export const readName = (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.I
       if (ts.isNamespaceImport(decl)) return api("compiler:*")
     }
     if (rt.adapter?.importValue !== undefined)
-      return rt.adapter.importValue(imported.from, imported.name) ?? atom(`import:${imported.from}:${imported.name}`, n.text, "global", inputType(rt, n))
+      return rt.adapter.importValue(imported.from, imported.name) ?? atom(`import:${imported.from}:${imported.name}`, n.text, "global", await inputType(rt, n))
     if (REACT_FAMILY.has(imported.from) && imported.from !== "react-native") return api(`react:${imported.name}`)
-    return atom(`import:${imported.from}:${imported.name}`, n.text, "global", inputType(rt, n))
+    return atom(`import:${imported.from}:${imported.name}`, n.text, "global", await inputType(rt, n))
   }
   if (ts.isFunctionDeclaration(decl) && decl.body !== undefined) {
     let outer: Frame | undefined = frame
@@ -194,31 +200,31 @@ export const readName = (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.I
     while (outer !== undefined && outer.fn !== owner) outer = outer.outer
     return functionValue(s, decl, outer ?? rt.global, addr)
   }
-  return atom(addr ?? n.text, n.text, "opaque", inputType(rt, n))
+  return atom(addr ?? n.text, n.text, "opaque", await inputType(rt, n))
 }
 
-export const nameCanAssign = (rt: Runtime, n: TypeScript.Identifier): boolean => {
+export const nameCanAssign = async (rt: Runtime, n: TypeScript.Identifier): Promise<boolean> => {
   const { ts } = rt.program
-  const symbol = rt.program.symbolOf(n)
+  const symbol = await rt.program.symbolOf(n)
   let decl: TsNode | undefined = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
   if (decl !== undefined && (ts.isImportClause(decl) || ts.isImportSpecifier(decl) || ts.isNamespaceImport(decl))) return false
   while (decl !== undefined && !ts.isVariableDeclaration(decl) && !ts.isParameter(decl) && !ts.isSourceFile(decl)) decl = decl.parent
   return decl === undefined || !ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) || (decl.parent.flags & ts.NodeFlags.Const) === 0
 }
 
-export const lexicalFrame = (rt: Runtime, s: RunState, parent: Frame, names: readonly TypeScript.BindingName[]): Frame => {
+export const lexicalFrame = async (rt: Runtime, s: RunState, parent: Frame, names: readonly TypeScript.BindingName[]): Promise<Frame> => {
   if (names.length === 0) return parent
   const ids = new Set<string>()
   const { ts } = rt.program
-  const collect = (pattern: TypeScript.BindingName): void => {
+  const collect = async (pattern: TypeScript.BindingName): Promise<void> => {
     if (ts.isIdentifier(pattern)) {
-      const id = rt.program.symbolId(pattern)
+      const id = await rt.program.symbolId(pattern)
       if (id !== undefined) ids.add(id)
       return
     }
-    for (const element of pattern.elements) if (ts.isBindingElement(element)) collect(element.name)
+    for (const element of pattern.elements) if (ts.isBindingElement(element)) await collect(element.name!)
   }
-  for (const name of names) collect(name)
+  for (const name of names) await collect(name)
   return {
     id: s.nextId++,
     lexical: ids,
@@ -238,8 +244,8 @@ export const nextLexical = (s: RunState, frame: Frame): Frame => {
   return next
 }
 
-export const writeName = (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.Identifier, value: Value): void => {
-  const addr = address(rt, frame, n)
+export const writeName = async (rt: Runtime, s: RunState, frame: Frame, n: TypeScript.Identifier, value: Value): Promise<void> => {
+  const addr = await address(rt, frame, n)
   if (addr !== undefined) {
     const before = s.events === undefined ? UNDEFINED : (s.env.get(addr) ?? UNDEFINED)
     s.env.set(addr, value)
@@ -270,7 +276,7 @@ export const knownArray = (s: RunState, src: Value): Value[] | undefined => {
   return Array.from({ length: size.value }, (_, index) => s.heap.get(heapKey(v.id, String(index))) ?? UNDEFINED)
 }
 
-export const readMember = (rt: Runtime, s: RunState, src: Value, key: string, node: TsNode): Value => {
+export const readMember = async (rt: Runtime, s: RunState, src: Value, key: string, node: TsNode): Promise<Value> => {
   const v = concrete(src)
   const adapted = rt.adapter?.member?.(rt, s, v, key, node)
   if (adapted !== undefined) return adapted
@@ -280,7 +286,7 @@ export const readMember = (rt: Runtime, s: RunState, src: Value, key: string, no
     const own = v.type === "ref" && key === "current" ? sampleRef(s, stored ?? UNDEFINED) : stored
     s.events?.push({ kind: "read", address: heapKey(v.id, key), value: own ?? UNDEFINED, node, phase: s.phase })
     if (own !== undefined) return own
-    if (v.intrinsic === "SyntheticEvent" || v.intrinsic === "HostElement") return typedInput(rt, node, v.id + "." + key, key, "input")
+    if (v.intrinsic === "SyntheticEvent" || v.intrinsic === "HostElement") return await typedInput(rt, node, v.id + "." + key, key, "input")
     if (v.type === "controller") {
       if (key === "signal") return api("AbortSignal", v)
       if (key === "abort") return api("member:abort", v)
@@ -310,17 +316,17 @@ export const readMember = (rt: Runtime, s: RunState, src: Value, key: string, no
     if (v.materialized !== undefined && /^\d+$/.test(key)) return v.materialized[Number(key)] ?? UNDEFINED
   }
   if (v.kind === "promise" || v.kind === "resource") return api(`member:${key}`, v)
-  if (v.kind === "atom") return s.heap.get(heapKey(v.id, key)) ?? typedInput(rt, node, `${v.id}.${key}`, `${v.label}.${key}`, v.origin, v.root ?? v.id)
+  if (v.kind === "atom") return s.heap.get(heapKey(v.id, key)) ?? (await typedInput(rt, node, `${v.id}.${key}`, `${v.label}.${key}`, v.origin, v.root ?? v.id))
   if (v.kind === "literal" && typeof v.value === "string") {
     if (key === "length") return literal(v.value.length)
     if (/^(0|[1-9][0-9]*)$/.test(key)) return literal(v.value[Number(key)])
   }
-  return atom(`${valueKey(v)}.${key}`, key, "opaque", inputType(rt, node))
+  return atom(`${valueKey(v)}.${key}`, key, "opaque", await inputType(rt, node))
 }
 
 const ARRAY_METHODS = new Set(["map", "flatMap", "filter", "forEach", "push", "pop", "reverse", "sort", "slice", "concat", "at", "includes", "join", "some", "every", "find"])
-export const readCalleeMember = (rt: Runtime, s: RunState, recv: Value, key: string, n: TsNode): Value => {
-  const direct = readMember(rt, s, recv, key, n)
+export const readCalleeMember = async (rt: Runtime, s: RunState, recv: Value, key: string, n: TsNode): Promise<Value> => {
+  const direct = await readMember(rt, s, recv, key, n)
   if (direct.kind === "atom" && (key !== "current" || direct.origin === "opaque")) return api(`member:${key}`, recv)
   if (direct.kind === "api" && /^global:(?:window|document|globalThis)\./.test(direct.name)) return api(`member:${key}`, recv)
   return direct

@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 import { FocusUnsupported, is, native, type ElementValue, type Runtime, type Value, type Values } from "./runtime"
 
 export const singleChild = (item: ElementValue): ElementValue => {
@@ -15,9 +15,9 @@ export const mergeRefs = (...values: readonly Value[]): Value => {
 
 const combinedHandler = (child: Value, slot: Value, name: string): Value =>
   native(
-    (args, at, runtime) => {
-      runtime.call(child, args, at)
-      return runtime.call(slot, args, at)
+    async (args, at, runtime) => {
+      await runtime.call(child, args, at)
+      return await runtime.call(slot, args, at)
     },
     `slot-handler:${name}`,
     [child, slot]

@@ -3,7 +3,7 @@ import { runAutoProofs } from "../src/verify/auto-proof"
 import { replayBranchInputs, type BranchInput } from "../src/verify/auto-proof/float-replay"
 
 const path = "src/records.ts"
-const replay = (code: string, inputs: BranchInput[][]) =>
+const replay = async (code: string, inputs: BranchInput[][]) =>
   replayBranchInputs(
     [{ path, code }],
     inputs.map((args) => ({ file: path, exportName: "read", args }))

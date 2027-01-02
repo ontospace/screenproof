@@ -16,14 +16,14 @@ interface Progress {
 
 /** Flush the actual setter queue and commit any resulting effects before
  * allowing another external request to finish. Do not discard cleanup writes. */
-const flush = function* (rt: Runtime, row: CommittedOutcome, work: Progress, depth = 0): Generator<CommittedOutcome> {
+const flush = async function* (rt: Runtime, row: CommittedOutcome, work: Progress, depth = 0): AsyncGenerator<CommittedOutcome> {
   if (!row.state.updates.length) {
     yield row
     return
   }
   if (!work.take()) return
   if (depth === MAX_JOBS) return work.gap("pending updates did not settle before the next request")
-  for (const batch of applyBatch(rt, fork(row.state), false)) {
+  for (const batch of await applyBatch(rt, fork(row.state), false)) {
     if (batch.kind !== "done") {
       work.gap("pending update did not complete")
       continue
@@ -32,12 +32,12 @@ const flush = function* (rt: Runtime, row: CommittedOutcome, work: Progress, dep
       yield { ...row, state: batch.state }
       continue
     }
-    for (const next of renderUntilCommit(rt, batch.state, row.commit.args)) {
+    for (const next of await renderUntilCommit(rt, batch.state, row.commit.args)) {
       if (next.kind !== "done") {
         work.gap("pending render did not complete")
         continue
       }
-      for (const entry of commit(rt, next.state, next.value, row.commit.installed)) {
+      for (const entry of await commit(rt, next.state, next.value, row.commit.installed)) {
         if (entry.kind === "done") yield* flush(rt, { state: entry.state, commit: entry.value }, work, depth + 1)
         else work.gap("pending effect did not complete")
       }
@@ -48,12 +48,12 @@ const flush = function* (rt: Runtime, row: CommittedOutcome, work: Progress, dep
 const pending = (s: RunState, t: Deferred) =>
   t.external !== undefined && !s.settled.has(t.external) && activeDeferred(s, t) && (t.network === undefined || s.resources.get(t.network)?.active === true)
 
-const arrive = function* (rt: Runtime, start: CommittedOutcome, task: Deferred, work: Progress, depth = 0): Generator<{ row: CommittedOutcome; update: SetterEvent }> {
+const arrive = async function* (rt: Runtime, start: CommittedOutcome, task: Deferred, work: Progress, depth = 0): AsyncGenerator<{ row: CommittedOutcome; update: SetterEvent }> {
   if (!work.take()) return
   if (depth === MAX_JOBS) return work.gap("one request required more than " + MAX_JOBS + " continuations")
-  for (const result of withTask(start.state, task, "callback")) {
+  for (const result of await withTask(start.state, task, "callback")) {
     const writes = result.state.updates.filter((u) => u.owner === task.owner && u.phase === "callback")
-    for (const row of flush(rt, { state: result.state, commit: start.commit }, work)) {
+    for await (const row of flush(rt, { state: result.state, commit: start.commit }, work)) {
       for (const update of writes) yield { row, update }
       for (const more of row.state.deferred)
         if (more.owner === task.owner && more.causal && !more.resource && activeDeferred(row.state, more)) yield* arrive(rt, row, more, work, depth + 1)
@@ -64,7 +64,7 @@ const arrive = function* (rt: Runtime, start: CommittedOutcome, task: Deferred, 
 // Compare the two commits of a *single mounted instance*. The older
 // request must actually write the live slot written by its replacement.
 // A stale callback alone, or two equal queue results, do not prove a race.
-const compare = (rt: Runtime, evidence: ReactEvidence, start: CommittedOutcome, work: Progress) => {
+const compare = async (rt: Runtime, evidence: ReactEvidence, start: CommittedOutcome, work: Progress) => {
   const s = start.state
   for (const early of s.deferred) {
     if (!pending(s, early) || !early.owner) continue
@@ -79,11 +79,11 @@ const compare = (rt: Runtime, evidence: ReactEvidence, start: CommittedOutcome, 
         work.gap("the external requests need a provider model to distinguish their results and completion order")
         continue
       }
-      for (const current of arrive(rt, start, late, work)) {
+      for await (const current of arrive(rt, start, late, work)) {
         const live = current.row.state
         const key = current.update.slot
         if (!live.stateSlots.has(key) || !pending(live, early) || live.retiredEffects.has(replacement.owner)) continue
-        for (const stale of arrive(rt, current.row, early, work)) {
+        for await (const stale of arrive(rt, current.row, early, work)) {
           if (stale.update.slot !== key) continue
           const final = stale.row.state
           const before = live.stateSlots.get(key)
@@ -127,7 +127,7 @@ const compare = (rt: Runtime, evidence: ReactEvidence, start: CommittedOutcome, 
 
 /** Explore a parent update as well as dependency changes caused by actual
  * event and effect commits. All branches share the same exploration limit. */
-export const checkResponseOrder = (rt: Runtime, evidence: ReactEvidence, initial: readonly CommittedOutcome[], reachable: readonly CommittedOutcome[]) => {
+export const checkResponseOrder = async (rt: Runtime, evidence: ReactEvidence, initial: readonly CommittedOutcome[], reachable: readonly CommittedOutcome[]) => {
   if (rt.options.enabledRuleIds && !rt.options.enabledRuleIds.has(RULE)) return
   let remaining = MAX_PATHS
   const gap = (why: string) => evidence.incomplete(RULE, why)
@@ -144,7 +144,7 @@ export const checkResponseOrder = (rt: Runtime, evidence: ReactEvidence, initial
   }
   for (const row of reachable) {
     if (!row.state.retiredEffects.size || !row.state.deferred.some((t) => t.owner && row.state.retiredEffects.has(t.owner) && pending(row.state, t))) continue
-    for (const before of flush(rt, row, work)) compare(rt, evidence, before, work)
+    for await (const before of flush(rt, row, work)) await compare(rt, evidence, before, work)
   }
   for (const mount of initial) {
     if (
@@ -152,19 +152,19 @@ export const checkResponseOrder = (rt: Runtime, evidence: ReactEvidence, initial
       !mount.state.deferred.some((t) => pending(mount.state, t) && [...mount.commit.installed.values()].some((e) => e.owner === t.owner && e.effect.deps?.length !== 0))
     )
       continue
-    for (const before of flush(rt, mount, work)) {
+    for await (const before of flush(rt, mount, work)) {
       if (!work.take()) return
-      for (const next of renderUntilCommit(rt, fork(before.state))) {
+      for (const next of await renderUntilCommit(rt, fork(before.state))) {
         if (next.kind !== "done") {
           gap("a parent update did not finish rendering")
           continue
         }
-        for (const change of commit(rt, next.state, next.value, before.commit.installed)) {
+        for (const change of await commit(rt, next.state, next.value, before.commit.installed)) {
           if (change.kind !== "done") {
             gap("replacement effect did not complete")
             continue
           }
-          for (const row of flush(rt, { state: change.state, commit: change.value }, work)) compare(rt, evidence, row, work)
+          for await (const row of flush(rt, { state: change.state, commit: change.value }, work)) await compare(rt, evidence, row, work)
         }
       }
     }

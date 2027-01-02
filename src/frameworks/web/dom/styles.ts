@@ -1,46 +1,10 @@
 import { animationSlot, initialAnimation, type AnimationValues } from "../../../extract/css/animation-values"
-import { Cascade, cssWide, emptyCell, indexStyleRules, invalid, unknown, unset, valueOf, type Reading, type StyledRule } from "../../../extract/css/cascade"
+import { Cascade, cssWide, emptyCell, indexStyleRules, unknown, unset, valueOf, type Reading, type StyledRule } from "../../../extract/css/cascade"
 import { buildMediaModel, type MediaModel } from "../../../extract/css/media"
-import { cssText, isIdent, isSymbol, parseStylesheets, tokenizeCss, trimCss, type CssSource, type CssToken, type Stylesheets } from "../../../extract/css/syntax"
+import { selectorStates } from "../../../extract/css/selectors"
+import { cssText, parseStylesheets, tokenizeCss, type CssSource, type CssToken, type Stylesheets } from "../../../extract/css/syntax"
 import { StyleValues } from "../../../extract/css/values"
 import { type DomSnapshot, type InputDocument, type DomNode, Unsupported } from "./model"
-import { cssExactNumber } from "../../../extract/css/scalar"
-
-type Selector = StyledRule["selectors"][number]
-type Formula = Selector["compounds"][number]["formula"]
-
-const markerize = (formula: Formula, markers: ReadonlyMap<string, string>): Formula => {
-  if (formula.kind === "atom" && formula.predicate.kind === "state") {
-    const key = markers.get(formula.predicate.name)
-    if (key !== undefined) return { kind: "atom", predicate: { kind: "attribute", name: key } }
-  }
-  if (formula.kind === "and" || formula.kind === "or") return { ...formula, terms: formula.terms.map((term) => markerize(term, markers)) }
-  return formula.kind === "not" ? { ...formula, term: markerize(formula.term, markers) } : formula
-}
-
-const rewriteStates = (tokens: readonly CssToken[], markers: ReadonlyMap<string, string>): readonly CssToken[] => {
-  const output: CssToken[] = []
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!
-    const next = tokens[index + 1]
-    const marker = next?.kind === "ident" ? markers.get(next.value.toLowerCase()) : undefined
-    if (marker !== undefined && marker !== markers.get("hover") && isSymbol(token, ":") && !isSymbol(tokens[index - 1], ":") && !isSymbol(tokens[index + 2], "(")) {
-      output.push(...tokenizeCss(`[${marker}]`, token.line))
-      index += 1
-    } else {
-      output.push(token)
-    }
-  }
-  return output
-}
-
-const remap = (row: StyledRule, markers: ReadonlyMap<string, string>): StyledRule => ({
-  ...row,
-  selectors: row.selectors.map((selector) => ({
-    ...selector,
-    compounds: selector.compounds.map((part) => ({ ...part, formula: markerize(part.formula, markers) })),
-  })),
-})
 
 export class DomStyles {
   readonly sheet: Stylesheets
@@ -62,22 +26,8 @@ export class DomStyles {
     let prefix = "data-screenproof-dom-state-"
     while (occupied.includes(prefix)) prefix += "x"
     this.markers = new Map(["hover", "open", "popover-open", "modal"].map((key) => [key, prefix + key]))
-    const initial = indexStyleRules(this.sheet)
-    const parsed = this.sheet.rules.map((row) => ({
-      ...row,
-      selector: rewriteStates(row.selector, this.markers),
-    }))
-    this.rules = indexStyleRules({ ...this.sheet, rules: parsed }).map((row) => remap(row, this.markers))
-    this.hoverRelevant = initial.some((row) => row.selectors.some((selector) => this.hasState(selector, "hover")))
-  }
-
-  private hasState(selector: Selector, name: string): boolean {
-    const visit = (term: Formula): boolean => {
-      if (term.kind === "atom") return term.predicate.kind === "state" && term.predicate.name === name
-      if (term.kind === "not") return visit(term.term)
-      return (term.kind === "and" || term.kind === "or") && term.terms.some(visit)
-    }
-    return selector.compounds.some((part) => visit(part.formula))
+    this.rules = indexStyleRules(this.sheet, this.markers)
+    this.hoverRelevant = indexStyleRules(this.sheet).some((row) => row.selectors.some((selector) => selectorStates(selector).includes("hover")))
   }
 
   private inlineRules(state: DomSnapshot): readonly StyledRule[] {
@@ -275,13 +225,4 @@ export const displayOf = (styles: DomStyles, state: DomSnapshot, node: DomNode):
     if (displayWords.has(text)) return valueOf(text)
     return multiDisplay.has(text) ? valueOf(text === "inline flow" ? "inline" : text) : unknown(`Unsupported display value '${text}'.`)
   })
-}
-
-export const cssTime = (tokens: readonly CssToken[]): Reading<number> => {
-  const [amount, unit] = trimCss(tokens)
-  if (tokens.length !== 2 || amount?.kind !== "number" || unit?.gap === true || (!isIdent(unit, "s") && !isIdent(unit, "ms"))) {
-    return isSymbol(tokens[1], "(") ? unknown("A CSS time expression needs browser computation.") : invalid
-  }
-  const value = cssExactNumber(amount.value, isIdent(unit, "s") ? 3 : 0)
-  return value === undefined ? unknown("CSS time is outside the exact supported range.") : valueOf(value)
 }

@@ -1,5 +1,6 @@
 import { runAnalyses, emptyAnalysis, type AnalysisInput, type AnalysisReport } from "./analysis"
 import { validateRuleOptions, type ResolvedRulePlan } from "./define"
+import { ruleApplies } from "./project-sources"
 import type { ProjectSnapshot, ScreenproofConfig } from "./types"
 
 /** Schedule grouped analyzers once, including when a config enables a single rule. */
@@ -10,7 +11,7 @@ export const runPlannedAnalyses = async (
   runtime: Partial<AnalysisInput>
 ): Promise<AnalysisReport> => {
   const grouped = plans.filter(
-    ({ rule, severity, options }) => rule.analysis && severity !== "off" && rule.appliesTo(project) && validateRuleOptions(rule.optionsSchema, options).length === 0
+    ({ rule, severity, options }) => rule.analysis && severity !== "off" && ruleApplies(rule, project) && validateRuleOptions(rule.optionsSchema, options).length === 0
   )
   if (grouped.length === 0) return emptyAnalysis()
   const severity = new Map(grouped.map((p) => [p.rule.id, p.severity]))

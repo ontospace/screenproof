@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node, Type } from "typescript"
+import type { FunctionLikeDeclaration, Node, Type } from "../../lang/ts"
 import type { DataflowProgram } from "../ts-dataflow"
 import { asConstant, equalTerms, not, type Origin, type Term, type Terms } from "./terms"
 
@@ -158,15 +158,15 @@ export const addGuard = (state: RenderState, condition: Term): RenderState | und
   return { ...state, guards: [...state.guards, condition] }
 }
 
-export const select = <T>(
+export const select = async <T>(
   state: RenderState,
   condition: Term,
-  yes: (state: RenderState) => readonly Branch<T>[],
-  no: (state: RenderState) => readonly Branch<T>[]
-): Branch<T>[] => {
+  yes: (state: RenderState) => readonly Branch<T>[] | Promise<readonly Branch<T>[]>,
+  no: (state: RenderState) => readonly Branch<T>[] | Promise<readonly Branch<T>[]>
+): Promise<Branch<T>[]> => {
   const positive = addGuard(state, condition)
   const negative = addGuard(state, not(condition))
-  return [...(positive ? yes(positive) : []), ...(negative ? no(negative) : [])]
+  return [...(positive ? await yes(positive) : []), ...(negative ? await no(negative) : [])]
 }
 
 export const writeMember = (state: RenderState, ref: string, name: string, value: Value): RenderState => ({
@@ -187,10 +187,15 @@ export const cap = <T>(ctx: PathBudget, at: Node, branches: Branch<T>[]): Branch
 // Keep the same ordered prefix as cap(input.flatMap(step)). A branch
 // with no successors cannot witness overflow, so stop only after a real
 // extra output, and still report the lost coverage on the entry.
-export const expandPaths = <I, O>(ctx: PathBudget, at: Node, input: readonly I[], step: (value: I) => readonly Branch<O>[]): Branch<O>[] => {
+export const expandPaths = async <I, O>(
+  ctx: PathBudget,
+  at: Node,
+  input: readonly I[],
+  step: (value: I) => readonly Branch<O>[] | Promise<readonly Branch<O>[]>
+): Promise<Branch<O>[]> => {
   const out: Branch<O>[] = []
   for (const item of input) {
-    for (const next of step(item)) {
+    for (const next of await step(item)) {
       out.push(next)
       if (out.length > ctx.maxPaths) return cap(ctx, at, out)
     }

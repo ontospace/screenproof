@@ -12,7 +12,7 @@ export function select(event: Event): Selection | null {
   return null
 }
 `
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "discriminated-identity.ts", resolveImports: false, backend: "native", timeoutMs: 8_000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "discriminated-identity.ts", resolveImports: false, backend: "native", timeoutMs: 8_000 })
 
 describe("reference identity in discriminated unions", () => {
   test("preserves a selected child through a nullable result", async () => {

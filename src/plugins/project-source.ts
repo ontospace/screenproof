@@ -28,7 +28,7 @@ export const verifySources = async (
   else {
     const { codeFiles: projectFiles, missing } = sourceIndex(input)
     for (const location of missing) incomplete(location, "Source unavailable during lowering.")
-    const program = getOrCreateDataflowProgram(ts, projectFiles)
+    const program = await getOrCreateDataflowProgram(ts, projectFiles)
     for (const file of projectFiles) {
       if (input.onlyFiles && !input.onlyFiles.has(file.path)) continue
       if (input.signal?.aborted) {

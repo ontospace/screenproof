@@ -6,7 +6,7 @@ import { corePlugin, runPlugin } from "../src/authoring"
 import type { VerificationReceipt } from "../src/receipt"
 
 const rule = "core/json-runtime"
-const run = (source: string, options = {}, maxStates = 1000) =>
+const run = async (source: string, options = {}, maxStates = 1000) =>
   runPlugin(corePlugin, { "input.ts": source }, { config: { extends: [], rules: { [rule]: ["error", options] }, engines: { maxStates } } })
 
 const example = `declare function answer(): string

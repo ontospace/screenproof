@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { RecordValue, scalar, undef, type Value } from "../storage/values"
 import type { Site } from "./model"
 

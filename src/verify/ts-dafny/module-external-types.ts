@@ -8,31 +8,31 @@ import type { createModuleSymbols } from "./module-symbols"
  * of that export from the same module-resolution directory. Package names can
  * resolve to different packages from separate directories. Source declarations
  * and locally authored type models keep precedence. */
-export const externalTypeModels = (
+export const externalTypeModels = async (
   sources: readonly TsSourceFile[],
   bindings: ImportBindings | undefined,
   symbols: Pick<ReturnType<typeof createModuleSymbols>, "typeImport" | "typeDeclaration">,
   env: TypeEnv
-): ((sf: TsSourceFile, raw: string, scope?: TsNode) => string | undefined) => {
+): Promise<(sf: TsSourceFile, raw: string, scope?: TsNode) => Promise<string | undefined>> => {
   const models = new Map<string, Set<string>>()
-  const identity = (sf: TsSourceFile, raw: string, scope?: TsNode): string | undefined => {
-    if (symbols.typeDeclaration(sf, raw, scope) !== undefined) return undefined
-    const imported = symbols.typeImport(sf, raw, scope)
+  const identity = async (sf: TsSourceFile, raw: string, scope?: TsNode): Promise<string | undefined> => {
+    if ((await symbols.typeDeclaration(sf, raw, scope)) !== undefined) return undefined
+    const imported = await symbols.typeImport(sf, raw, scope)
     if (!imported || imported.packageName.startsWith(".") || imported.packageName.startsWith("/") || bindings?.get(sf.fileName)?.has(imported.packageName)) return undefined
     return JSON.stringify([dirname(resolve(sf.fileName)), imported.packageName, imported.exportName])
   }
   for (const sf of sources) {
     for (const [raw, name] of env.annotationNames?.get(sf) ?? []) {
-      const key = identity(sf, raw)
+      const key = await identity(sf, raw)
       if (key === undefined) continue
       const candidates = models.get(key) ?? new Set<string>()
       candidates.add(name)
       models.set(key, candidates)
     }
   }
-  return (sf, raw, scope) => {
+  return async (sf, raw, scope) => {
     if (!models.size) return undefined
-    const key = identity(sf, raw, scope)
+    const key = await identity(sf, raw, scope)
     const candidates = key === undefined ? undefined : models.get(key)
     return candidates?.size === 1 ? candidates.values().next().value : undefined
   }

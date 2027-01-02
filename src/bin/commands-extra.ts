@@ -57,7 +57,7 @@ export const runFuzzCommand = async (cli: ParsedCli): Promise<number> => {
   }
   const receipt = createReceipt({ target: file, proved: res.proved, findings: res.findings, engine: "native" })
   const exitCode = res.findings.length === 0 ? EXIT_OK : EXIT_FAIL
-  emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs })
+  await emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs })
   return exitCode
 }
 
@@ -90,7 +90,7 @@ export const runCrawlCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   if (probe.status === "skipped-needs-chromium") {
     const strict = isStrict(cli) || cli.strictLayout || cli.engine === "chromium"
     const receipt = createReceipt({ target: url, proved: [], findings: probe.findings })
-    emitReceipt(cli, receipt, strict ? EXIT_USAGE : EXIT_OK, { durationMs: performance.now() - startMs })
+    await emitReceipt(cli, receipt, strict ? EXIT_USAGE : EXIT_OK, { durationMs: performance.now() - startMs })
     return strict ? EXIT_USAGE : EXIT_OK
   }
   if (cli.html !== undefined) {
@@ -105,7 +105,7 @@ export const runCrawlCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   const receipt = createReceipt({ target: url, proved: probe.proved, trustBoundary: probe.trustBoundary, findings: probe.findings, engine: probe.engine })
   const warningCount = probe.findings.filter((f) => f.severity === "warning").length
   const exitCode = exitCodeForReceipt(receipt.passed, receipt.inconclusive, isStrict(cli), signal.aborted, warningCount, cli.maxWarnings)
-  emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs })
+  await emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs })
   return exitCode
 }
 

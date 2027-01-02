@@ -1,3 +1,4 @@
+import { Tokenizer, type Token } from "parse5"
 import { isSelector, type MessagePart, type SelectorPart } from "./message"
 import { PLURAL_CATEGORIES, type I18nLocaleProfile, type PluralCategory } from "./types"
 
@@ -118,50 +119,22 @@ export const comparePlaceholders = (source: readonly MessagePart[], target: read
   return { checked, violations }
 }
 
-const isAsciiLetter = (code: number): boolean => (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-const isHtmlSpace = (char: string | undefined): boolean => char === " " || char === "\t" || char === "\n" || char === "\r" || char === "\f"
-
-const htmlTagEnd = (text: string, begin: number): number => {
-  let quote = ""
-  let state: "tagName" | "attributeName" | "afterName" | "beforeValue" | "unquoted" = "tagName"
-  for (let i = begin; i < text.length; i++) {
-    const char = text[i]!
-    if (quote) {
-      if (char === quote) {
-        quote = ""
-        state = "afterName"
-      }
-      continue
-    }
-    if (char === ">") return i + 1
-    if (state === "tagName" || state === "unquoted") {
-      if (isHtmlSpace(char) || (state === "tagName" && char === "/")) state = "afterName"
-    } else if (state === "beforeValue") {
-      if (isHtmlSpace(char)) continue
-      if (char === '"' || char === "'") quote = char
-      else state = "unquoted"
-    } else if (char === "=") state = "beforeValue"
-    else if (isHtmlSpace(char) || char === "/") state = "afterName"
-    else state = "attributeName"
-  }
-  return -1
-}
-
-/** Inspect the HTML data-state transitions that can emit a tag, declaration or comment token. */
+/** Find the first tag, declaration or comment that an HTML parser reads in the text. */
 const htmlViolation = (text: string): Violation | undefined => {
-  for (let i = text.indexOf("<"); i >= 0; i = text.indexOf("<", i + 1)) {
-    const next = text[i + 1]
-    const endTag = next === "/" ? text[i + 2] : undefined
-    const bogusEndTag = endTag !== undefined && endTag !== ">" && !isAsciiLetter(endTag.charCodeAt(0))
-    if (next === "!" || next === "?" || bogusEndTag) {
-      return { message: "Contains raw HTML markup.", detail: { offset: i, token: text.slice(i, i + 10) } }
-    }
-    const name = next === "/" ? i + 2 : i + 1
-    if (!isAsciiLetter(text.charCodeAt(name))) continue
-    const end = htmlTagEnd(text, name)
-    if (end >= 0) return { message: "Contains a raw HTML tag.", detail: { offset: i, token: text.slice(i, end) } }
+  let first: Violation | undefined
+  const report = (message: string, { location }: Token.TagToken | Token.CommentToken | Token.DoctypeToken, length?: number): void => {
+    if (first !== undefined || location === null) return
+    const offset = location.startOffset
+    first = { message, detail: { offset, token: text.slice(offset, length === undefined ? location.endOffset : offset + length) } }
   }
-  return undefined
+  const tag = (token: Token.TagToken): void => report("Contains a raw HTML tag.", token)
+  const markup = (token: Token.CommentToken | Token.DoctypeToken): void => report("Contains raw HTML markup.", token, 10)
+  const skip = (): void => undefined
+  new Tokenizer(
+    { sourceCodeLocationInfo: true },
+    { onStartTag: tag, onEndTag: tag, onComment: markup, onDoctype: markup, onEof: skip, onCharacter: skip, onNullCharacter: skip, onWhitespaceCharacter: skip }
+  ).write(text, true)
+  return first
 }
 
 const PARAGRAPH_BREAKS = new Set([0x000a, 0x000d, 0x001c, 0x001d, 0x001e, 0x0085, 0x2029])

@@ -43,8 +43,8 @@ export interface AngularExtractionResult {
 /** Fast candidate detection. Extraction resolves Angular imports by symbol. */
 export const hasAngularImportCue = (code: string): boolean => code.includes("@angular/core") || code.includes("@angular/")
 
-const extractEffectObligations = (program: ReactiveProgram, sf: TsSourceFile, file: string): readonly AngularObligation[] =>
-  analyzeReactiveCycles(program).map((site) => {
+const extractEffectObligations = async (program: ReactiveProgram, sf: TsSourceFile, file: string): Promise<readonly AngularObligation[]> =>
+  (await analyzeReactiveCycles(program)).map((site) => {
     const ob: AngularObligation = {
       ruleId: "angular/effect-signal-cycle",
       kind: "effect",
@@ -77,8 +77,8 @@ const extractComputedObligations = (program: ReactiveProgram, sf: TsSourceFile, 
       return ob
     })
 
-const extractOnPushObligations = (program: ReactiveProgram, sf: TsSourceFile, file: string): readonly AngularObligation[] =>
-  referenceCheckSites(program).map(({ node, subject, check }) => {
+const extractOnPushObligations = async (program: ReactiveProgram, sf: TsSourceFile, file: string): Promise<readonly AngularObligation[]> =>
+  (await referenceCheckSites(program)).map(({ node, subject, check }) => {
     const preview = previewReactiveCheck(check)
     const ob: AngularObligation = {
       ruleId: "angular/onpush-inplace-mutation-bailout",
@@ -94,17 +94,17 @@ const extractOnPushObligations = (program: ReactiveProgram, sf: TsSourceFile, fi
   })
 
 /** Extract formal Angular Signals, OnPush, and RxJS obligations from a parsed TypeScript/JS source file. */
-export const extractAngularObligationsFromAst = (ts: TsModule, sf: TsSourceFile, filePath: string): AngularExtractionResult => {
+export const extractAngularObligationsFromAst = async (ts: TsModule, sf: TsSourceFile, filePath: string): Promise<AngularExtractionResult> => {
   if (!hasAngularImportCue(sf.text)) return { hasAngularImport: false, obligations: [] }
-  const program = lowerReactiveProgram(ts, sf, "angular")
+  const program = await lowerReactiveProgram(ts, sf, "angular")
   return {
     hasAngularImport: true,
     obligations: [
-      ...extractAngularSubscriptions(program, sf, filePath),
+      ...(await extractAngularSubscriptions(program, sf, filePath)),
       ...extractComputedObligations(program, sf, filePath),
-      ...extractEffectObligations(program, sf, filePath),
-      ...extractOnPushObligations(program, sf, filePath),
-      ...angularFlattenChecks(program, sf, filePath),
+      ...(await extractEffectObligations(program, sf, filePath)),
+      ...(await extractOnPushObligations(program, sf, filePath)),
+      ...(await angularFlattenChecks(program, sf, filePath)),
     ],
   }
 }

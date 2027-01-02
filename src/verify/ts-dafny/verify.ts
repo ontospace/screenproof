@@ -1,3 +1,5 @@
+import { CompilerLostError, syntaxErrorsOf } from "../../lang/ts"
+import { filterAsync } from "../../lang/ts/async"
 import { verifyFloatBatches, verifyGuardedIntegers } from "./guarded-integers"
 import { proveArrayCoverage } from "./slot-domain"
 import { observesMaterializedSlots } from "./slot-materialization"
@@ -38,16 +40,16 @@ const makeEmptyResult = (
 })
 
 const syntaxFindings = (ts: TsModule, source: TsSourceFile): readonly ContractFinding[] => {
-  const diagnostics = (source as TsSourceFile & { readonly parseDiagnostics?: readonly import("typescript").DiagnosticWithLocation[] }).parseDiagnostics ?? []
+  const diagnostics = syntaxErrorsOf(source)
   return diagnostics.map((diagnostic) => {
-    const { line, character } = source.getLineAndCharacterOfPosition(diagnostic.start)
+    const { line, character } = source.getLineAndCharacterOfPosition(diagnostic.pos)
     return {
       ruleId: "ts/contract-error",
       severity: "error",
       filePath: source.fileName,
       line: line + 1,
       column: character + 1,
-      message: `TypeScript syntax error. ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`,
+      message: `TypeScript syntax error. ${diagnostic.text}`,
     }
   })
 }
@@ -55,11 +57,20 @@ const syntaxFindings = (ts: TsModule, source: TsSourceFile): readonly ContractFi
 /** Compile and verify a single TypeScript module's contracts against Bayleaf in one batched call. */
 export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerifyOptions = {}): Promise<TsDafnyVerifyResult> => {
   const startedAt = Date.now()
+  try {
+    return await verifyModule(code, opts, startedAt)
+  } catch (error) {
+    if (!(error instanceof CompilerLostError)) throw error
+    return makeEmptyResult(opts.filePath ?? "module.ts", "unavailable", startedAt, error.message)
+  }
+}
+
+const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt: number): Promise<TsDafnyVerifyResult> => {
   const filePath = opts.filePath ?? "module.ts"
   const ts = await loadTypeScript(opts.ts)
   if (ts === undefined) return makeEmptyResult(filePath, "unavailable", startedAt, "typescript peer dependency is unavailable")
 
-  const unit = resolveCrossModuleUnit({
+  const unit = await resolveCrossModuleUnit({
     ts,
     entryPath: filePath,
     entryCode: code,
@@ -70,7 +81,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   })
   const syntaxErrors = [unit.entry, ...unit.dependencies].flatMap((source) => syntaxFindings(ts, source))
   if (syntaxErrors.length > 0) return makeEmptyResult(filePath, "error", startedAt, syntaxErrors[0]!.message, { findings: syntaxErrors })
-  const mod = lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings)
+  const mod = await lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings)
 
   const assumeErrors = mod.findings.filter((f) => f.ruleId === "ts/contract-assume-forbidden")
   if (assumeErrors.length > 0) {
@@ -86,7 +97,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
     return makeEmptyResult(filePath, "skipped", startedAt, "no contract-bearing functions found", {
       findings: mod.findings,
       trustBoundary: sanitizeTrustNotes(mod.trustNotes),
-      dfySource: emitTsModuleDafny(mod, { treeShake: true }).dfySource,
+      dfySource: (await emitTsModuleDafny(mod, { treeShake: true })).dfySource,
     })
   }
 
@@ -108,7 +119,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   // heap edits with an explicit undefined constructor at every index.
   // No speculative density requirement enters this proof.
   const sparse = plan.some(({ notes }) => notes.some((n) => n.check === "array-presence"))
-    ? lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings, true, observesMaterializedSlots(mod))
+    ? await lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings, true, observesMaterializedSlots(mod))
     : undefined
   const sparseOrder = sparse && createOrderCompiler(sparse)
   const sparseIeee = sparse && createOrderCompiler(sparse, true)
@@ -141,7 +152,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
     // value can refute a clause before encoding a recursive array fold.
     // A successful invocation still needs the full proof below.
     if (returnsArray && !iterative && fn.params.length === 0 && !opts.signal?.aborted && notes.every((n) => n.kind === "float-semantics")) {
-      const failure = replaySourceFailure(mod, fn, true)
+      const failure = await replaySourceFailure(mod, fn, true)
       if (failure) {
         sourceFailures.push(failure)
         loweredOrders.add(fn.dafnyName)
@@ -153,12 +164,12 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
       // An inductive order/heap proof quantifies every index, including
       // missing slots. Prefer it over bit-blasting a Float64 loop index
       // only when every pending obligation has a typed translation.
-      const queueHeap = () => {
+      const queueHeap = async () => {
         const candidate = sparse.functions.find((f) => f.dafnyName === fn.dafnyName && f.hasContracts)
         const pending = candidate ? collectTransitiveTrustNotes(sparse, [candidate]) : []
         if (candidate && !sparse.findings.length && pending.every((n) => n.kind === "utf16-index" || (n.kind === "float-semantics" && !n.check))) {
-          const expanded = sparseOrder.lower(candidate)
-          const floating = !expanded && (pending.length || sparseOrder.needsNumberModel(candidate)) ? sparseIeee?.lower(candidate) : undefined
+          const expanded = await sparseOrder.lower(candidate)
+          const floating = !expanded && (pending.length || sparseOrder.needsNumberModel(candidate)) ? await sparseIeee?.lower(candidate) : undefined
           if (expanded || floating || (!pending.length && !sparseOrder.needsNumberModel(candidate))) {
             loweredOrders.add(fn.dafnyName)
             if (expanded) sparseOrdered.push(expanded)
@@ -174,12 +185,12 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
         // A scalar probe cannot certify the returned heap. Check reads
         // and direct results first. Keep loop postconditions with their
         // invariants in the inductive proof.
-        const failure = !opts.signal?.aborted && replaySourceFailure(mod, fn, returnsArray && !iterative)
+        const failure = !opts.signal?.aborted && (await replaySourceFailure(mod, fn, returnsArray && !iterative))
         if (failure) {
           // An identity comparison observes both the contents and the
           // returned allocation. Check the aliasing VC and keep the replay
           // as a fallback when Bayleaf cannot reconstruct a witness.
-          if (returnsArray && fn.resultIdentity && queueHeap()) {
+          if (returnsArray && fn.resultIdentity && (await queueHeap())) {
             identityFailures.set(rootId(fn), failure)
             continue
           }
@@ -188,7 +199,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
           slotProbed.add(fn.dafnyName)
           continue
         }
-        if (queueHeap()) continue
+        if (await queueHeap()) continue
       }
       const heapResult = fn.resultIdentity !== undefined || !!fn.postStateOutputs?.length || returnsArray
       // Expanding a chain of heap-mutating calls in the scalar probe
@@ -196,8 +207,8 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
       // Keep the precise FP witness path first on any concrete violation.
       let observed: ContractFinding | undefined
       if (fn.returnType.kind === "named" && fn.postStateOutputs?.length && fn.expandedCalls?.length && !opts.signal?.aborted) {
-        observed = replaySourceFailure(mod, fn, true)
-        if (!observed && queueHeap()) {
+        observed = await replaySourceFailure(mod, fn, true)
+        if (!observed && (await queueHeap())) {
           deferredProbes.push(fn)
           continue
         }
@@ -218,24 +229,24 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
         continue
       }
       if (probe) slotMisses.set(fn.dafnyName, probe)
-      if (queueHeap()) continue
+      if (await queueHeap()) continue
     }
     const needsTypedDomain = (n: (typeof notes)[number]) => n.kind === "utf16-index" || n.kind === "mixed-numeric"
     const indexOnly =
       !notes.some((note) => note.check === "array-presence") && notes.some(needsTypedDomain) && notes.every((n) => needsTypedDomain(n) || n.kind === "float-semantics")
     if (notes.length && !indexOnly) continue
-    const ordered = order.lower(fn)
+    const ordered = await order.lower(fn)
     if (ordered) {
       orderedFns.push(ordered)
       loweredOrders.add(fn.dafnyName)
     } else if (indexOnly) {
-      const failure = notes.some((n) => n.kind === "utf16-index") ? replaySourceFailure(mod, fn) : undefined
+      const failure = notes.some((n) => n.kind === "utf16-index") ? await replaySourceFailure(mod, fn) : undefined
       if (failure) {
         sourceFailures.push(failure)
         loweredOrders.add(fn.dafnyName)
         continue
       }
-      const compiled = ieee.lower(fn)
+      const compiled = await ieee.lower(fn)
       if (compiled) {
         ieeeFns.push(compiled)
         loweredOrders.add(fn.dafnyName)
@@ -266,14 +277,14 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   for (const name of guarded.accepted) loweredOrders.add(name)
   const floatFns = candidates.filter(({ fn }) => !guarded.accepted.has(fn.dafnyName)).map(({ fn }) => fn)
   const attempts = [...slotAttempts, ...(await probeFloat64Contracts(floatFns, probeOptions))]
-  const fp = attempts.filter((attempt) => {
+  const fp = await filterAsync(attempts, async (attempt) => {
     if (attempt.verdict !== "inconclusive" || opts.signal?.aborted) return true
     const fn = floatFns.find((candidate) => rootId(candidate) === rootId(attempt))
     if (!fn || plan.some((entry) => entry.fn === fn && entry.notes.some((note) => note.check === "array-presence"))) return true
-    const ordered = order.lower(fn)
+    const ordered = await order.lower(fn)
     if (ordered) orderedFns.push(ordered)
     else {
-      const compiled = ieee.lower(fn)
+      const compiled = await ieee.lower(fn)
       if (!compiled) return true
       ieeeFns.push(compiled)
     }
@@ -442,7 +453,7 @@ export const verifyTsFilesWithBayleaf = async (
   const cache = opts.cache ?? createVcCache()
   return runPool(
     files,
-    (f, _idx, signal) =>
+    async (f, _idx, signal) =>
       verifyTsModuleWithBayleaf(f.code, {
         ...opts,
         filePath: f.filePath,

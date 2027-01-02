@@ -2,8 +2,8 @@
 import type { AsyncBoundaryBranchSpec, AsyncBoundaryOp, CleanupBranchSpec, CleanupOp, PurityBranchSpec, PurityOp } from "../../verify/symbolic-reactive"
 import type { SvelteObligation } from "./extract"
 
-type TS = typeof import("typescript")
-type N = import("typescript").Node
+type TS = typeof import("../../lang/ts")
+type N = import("../../lang/ts").Node
 
 export interface SvelteCheckUnit {
   readonly file: string
@@ -11,7 +11,7 @@ export interface SvelteCheckUnit {
   readonly stateVars: ReadonlySet<string>
   readonly rawStateVars: ReadonlySet<string>
   readonly getLine: (node: N) => number
-  readonly isFn: (ts: TS, node: N) => node is import("typescript").FunctionLikeDeclarationBase
+  readonly isFn: (ts: TS, node: N) => node is import("../../lang/ts").FunctionLikeDeclarationBase
   readonly writeOrMutTarget: (ts: TS, node: N, vars: ReadonlySet<string>) => string | undefined
   readonly inPlaceTarget: (ts: TS, node: N, vars: ReadonlySet<string>) => string | undefined
   readonly pushOb: (unit: Omit<SvelteObligation, "id">) => void
@@ -21,13 +21,13 @@ const isPropAccessName = (ts: TS, node: N): boolean => ts.isPropertyAccessExpres
 const isPropKeyName = (ts: TS, node: N): boolean => ts.isPropertyAssignment(node.parent) && node.parent.name === node
 const isMemberOrPropName = (ts: TS, node: N): boolean => isPropAccessName(ts, node) || isPropKeyName(ts, node)
 const isVarOrParamName = (ts: TS, node: N): boolean => (ts.isVariableDeclaration(node.parent) || ts.isParameter(node.parent)) && node.parent.name === node
-const isBindingName = (ts: TS, node: N): boolean => ts.isBindingElement(node.parent) && (node.parent.name === node || node.parent.propertyName === node)
+const isBindingName = (ts: TS, node: N): boolean => ts.isBindingElement(node.parent) && (node.parent.name! === node || node.parent.propertyName === node)
 
 /** Return true when an identifier is a property name or declaration name rather than a variable read. */
 export const isNonReadIdentPosition = (ts: TS, node: N): boolean => isMemberOrPropName(ts, node) || isVarOrParamName(ts, node) || isBindingName(ts, node)
 
 /** Return true when a node is an identifier in a variable-read position. */
-export const isReadIdent = (ts: TS, node: N): node is import("typescript").Identifier => ts.isIdentifier(node) && !isNonReadIdentPosition(ts, node)
+export const isReadIdent = (ts: TS, node: N): node is import("../../lang/ts").Identifier => ts.isIdentifier(node) && !isNonReadIdentPosition(ts, node)
 
 const collectDerivedWrites = (unit: SvelteCheckUnit, body: N): { readonly name: string; readonly line: number }[] => {
   const writes: { readonly name: string; readonly line: number }[] = []
@@ -90,7 +90,7 @@ const collectDerivedBranches = (unit: SvelteCheckUnit, body: N): readonly Purity
 
 const reportDerivedWrites = (
   unit: SvelteCheckUnit,
-  call: import("typescript").CallExpression,
+  call: import("../../lang/ts").CallExpression,
   writes: readonly { readonly name: string; readonly line: number }[],
   branches: readonly PurityBranchSpec[]
 ): void => {
@@ -118,14 +118,14 @@ const reportDerivedWrites = (
 }
 
 /** Check `$derived.by(...)` callback for impure `$state` mutations. */
-export const checkSvelteDerivedCall = (unit: SvelteCheckUnit, call: import("typescript").CallExpression): void => {
+export const checkSvelteDerivedCall = (unit: SvelteCheckUnit, call: import("../../lang/ts").CallExpression): void => {
   const arg = call.arguments[0]
   if (arg !== undefined && unit.isFn(unit.ts, arg) && arg.body !== undefined) {
     reportDerivedWrites(unit, call, collectDerivedWrites(unit, arg.body), collectDerivedBranches(unit, arg.body))
   }
 }
 
-const isRawEqAssign = (ts: TS, node: N, rawVars: ReadonlySet<string>): node is import("typescript").BinaryExpression & { left: import("typescript").Identifier } =>
+const isRawEqAssign = (ts: TS, node: N, rawVars: ReadonlySet<string>): node is import("../../lang/ts").BinaryExpression & { left: import("../../lang/ts").Identifier } =>
   ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left) && rawVars.has(node.left.text)
 
 const isFreshReassign = (ts: TS, node: N, rawVars: ReadonlySet<string>): string | undefined => {

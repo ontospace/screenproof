@@ -5,9 +5,9 @@ import { SYNTHETIC_LIB_PATH } from "../ts-dataflow/lib-source"
 import type { ImportBindings } from "./cross-module"
 import { createModuleSymbols, type CheckerIndex } from "./module-symbols"
 
-type Identifier = import("typescript").Identifier
-type Symbol = import("typescript").Symbol
-type Declaration = import("typescript").VariableDeclaration
+type Identifier = import("../../lang/ts").Identifier
+type Symbol = import("../../lang/ts").Symbol
+type Declaration = import("../../lang/ts").VariableDeclaration
 export interface IntrinsicRef {
   readonly owner: string
   readonly member?: string
@@ -38,10 +38,10 @@ const namedMember = (base: IntrinsicRef | undefined, name: string): IntrinsicRef
 
 export const createIntrinsicResolver = (ts: TsModule, entry: TsSourceFile, extra: readonly TsSourceFile[], bindings?: ImportBindings) => {
   let indexed: CheckerIndex | undefined
-  const ast = (): NonNullable<typeof indexed> => {
+  const ast = async (): Promise<NonNullable<typeof indexed>> => {
     if (indexed !== undefined) return indexed
     const sources = [entry, ...extra]
-    const program = createDataflowProgram(
+    const program = await createDataflowProgram(
       ts,
       sources.map((source) => {
         const imports = bindings?.get(source.fileName)
@@ -69,20 +69,22 @@ export const createIntrinsicResolver = (ts: TsModule, entry: TsSourceFile, extra
     return indexed
   }
 
-  const copiedIdentifier = (identifier: Identifier): TsNode | undefined => {
+  const copiedIdentifier = async (identifier: Identifier): Promise<TsNode | undefined> => {
     const sf = identifier.getSourceFile()
-    return ast().nodes.get(sf.fileName)?.get(identifier.getStart(sf))
+    return (await ast()).nodes.get(sf.fileName)?.get(identifier.getStart(sf))
   }
 
-  const visibleIdentifier = (identifier: Identifier): Symbol | undefined => {
-    const copy = copiedIdentifier(identifier)
-    return copy !== undefined ? ast().program.symbolOf(copy) : undefined
+  const visibleIdentifier = async (identifier: Identifier): Promise<Symbol | undefined> => {
+    const copy = await copiedIdentifier(identifier)
+    return copy !== undefined ? await (await ast()).program.symbolOf(copy) : undefined
   }
 
-  const sourceBinding = (identifier: Identifier): Symbol | undefined => {
-    const copy = copiedIdentifier(identifier)
+  const sourceBinding = async (identifier: Identifier): Promise<Symbol | undefined> => {
+    const copy = await copiedIdentifier(identifier)
     if (copy === undefined) return undefined
-    return ts.isShorthandPropertyAssignment(copy.parent) ? ast().program.checker.getShorthandAssignmentValueSymbol(copy.parent) : ast().program.symbolOf(copy)
+    return ts.isShorthandPropertyAssignment(copy.parent)
+      ? await (await ast()).program.checker.getShorthandAssignmentValueSymbol(copy.parent)
+      : await (await ast()).program.symbolOf(copy)
   }
 
   const isConst = (decl: Declaration): boolean => ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0
@@ -91,51 +93,51 @@ export const createIntrinsicResolver = (ts: TsModule, entry: TsSourceFile, extra
     (ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)) ||
     decl.getEnd() <= use.getStart()
 
-  const resolveSymbol = (name: string, symbol: Symbol | undefined, use: TsNode, seen: ReadonlySet<Symbol>): IntrinsicRef | undefined => {
+  const resolveSymbol = async (name: string, symbol: Symbol | undefined, use: TsNode, seen: ReadonlySet<Symbol>): Promise<IntrinsicRef | undefined> => {
     if ((symbol?.declarations ?? []).every((decl) => decl.getSourceFile().fileName === SYNTHETIC_LIB_PATH)) return GLOBALS.has(name) ? { owner: name } : undefined
     if (symbol === undefined || seen.has(symbol)) return undefined
     const decl = symbol.valueDeclaration ?? symbol.declarations?.[0]
     if (decl === undefined) return undefined
     const stack = new Set([...seen, symbol])
-    if (ts.isVariableDeclaration(decl) && isConst(decl) && isInitialized(decl, use) && decl.initializer !== undefined) return resolve(decl.initializer, stack)
+    if (ts.isVariableDeclaration(decl) && isConst(decl) && isInitialized(decl, use) && decl.initializer !== undefined) return await resolve(decl.initializer, stack)
     if (ts.isBindingElement(decl) && decl.initializer === undefined && decl.dotDotDotToken === undefined && ts.isObjectBindingPattern(decl.parent)) {
       const variable = decl.parent.parent
       if (!ts.isVariableDeclaration(variable) || !isConst(variable) || !isInitialized(variable, use) || variable.initializer === undefined) return undefined
-      const property = decl.propertyName ?? decl.name
-      if (ts.isIdentifier(property) || ts.isStringLiteral(property)) return namedMember(resolve(variable.initializer, stack), property.text)
+      const property = decl.propertyName ?? decl.name!
+      if (ts.isIdentifier(property) || ts.isStringLiteral(property)) return namedMember(await resolve(variable.initializer, stack), property.text)
     }
     return undefined
   }
 
-  const resolve = (expression: TsExpression, seen: ReadonlySet<Symbol> = new Set()): IntrinsicRef | undefined => {
+  const resolve = async (expression: TsExpression, seen: ReadonlySet<Symbol> = new Set()): Promise<IntrinsicRef | undefined> => {
     const node = unwrapExpr(ts, expression)
-    if (ts.isIdentifier(node)) return resolveSymbol(node.text, visibleIdentifier(node), node, seen)
-    if (ts.isPropertyAccessExpression(node)) return namedMember(resolve(node.expression, seen), node.name.text)
-    if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression)) return namedMember(resolve(node.expression, seen), node.argumentExpression.text)
+    if (ts.isIdentifier(node)) return await resolveSymbol(node.text, await visibleIdentifier(node), node, seen)
+    if (ts.isPropertyAccessExpression(node)) return namedMember(await resolve(node.expression, seen), node.name.text)
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression)) return namedMember(await resolve(node.expression, seen), node.argumentExpression.text)
     return undefined
   }
 
-  const resolveContract = (scope: TsNode, name: string, member?: string): IntrinsicRef | undefined => {
+  const resolveContract = async (scope: TsNode, name: string, member?: string): Promise<IntrinsicRef | undefined> => {
     const key = -1 - scope.getStart()
-    const site = ast().nodes.get(scope.getSourceFile().fileName)?.get(key)
+    const site = (await ast()).nodes.get(scope.getSourceFile().fileName)?.get(key)
     if (site === undefined) return undefined
-    const symbol = ast().program.checker.resolveName(name, site, ts.SymbolFlags.Value, false)
-    const ref = resolveSymbol(name, symbol, site, new Set())
+    const symbol = await (await ast()).program.checker.resolveName(name, site, ts.SymbolFlags.Value, false)
+    const ref = await resolveSymbol(name, symbol, site, new Set())
     return member === undefined ? ref : namedMember(ref, member)
   }
 
-  const isAliasDeclaration = (decl: Declaration): boolean => {
+  const isAliasDeclaration = async (decl: Declaration): Promise<boolean> => {
     if (!isConst(decl) || decl.initializer === undefined) return false
-    const init = resolve(decl.initializer)
+    const init = await resolve(decl.initializer)
     if (init === undefined || !isIntrinsicObjectOrMethod(init)) return false
     if (ts.isIdentifier(decl.name)) return true
     if (!ts.isObjectBindingPattern(decl.name) || init.member !== undefined) return false
     return decl.name.elements.every((el) => {
-      const property = el.propertyName ?? el.name
+      const property = el.propertyName ?? el.name!
       return (
         el.initializer === undefined &&
         el.dotDotDotToken === undefined &&
-        ts.isIdentifier(el.name) &&
+        ts.isIdentifier(el.name!) &&
         (ts.isIdentifier(property) || ts.isStringLiteral(property)) &&
         isIntrinsicObjectOrMethod({ owner: init.owner, member: property.text })
       )

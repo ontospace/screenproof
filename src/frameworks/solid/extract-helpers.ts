@@ -73,10 +73,10 @@ export type ExtractCtx = {
   readonly edges: EffectEdgeInfo[]
   counter: number
 }
-export type FnLike = import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
-export type CallExpr = import("typescript").CallExpression
-type VariableDeclaration = import("typescript").VariableDeclaration
-type ImportClause = import("typescript").ImportClause
+export type FnLike = import("../../lang/ts").FunctionDeclaration | import("../../lang/ts").ArrowFunction | import("../../lang/ts").FunctionExpression
+export type CallExpr = import("../../lang/ts").CallExpression
+type VariableDeclaration = import("../../lang/ts").VariableDeclaration
+type ImportClause = import("../../lang/ts").ImportClause
 
 export const SOLID_CUE_SUBSTRINGS: readonly string[] = ["solid-js", "@solidjs/"]
 const EFFECT_NAMES = new Set(["createEffect", "createRenderEffect", "createComputed"])
@@ -224,7 +224,7 @@ export const collectSolidAsyncBranches = (
   return out
 }
 
-const addSpecifier = (el: import("typescript").ImportSpecifier, buckets: AliasBuckets): void => {
+const addSpecifier = (el: import("../../lang/ts").ImportSpecifier, buckets: AliasBuckets): void => {
   const imported = el.propertyName?.text ?? el.name.text
   if (imported in HOOK_CANON) buckets[imported as SolidHook].add(el.name.text)
   if (EFFECT_NAMES.has(imported)) buckets.createEffect.add(el.name.text)
@@ -235,7 +235,7 @@ const collectImportClause = (ts: TsModule, clause: ImportClause, buckets: AliasB
   if (ts.isNamespaceImport(bindings)) buckets.namespaces.add(bindings.name.text)
   else bindings.elements.forEach((el) => addSpecifier(el, buckets))
 }
-const solidImportOf = (ts: TsModule, st: TsNode): import("typescript").ImportDeclaration | undefined =>
+const solidImportOf = (ts: TsModule, st: TsNode): import("../../lang/ts").ImportDeclaration | undefined =>
   ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && isSolidSpec(st.moduleSpecifier.text) ? st : undefined
 
 export const collectSolidImports = (ts: TsModule, sf: TsSourceFile): { readonly aliases: AliasBuckets; readonly imports: readonly string[] } => {
@@ -244,7 +244,7 @@ export const collectSolidImports = (ts: TsModule, sf: TsSourceFile): { readonly 
   matched.forEach((st) => {
     if (st.importClause !== undefined) collectImportClause(ts, st.importClause, aliases)
   })
-  return { aliases, imports: matched.map((st) => (st.moduleSpecifier as import("typescript").StringLiteral).text) }
+  return { aliases, imports: matched.map((st) => (st.moduleSpecifier as import("../../lang/ts").StringLiteral).text) }
 }
 
 const isNsCall = (ts: TsModule, u: TsExpression, ns: ReadonlySet<string>, canon: ReadonlySet<string>): boolean =>
@@ -254,8 +254,8 @@ export const isSolidHook = (ctx: ExtractCtx, e: TsExpression, hook: SolidHook): 
   return ctx.ts.isIdentifier(u) ? ctx.aliases[hook].has(u.text) : isNsCall(ctx.ts, u, ctx.aliases.namespaces, HOOK_CANON[hook])
 }
 
-const identOfBinding = (ts: TsModule, el: import("typescript").ArrayBindingElement | undefined): string | undefined =>
-  el !== undefined && ts.isBindingElement(el) && ts.isIdentifier(el.name) ? el.name.text : undefined
+const identOfBinding = (ts: TsModule, el: import("../../lang/ts").ArrayBindingElement | undefined): string | undefined =>
+  el !== undefined && ts.isBindingElement(el) && ts.isIdentifier(el.name!) ? el.name!.text : undefined
 const isSignalDecl = (ctx: ExtractCtx, decl: VariableDeclaration): boolean => {
   if (decl.initializer === undefined) return false
   const init = unwrapExpr(ctx.ts, decl.initializer)

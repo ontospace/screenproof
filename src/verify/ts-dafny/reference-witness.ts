@@ -9,12 +9,12 @@ import type { IrExpr, IrField, IrFunction, IrModule, IrStmt, IrType } from "./ty
 
 /** Construct the actual payload and shadow arguments of one realizable heap.
  * The emitted witness must discharge every lowered requirement of the root. */
-export const referenceWitness = (mod: IrModule, fn: IrFunction, name: string): IrModule | undefined => {
+export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: string): Promise<IrModule | undefined> => {
   const source = mod.sourceFunctions?.get(fn.dafnyName)
   if (!source || fn.typeParams.length || source.params.length >= fn.params.length) return undefined
-  let values = sourceWitness(mod, fn)
+  let values = await sourceWitness(mod, fn)
   if (!values) {
-    for (const candidate of replayInputs(mod, source)) {
+    for (const candidate of await replayInputs(mod, source)) {
       values = candidate
       break
     }

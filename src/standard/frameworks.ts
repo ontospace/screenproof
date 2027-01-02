@@ -22,7 +22,7 @@ export const asAnalysisPlugin = (plugin: FrameworkPlugin) =>
       ...(plugin.phase === "extract" && (plugin.id === "expo" || plugin.kernels.length === 0) ? { extractedRoutes: (await routesOf(ctx)).entries } : {}),
     }
     const enriched = withFrameworkParseAst(input, ts)
-    if (!plugin.cue(enriched)) return
+    if (!(await plugin.cue(enriched))) return
     const report = await runFramework(plugin, enriched)
     ctx.findings.push(...report.findings)
     ctx.proved.push(...report.proved)

@@ -114,7 +114,7 @@ export const emptyWorkerOutput = (kind: ShardWorkerInput["kind"]): ShardWorkerOu
 const runWorkerExtract = async (
   project: ProjectSnapshot,
   input: ShardWorkerInput,
-  astCache: Map<string, import("typescript").SourceFile>,
+  astCache: Map<string, import("../lang/ts").SourceFile>,
   vcCache: ReturnType<typeof createVcCache> | undefined,
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<WorkerExtractPayload> => {
@@ -146,7 +146,7 @@ const runWorkerFuzz = (project: ProjectSnapshot, input: ShardWorkerInput, onlyFi
 const runDeepDedicated = async (
   project: ProjectSnapshot,
   input: ShardWorkerInput,
-  astCache: Map<string, import("typescript").SourceFile>,
+  astCache: Map<string, import("../lang/ts").SourceFile>,
   vcCache: ReturnType<typeof createVcCache> | undefined,
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<ShardWorkerOutput> => {
@@ -173,7 +173,7 @@ const runDeepDedicated = async (
 const runExtractDedicated = async (
   project: ProjectSnapshot,
   input: ShardWorkerInput,
-  astCache: Map<string, import("typescript").SourceFile>,
+  astCache: Map<string, import("../lang/ts").SourceFile>,
   vcCache: ReturnType<typeof createVcCache> | undefined,
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<ShardWorkerOutput> => {
@@ -185,7 +185,7 @@ const runExtractDedicated = async (
 const runFuzzDedicated = async (
   project: ProjectSnapshot,
   input: ShardWorkerInput,
-  _astCache: Map<string, import("typescript").SourceFile>,
+  _astCache: Map<string, import("../lang/ts").SourceFile>,
   _vcCache: ReturnType<typeof createVcCache> | undefined,
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<ShardWorkerOutput> => ({
@@ -200,10 +200,10 @@ const DEDICATED_HANDLERS: Partial<Record<ShardWorkerInput["kind"], typeof runDee
   fuzz: runFuzzDedicated,
 }
 
-const runDedicatedJob = (
+const runDedicatedJob = async (
   project: ProjectSnapshot,
   input: ShardWorkerInput,
-  astCache: Map<string, import("typescript").SourceFile>,
+  astCache: Map<string, import("../lang/ts").SourceFile>,
   vcCache: ReturnType<typeof createVcCache> | undefined,
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<ShardWorkerOutput | undefined> => {
@@ -213,7 +213,7 @@ const runDedicatedJob = (
 
 const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
   const project = makeSnapshot(input)
-  const astCache = new Map<string, import("typescript").SourceFile>()
+  const astCache = new Map<string, import("../lang/ts").SourceFile>()
   const vcCache = input.cacheDir !== undefined ? createVcCache({ diskDir: input.cacheDir }) : undefined
   const onlyFiles = input.onlyFiles !== undefined ? new Set(input.onlyFiles) : undefined
 

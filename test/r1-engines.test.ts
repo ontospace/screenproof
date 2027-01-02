@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -155,7 +156,7 @@ describe("R1 engine accuracy fixes", () => {
         "  return res.send(await upstream.text())",
         "})",
       ].join("\n")
-      const sf = ts!.createSourceFile("ssrf.ts", trick, ts!.ScriptTarget.ES2024, true, ts!.ScriptKind.TS)
+      const sf = await parseSource("ssrf.ts", trick)
       const obs = await extractHttpGuardObligations(ts!, sf, "ssrf.ts", { timeoutMs: 4000 })
       expect(obs.some((o) => o.ruleId === "http/ssrf-url-bypass" && !o.safe)).toBe(true)
     }
@@ -245,7 +246,7 @@ describe("R1 engine accuracy fixes", () => {
       .split(delimiter)
       .filter((dir) => dir.length > 0 && !existsSync(join(dir, "bayleaf")))
       .join(delimiter)
-    const res = spawnSync(process.execPath, [SRC_CLI, "check", join(EXAMPLES, "exact"), "--json", "--no-cache"], {
+    const res = spawnSync(process.execPath, [SRC_CLI, "check", join(EXAMPLES, "machines"), "--json", "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
       timeout: 25_000,

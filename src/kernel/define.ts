@@ -1,5 +1,7 @@
+import picomatch from "picomatch"
 import { isCatalogRuleInPresets } from "./presets"
 // Declarative plugin, rule, config, preset builders and zero-dep option validation.
+import { inheritLanguages } from "./project-sources"
 import { allowsAdditionalProperty, isNumberInBounds, satisfiesRequired } from "./options-rules"
 import type { OptionPropertySchema, OptionSchema, PresetName, ProjectSnapshot, RuleSetting, RuleSeverity, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule } from "./types"
 
@@ -21,14 +23,18 @@ export const presets: { readonly [K in PresetName]: K } = {
   all: "all",
 }
 
+/** A rule whose `languages` list can replace `appliesTo`. */
+export type ScreenproofRuleInput<TOptions = Readonly<Record<string, unknown>>> = Omit<ScreenproofRule<TOptions>, "appliesTo"> & Partial<Pick<ScreenproofRule, "appliesTo">>
+
 /** Define a typed Screenproof rule usable by built-in packs and custom plugins. */
-export const defineRule = <TOptions = Readonly<Record<string, unknown>>>(rule: ScreenproofRule<TOptions>): ScreenproofRule => ({
+export const defineRule = <TOptions = Readonly<Record<string, unknown>>>(rule: ScreenproofRuleInput<TOptions>): ScreenproofRule => ({
   ...rule,
-  run: (ctx, options) => rule.run(ctx, options as TOptions),
+  appliesTo: rule.appliesTo ?? (() => true),
+  run: async (ctx, options) => await rule.run(ctx, options as TOptions),
 })
 
 /** Define a named Screenproof plugin containing declarative rules. */
-export const definePlugin = (plugin: ScreenproofPlugin): ScreenproofPlugin => plugin
+export const definePlugin = (plugin: ScreenproofPlugin): ScreenproofPlugin => inheritLanguages(plugin)
 
 /** Define a typed `screenproof.config.*` configuration object. */
 export const defineConfig = (config: ScreenproofConfig): ScreenproofConfig => config
@@ -97,63 +103,19 @@ const normalizeGlobPath = (value: string): string => {
   return normalized
 }
 
-/** Collapse redundant consecutive double-star glob segments. */
-export const collapseDoubleStars = (pattern: string): string => pattern.replace(/(?:\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**")
-
-const findMatchingBrace = (pattern: string, openIndex: number): number => {
-  let depth = 0
-  for (let i = openIndex; i < pattern.length; i += 1) {
-    const ch = pattern[i]
-    if (ch === "{") depth += 1
-    else if (ch === "}") {
-      depth -= 1
-      if (depth === 0) return i
-    }
-  }
-  return -1
+const matchers = new Map<string, (path: string) => boolean>()
+const matcherOf = (pattern: string): ((path: string) => boolean) => {
+  const known = matchers.get(pattern)
+  if (known !== undefined) return known
+  // Route folders such as `[slug]`, `(auth)`, `@modal` and `+page` are plain names, so only `*`, `?` and braces are special.
+  const literal = normalizeGlobPath(pattern).replace(/[()[\]|+@!^$#]/g, "\\$&")
+  const matcher = picomatch(literal, { dot: true, windows: false })
+  matchers.set(pattern, matcher)
+  return matcher
 }
 
-const globToRegExp = (rawPattern: string): RegExp => {
-  const pattern = collapseDoubleStars(normalizeGlobPath(rawPattern))
-  let out = ""
-  const openBraces: number[] = []
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i] ?? ""
-    if (ch === "*") {
-      if (pattern[i + 1] === "*") {
-        const hasSlash = pattern[i + 2] === "/"
-        out += hasSlash ? "(?:.*/)?" : ".*"
-        i += hasSlash ? 2 : 1
-      } else {
-        out += "[^/]*"
-      }
-      continue
-    }
-    if (ch === "?") {
-      out += "[^/]"
-      continue
-    }
-    if (ch === "{" && findMatchingBrace(pattern, i) !== -1) {
-      openBraces.push(1)
-      out += "(?:"
-      continue
-    }
-    if (ch === "," && openBraces.length > 0) {
-      out += "|"
-      continue
-    }
-    if (ch === "}" && openBraces.length > 0) {
-      openBraces.pop()
-      out += ")"
-      continue
-    }
-    out += /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch
-  }
-  return new RegExp(`^${out}$`)
-}
-
-/** Zero-dependency glob matcher supporting `**`, `*`, `?`, `{a,b}`, `./` normalization, and forward slashes. */
-export const matchGlob = (pattern: string, filePath: string): boolean => globToRegExp(pattern).test(normalizeGlobPath(filePath))
+/** Glob matcher for `**`, `*`, `?` and `{a,b}`. It accepts a leading `./` and back slashes, and it matches dot files. */
+export const matchGlob = (pattern: string, filePath: string): boolean => matcherOf(pattern)(normalizeGlobPath(filePath))
 
 /** Resolve effective rule severities for a single file by applying matching `config.overrides` entries in order. */
 export const resolveFileRuleSeverities = (
@@ -186,7 +148,7 @@ export const resolveFileRuleSeverities = (
 /** Resolve active rules, effective severities, and options from config and plugin list. */
 export const resolveConfigRules = (config: ScreenproofConfig, builtInPlugins: readonly ScreenproofPlugin[]): readonly ResolvedRulePlan[] => {
   const activePresets = new Set<PresetName>(config.extends ?? ["recommended"])
-  const allPlugins = [...builtInPlugins, ...(config.plugins ?? [])]
+  const allPlugins = [...builtInPlugins, ...(config.plugins ?? [])].map(inheritLanguages)
   const out: ResolvedRulePlan[] = []
   for (const plugin of allPlugins) {
     for (const rule of plugin.rules) {

@@ -1,13 +1,13 @@
-# Verify TypeScript contracts
+# Verify TypeScript and JavaScript contracts
 
-Use `screenproof contracts` to require proof for specific TypeScript files in local development or CI. Screenproof parses the files and local imports as source, lowers the relevant bodies and contracts, and checks their obligations with Bayleaf or the supported SMT model. The command runs without loading project code as executable modules.
+Use `screenproof contracts` to require proof for specific TypeScript or JavaScript files in local development or CI. Screenproof parses the files and local imports as source, lowers the relevant bodies and contracts, and checks their obligations with Bayleaf or the supported SMT model. The command runs without loading project code as executable modules.
 
 ```sh
-bunx screenproof contracts src/window.ts src/policy.ts
+bunx screenproof contracts src/window.ts src/policy.js
 bunx screenproof contracts --manifest screenproof-files.txt --jobs 4 --json
 ```
 
-`contracts` accepts TypeScript implementation files ending in `.ts`, `.tsx`, `.mts`, or `.cts`. Explicit file paths are relative to the current directory. Each selected file must produce a nonempty engine receipt. Unread annotations, unsupported obligations, skipped or external contracts, and solver timeouts make the command fail even if other files verify.
+`contracts` accepts TypeScript and JavaScript implementation files ending in `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, or `.cjs`. Explicit file paths are relative to the current directory. Each selected file must produce a nonempty engine receipt. Unread annotations, unsupported obligations, skipped or external contracts, and solver timeouts make the command fail even if other files verify.
 
 To verify a subset, pass the paths relative to your working directory after `--manifest FILE`. Screenproof checks the full manifest for invalid targets and uses every entry for coverage. Only listed paths are eligible. A shard further restricts the subset. Use `--seed N` to set the unsigned 32-bit solver seed for a run. Different seeds use separate solver cache entries.
 
@@ -28,7 +28,7 @@ src/policy.ts --isolate-assertions
 
 An existing `LemmaScript-files.txt` with this syntax can serve as the starting manifest. Keep its relative path layout. The command reports duplicate, missing, and invalid entries. Each listed file is a proof target. Local helper files can be resolved and lowered when a proof needs their bodies.
 
-Use `--coverage` to check that annotated files in a specified tree are listed. Repeat `--coverage` for each directory or file. Coverage checks the full manifest, including when verification runs on a shard. It examines TypeScript comments, skips `.git` and `node_modules`, and walks source directories without following nested directory symlinks. Scope paths are relative to the manifest directory.
+Use `--coverage` to check that annotated files in a specified tree are listed. Repeat `--coverage` for each directory or file. Coverage checks the full manifest, including when verification runs on a shard. It examines TypeScript and JavaScript comments, skips `.git` and `node_modules`, and walks source directories without following nested directory symlinks. Scope paths are relative to the manifest directory.
 
 ```sh
 bunx screenproof contracts --manifest screenproof-files.txt --coverage src --coverage packages/shared/src

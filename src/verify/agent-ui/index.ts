@@ -19,7 +19,7 @@ import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsModul
 export interface AgentUiSourceInput {
   readonly path: string
   readonly code: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../lang/ts").SourceFile
 }
 
 export interface AgentUiOptions {
@@ -65,7 +65,7 @@ const SINK_MAP: Readonly<
   postExternal: { kind: "network-egress", reqInt: "sanitized", maxConf: "public" },
 }
 
-const extractObjectLiteralValue = (ts: TsModule, expr: import("typescript").Expression): Record<string, unknown> | undefined => {
+const extractObjectLiteralValue = (ts: TsModule, expr: import("../../lang/ts").Expression): Record<string, unknown> | undefined => {
   if (!ts.isObjectLiteralExpression(expr)) return undefined
   const out: Record<string, unknown> = {}
   for (const prop of expr.properties) {
@@ -81,7 +81,7 @@ const extractObjectLiteralValue = (ts: TsModule, expr: import("typescript").Expr
   return out
 }
 
-const isFrozenExpr = (ts: TsModule, expr: import("typescript").Expression): boolean => ts.isCallExpression(expr) && expr.expression.getText() === "Object.freeze"
+const isFrozenExpr = (ts: TsModule, expr: import("../../lang/ts").Expression): boolean => ts.isCallExpression(expr) && expr.expression.getText() === "Object.freeze"
 
 /**
  * Extract P27 `AgentUIProof` boundaries (dual-lattice IFC, HITL single-use approval binding,
@@ -104,21 +104,21 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
   let execCount = 0
 
   for (const input of inputs) {
-    const sf = input.sourceFile ?? getCachedAst(ts, options.astCache, input.path, input.code)
+    const sf = input.sourceFile ?? (await getCachedAst(ts, options.astCache, input.path, input.code))
     const artifactByVar = new Map<string, string>()
     const varArgsSnapshot = new Map<string, Record<string, unknown>>()
     const varFrozen = new Set<string>()
     const lastNonceByArgsVar = new Map<string, { actionId: string; nonce: string; step: number; loc: string }>()
     const lastNonceByAction = new Map<string, string>()
 
-    const visit = (node: import("typescript").Node): void => {
+    const visit = (node: import("../../lang/ts").Node): void => {
       // Track variable initializations: artifacts, mutable arg objects, frozen snapshots
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
         const vname = node.name.text
         const init = node.initializer
         if (isFrozenExpr(ts, init)) {
           varFrozen.add(vname)
-          const inner = (init as import("typescript").CallExpression).arguments[0]
+          const inner = (init as import("../../lang/ts").CallExpression).arguments[0]
           if (inner !== undefined) {
             const parsed = extractObjectLiteralValue(ts, inner)
             if (parsed !== undefined) varArgsSnapshot.set(vname, { ...parsed })

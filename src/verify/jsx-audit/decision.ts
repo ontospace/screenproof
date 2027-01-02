@@ -1,6 +1,6 @@
 import { asConstant, collectTerms, domainConditions, encode, encodeSort, evaluate, type Scalar, type Term, type Variable } from "../hydration/terms"
 import { runZ3Smt2 } from "../smt"
-import { decodeFloat64Smt } from "../ts-dafny/fp-numeric"
+import { readSmtModel, smtBoolean, smtFloat64, smtInteger, smtString, type SmtNode } from "../smt-output"
 import { hasJavascriptScheme, javascriptSchemeRegex, SMT_UTF16 } from "./languages"
 import type { AuditLevel } from "./types"
 
@@ -18,42 +18,26 @@ export type Decision =
 
 const MILLIS = 2_000
 const FINITE_LIMIT = 4_096
-const STRING_BODY = `"(?:[^"]|"")*"`
-const MODEL_VALUE = `(${STRING_BODY}|\\([^()]*\\)|[^()\\s]+)`
 
-const decodeString = (value: string): string | undefined => {
-  if (!value.startsWith('"') || !value.endsWith('"')) return undefined
-  return value.slice(1, -1).replace(/""|\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})/g, (match, long: string | undefined, short: string | undefined) => {
-    if (match === '""') return '"'
-    return String.fromCodePoint(Number.parseInt(long ?? short ?? "", 16))
-  })
-}
-
-const decodeValue = (variable: Variable, raw: string): Scalar | undefined => {
+const decodeValue = (variable: Variable, value: SmtNode | undefined): Scalar | undefined => {
   switch (variable.sort) {
     case "Bool":
-      return raw === "true" ? true : raw === "false" ? false : undefined
+      return smtBoolean(value)
     case "String":
-      return decodeString(raw)
-    case "Float64": {
-      const value = decodeFloat64Smt(raw)
-      return typeof value === "number" ? value : undefined
-    }
-    case "Int": {
-      if (/^\d+$/.test(raw)) return BigInt(raw)
-      const minus = /^\(-\s+(\d+)\)$/.exec(raw)?.[1]
-      return minus !== undefined ? -BigInt(minus) : undefined
-    }
+      return smtString(value)
+    case "Float64":
+      return smtFloat64(value)
+    case "Int":
+      return smtInteger(value)
   }
 }
 
-const readModel = (model: string | undefined, variables: readonly Variable[]): Map<string, Scalar> | undefined => {
+const readModel = (source: string | undefined, variables: readonly Variable[]): Map<string, Scalar> | undefined => {
+  const model = readSmtModel(source)
   if (model === undefined) return undefined
   const values = new Map<string, Scalar>()
   for (const variable of variables) {
-    const format = new RegExp(`\\(define-fun\\s+${variable.id}\\s+\\(\\)\\s+(?:Int|String|Bool|\\(_ FloatingPoint 11 53\\))\\s+${MODEL_VALUE}`)
-    const raw = format.exec(model)?.[1]
-    const value = raw === undefined ? undefined : decodeValue(variable, raw)
+    const value = decodeValue(variable, model.get(variable.id)?.value)
     if (value === undefined) return undefined
     values.set(variable.id, value)
   }

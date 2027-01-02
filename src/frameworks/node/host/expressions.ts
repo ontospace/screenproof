@@ -1,4 +1,4 @@
-import type { CallExpression, Expression, Node, ObjectLiteralExpression, SyntaxKind } from "typescript"
+import type { CallExpression, Expression, Node, ObjectLiteralExpression, SyntaxKind } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import { RuntimeThrow, Uninitialized, callable, isRef, isText, unbox, type Code, type Environment, type Primitive, type TextPart, type Value } from "./model"
 import { asPromise } from "./scheduler"
@@ -95,14 +95,14 @@ interface Reference {
 
 const noPut = (): void => undefined
 
-const reference = function* (vm: Vm, raw: Expression, env: Environment, read = true): Code<Reference> {
+const reference = async function* (vm: Vm, raw: Expression, env: Environment, read = true): Code<Reference> {
   const r = vm.runtime
   const ts = r.ts
   const node = unwrapExpr(ts, raw)
   if (ts.isIdentifier(node)) {
-    const key = r.sourceBinding(node)
+    const key = await r.sourceBinding(node)
     const cell = env.find(key)
-    const global = cell === undefined ? vm.global(node.text, node) : { found: false, value: undefined }
+    const global = cell === undefined ? await vm.global(node.text, node) : { found: false, value: undefined }
     if (cell === undefined && !global.found) return r.unsupported(node, "The identifier " + node.text + " has no resolved runtime binding.")
     if (read && cell?.value === Uninitialized) throw new RuntimeThrow(r.error(node.text + " is not initialized"))
     return {
@@ -131,13 +131,13 @@ const reference = function* (vm: Vm, raw: Expression, env: Environment, read = t
   return { receiver: undefined, value: yield* vm.expr(node, env), skipped: false, put: () => r.unsupported(node, "The assignment target has no modeled reference.") }
 }
 
-export const assign = function* (vm: Vm, node: Expression, env: Environment, value: Value): Code<Value> {
+export const assign = async function* (vm: Vm, node: Expression, env: Environment, value: Value): Code<Value> {
   const ref = yield* reference(vm, node, env, false)
   ref.put(value)
   return value
 }
 
-const objectLiteral = function* (vm: Vm, node: ObjectLiteralExpression, env: Environment): Code<Value> {
+const objectLiteral = async function* (vm: Vm, node: ObjectLiteralExpression, env: Environment): Code<Value> {
   const r = vm.runtime
   const ts = r.ts
   const ref = r.alloc("object")
@@ -151,9 +151,9 @@ const objectLiteral = function* (vm: Vm, node: ObjectLiteralExpression, env: Env
       for (const [key, value] of other.fields) fields.set(key, value)
     } else if (ts.isPropertyAssignment(item)) fields.set(yield* vm.propertyName(item.name, env), yield* vm.expr(item.initializer, env))
     else if (ts.isShorthandPropertyAssignment(item)) {
-      const sym = r.program.checker.getShorthandAssignmentValueSymbol(item)
+      const sym = await r.program.checker.getShorthandAssignmentValueSymbol(item)
       const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-      const key = decl === undefined ? r.sourceBinding(item.name) : r.sourceBinding((decl as { name?: Node }).name ?? item.name)
+      const key = decl === undefined ? await r.sourceBinding(item.name) : await r.sourceBinding((decl as { name?: Node }).name ?? item.name)
       const cell = env.find(key)
       if (cell === undefined || cell.value === Uninitialized) return r.unsupported(item, "The shorthand property has no initialized binding.")
       fields.set(item.name.text, cell.value)
@@ -163,7 +163,7 @@ const objectLiteral = function* (vm: Vm, node: ObjectLiteralExpression, env: Env
   return ref
 }
 
-const argumentsOf = function* (vm: Vm, nodes: readonly Expression[], env: Environment): Code<Value[]> {
+const argumentsOf = async function* (vm: Vm, nodes: readonly Expression[], env: Environment): Code<Value[]> {
   const args: Value[] = []
   for (const argument of nodes) {
     if (vm.runtime.ts.isSpreadElement(argument)) args.push(...vm.iterable(yield* vm.expr(argument.expression, env), argument))
@@ -172,7 +172,7 @@ const argumentsOf = function* (vm: Vm, nodes: readonly Expression[], env: Enviro
   return args
 }
 
-export const call = function* (vm: Vm, node: CallExpression, env: Environment): Code<Value> {
+export const call = async function* (vm: Vm, node: CallExpression, env: Environment): Code<Value> {
   const ref = yield* reference(vm, node.expression, env)
   if ((ref.skipped && (node.flags & vm.runtime.ts.NodeFlags.OptionalChain) !== 0) || (node.questionDotToken !== undefined && ref.value == null)) return undefined
   const args = yield* argumentsOf(vm, node.arguments, env)
@@ -196,7 +196,7 @@ const compound = (vm: Vm, op: SyntaxKind): SyntaxKind | undefined => {
   return operators.get(op)
 }
 
-const binaryExpression = function* (vm: Vm, node: import("typescript").BinaryExpression, env: Environment): Code<Value> {
+const binaryExpression = async function* (vm: Vm, node: import("../../../lang/ts").BinaryExpression, env: Environment): Code<Value> {
   const r = vm.runtime
   const k = r.ts.SyntaxKind
   const op = node.operatorToken.kind
@@ -228,7 +228,7 @@ const binaryExpression = function* (vm: Vm, node: import("typescript").BinaryExp
   return binary(vm, op, left, right, node)
 }
 
-const unary = function* (vm: Vm, node: import("typescript").PrefixUnaryExpression | import("typescript").PostfixUnaryExpression, env: Environment): Code<Value> {
+const unary = async function* (vm: Vm, node: import("../../../lang/ts").PrefixUnaryExpression | import("../../../lang/ts").PostfixUnaryExpression, env: Environment): Code<Value> {
   const r = vm.runtime
   const k = r.ts.SyntaxKind
   const op = node.operator
@@ -249,7 +249,7 @@ const unary = function* (vm: Vm, node: import("typescript").PrefixUnaryExpressio
   return Number(raw)
 }
 
-export const expression = function* (vm: Vm, raw: Expression, env: Environment): Code<Value> {
+export const expression = async function* (vm: Vm, raw: Expression, env: Environment): Code<Value> {
   const r = vm.runtime
   const ts = r.ts
   const k = ts.SyntaxKind

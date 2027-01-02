@@ -4,6 +4,7 @@ import { FlowHeap } from "./float-heap-store"
 import type { TsExpression } from "../ast-utils"
 import { textValue, selectValue, nullish, type Value, type FlowState, type FloatModel } from "./float-model"
 import { constOf, type Scalar } from "./float-terms"
+import { excludesType } from "./float-untyped"
 export const concreteValue = (v: Value): Scalar | string | null | undefined => {
   if (constOf(v.nil) === true) return null
   if (constOf(v.undef) === true || constOf(nullish(v)) !== false) return undefined
@@ -11,17 +12,17 @@ export const concreteValue = (v: Value): Scalar | string | null | undefined => {
   return v.kind === "string" ? v.text : undefined
 }
 
-export const symbolCell = (m: FloatModel, node: TsExpression | import("typescript").Identifier): string | undefined => {
+export const symbolCell = async (m: FloatModel, node: TsExpression | import("../../lang/ts").Identifier): Promise<string | undefined> => {
   const { ts, prog } = m
   if (ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node) {
     // The syntax denotes both a new property and a read of the lexical
     // variable. Use the same cell for capture analysis and evaluation.
-    const d = prog.checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration
+    const d = (await prog.checker.getShorthandAssignmentValueSymbol(node.parent))?.valueDeclaration
     if (d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d) || ts.isParameter(d) || ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d))) {
-      if (d.name && ts.isIdentifier(d.name)) return prog.symbolId(d.name)
+      if (d.name && ts.isIdentifier(d.name)) return await prog.symbolId(d.name)
     }
   }
-  return prog.symbolId(node)
+  return await prog.symbolId(node)
 }
 
 // Verification conditions need the path and domain, never the lowering heap.
@@ -57,6 +58,7 @@ export const runtimeType = (m: FloatModel, v: Value): Value => {
   let tag = textValue(ty)
   if (v.kind === "opaque" || m.runtimeInputs.has(v)) {
     for (const k of ["function", "boolean", "symbol", "bigint", "number", "string"]) {
+      if (excludesType(v, k)) continue
       tag = selectValue(m.fresh("runtime type " + k, "Bool", false), textValue(k), tag)!
     }
   }

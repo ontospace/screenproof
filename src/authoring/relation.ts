@@ -1,4 +1,4 @@
-import type * as TS from "typescript"
+import type * as TS from "../lang/ts"
 import { unwrapExpr } from "../verify/ast-utils"
 import { and, eq, ge, gt, implies, int, le, lt, not, or, variable, type Integer, type Obligation, type Predicate } from "./terms"
 

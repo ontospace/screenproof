@@ -160,7 +160,7 @@ test("a memo bailout keeps the previous render but a local update, provider or r
 }, 30000)
 
 test("default shallow memo equality can skip a no-deps effect when its parent rerenders", async () => {
-  const run = (token: string) =>
+  const run = async (token: string) =>
     verifyPingPong(
       source(`
     const Item=memo(function Item({token,flip}){
@@ -202,7 +202,7 @@ test("an unresolved memo comparator cannot certify a prop-driven control transit
 
 test("a custom comparator can keep old props while local state and consumed context force the inner render", async () => {
   for (const mode of ["local", "context", "both"]) {
-    const check = (accept: boolean) =>
+    const check = async (accept: boolean) =>
       verifyIdentityLeak(
         source(`
       const Theme=createContext(false)
@@ -232,7 +232,7 @@ test("a custom comparator can keep old props while local state and consumed cont
 
 test("a second event uses the memoized handler that actually survived the first commit", async () => {
   for (const mode of ["wrapper", "callback", "compiler"]) {
-    const check = (preserve: boolean) => {
+    const check = async (preserve: boolean) => {
       const callback =
         mode === "wrapper"
           ? "const fn=live"

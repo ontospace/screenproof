@@ -1,7 +1,7 @@
 {
   "name": "@ontoapp/screenproof",
   "version": "2.3.0",
-  "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact, Next.js, HTTP servers, DB, and Prisma",
+  "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript, JavaScript, CSS, SCSS/Sass, and Tailwind across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Next.js, HTTP servers, DB, Prisma, Web, and Node",
   "license": "MIT",
   "homepage": "https://onto.space/screenproof",
   "packageManager": "bun@1.4.4",
@@ -67,10 +67,6 @@
       "types": "./dist/effect/index.d.ts",
       "default": "./dist/effect/index.mjs"
     },
-    "./exact": {
-      "types": "./dist/exact/index.d.ts",
-      "default": "./dist/exact/index.mjs"
-    },
     "./bundler": {
       "types": "./dist/bundler/index.d.ts",
       "default": "./dist/bundler/index.mjs"
@@ -103,16 +99,33 @@
   ],
   "dependencies": {
     "@eslint-community/regexpp": "4.12.4",
+    "@jridgewell/trace-mapping": "0.3.31",
+    "@messageformat/parser": "5.2.0",
     "@ontoapp/bayleaf": "^0.10.1",
-    "tsrs": "7.1.0",
-    "typescript": "^5.9.0"
+    "@prisma/prisma-schema-wasm": "8.1.0-2.59be4fda12412a79eeb9c2ae727b6aa723593323",
+    "@rgrove/parse-xml": "5.2.1",
+    "@vue/compiler-sfc": "3.5.49",
+    "content-security-policy-parser": "0.6.0",
+    "css-tree": "3.2.1",
+    "data-urls": "9.0.1",
+    "ignore": "7.0.19",
+    "image-size": "2.4.0",
+    "libpg-query": "18.3.0",
+    "lightningcss": "1.33.0",
+    "lightningcss-wasm": "1.33.0",
+    "parse5": "8.1.1",
+    "picomatch": "4.0.7",
+    "srcset": "5.0.3",
+    "svelte": "5.64.0",
+    "tsrs": "7.1.2"
   },
   "peerDependencies": {
     "@anomaly/tear": ">=0.4.0",
     "react": ">=18.0.0",
     "react-native": ">=0.74.0",
     "effect": ">=3.0.0",
-    "eslint": ">=9.0.0"
+    "eslint": ">=9.0.0",
+    "sass-embedded": ">=1.80.0"
   },
   "peerDependenciesMeta": {
     "@anomaly/tear": {
@@ -129,13 +142,20 @@
     },
     "eslint": {
       "optional": true
+    },
+    "sass-embedded": {
+      "optional": true
     }
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
+    "@types/css-tree": "^3.2.0",
     "@types/node": "^22.0.0",
+    "@types/picomatch": "4.0.3",
     "oxfmt": "0.83.0",
-    "oxlint": "1.98.0"
+    "oxlint": "1.98.0",
+    "sass-embedded": "2.3.0",
+    "tailwindcss": "4.3.5"
   },
   "scripts": {
     "prepare": "if [ -f scripts/install-hooks.ts ] && git rev-parse --git-dir >/dev/null 2>&1; then bun scripts/install-hooks.ts; fi",
@@ -152,6 +172,7 @@
     "test": "bun test test",
     "pack:check": "bun scripts/pack-check.ts",
     "check:solver": "bun scripts/check-solver.ts",
+    "check:parsers": "bun scripts/check-custom-parsers.ts",
     "check:docs": "bun scripts/check-docs.ts",
     "check:full": "bun scripts/check.ts"
   },
@@ -167,7 +188,6 @@
     "solid",
     "angular",
     "effect",
-    "exact",
     "nextjs",
     "express",
     "hono",
@@ -183,6 +203,11 @@
     "eslint",
     "oxlint",
     "typescript",
+    "javascript",
+    "css",
+    "scss",
+    "sass",
+    "tailwind",
     "accessibility",
     "security"
   ]

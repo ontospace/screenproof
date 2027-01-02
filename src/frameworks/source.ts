@@ -12,7 +12,7 @@ export interface SourceGroup {
   readonly run: LowerSources
 }
 
-export interface SourceFrameworkDefinition extends Pick<FrameworkPlugin, "id" | "displayName" | "phase" | "extensions" | "version"> {
+export interface SourceFrameworkDefinition extends Pick<FrameworkPlugin, "id" | "displayName" | "phase" | "extensions" | "languages" | "version"> {
   readonly packages?: readonly string[]
   readonly groups: readonly SourceGroup[]
   readonly cue?: FrameworkPlugin["cue"]
@@ -56,7 +56,7 @@ export const defineSourceFramework = ({ groups, packages = [], cue, ...identity 
     packages,
     kernels: [...kernels.values()],
     rules,
-    cue: (ctx) => applies(ctx) && (cue?.(ctx) ?? true),
+    cue: async (ctx) => applies(ctx) && ((await cue?.(ctx)) ?? true),
     verify: async (ctx) => {
       const { options, enabledRuleIds: requested, ...base } = ctx
       const enabledRuleIds = new Set(rules.filter((r) => !requested || isSelected(r.id, requested)).map((r) => r.id))

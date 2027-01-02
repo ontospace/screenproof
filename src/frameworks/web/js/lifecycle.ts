@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import type { Node } from "../../../lang/ts"
 import { symbolAsyncDispose, symbolDispose } from "./expressions"
 import {
   fork,
@@ -48,7 +49,7 @@ export const dateParse = (model: Model, state: State, node: Node, value: Value, 
       ...(input === undefined ? {} : { inputParameter: input }),
       localTimezoneMayDiffer: true,
     },
-    replay: () => ({
+    replay: async () => ({
       input: value,
       ...(input === undefined ? {} : { entryArguments: { [input]: value } }),
       observedTimestamp: Number.isNaN(runtime) ? "NaN" : runtime,
@@ -135,7 +136,7 @@ export const register = (model: Model, state: State, node: Node, value: Value, a
       violation: "Registering this non-null value throws because its selected disposal method is absent or noncallable.",
       proposition: `CallableDisposal(${classify(syncMethod)}, ${classify(asyncMethod)}, false, ${asynchronous})`,
       evidence: { model: "disposal method selection", sync: classify(syncMethod), async: classify(asyncMethod), asynchronous, fallback },
-      replay: () => ({ error: message }),
+      replay: async () => ({ error: message }),
     })
     return {
       failure: model.alloc(state, {
@@ -182,16 +183,16 @@ const wrapError = (model: Model, state: State, output: Completion, error: Value)
       : error,
 })
 
-export const cleanup = (engine: Engine, resources: readonly Resource[], s: State, f: Frame, completion: Completion, node: Node): Steps<Completion> => {
+export const cleanup = async (engine: Engine, resources: readonly Resource[], s: State, f: Frame, completion: Completion, node: Node): Promise<Steps<Completion>> => {
   if (resources.length === 0) return step(s, completion)
   const model = engine.model
   const indexed = resources.map((resource) => ({ resource, token: model.id() }))
   let lanes: Steps<DisposeResult> = step(s, { completion, events: [], needsAwait: false, hasAwaited: false })
   for (const { resource, token } of indexed.toReversed())
-    lanes = lanes.flatMap(({ state, value: before }) => {
+    lanes = await flatMapAsync(lanes, async ({ state, value: before }) => {
       const needsEmptyAwait = !resource.asynchronous && before.needsAwait && !before.hasAwaited
-      const prep = needsEmptyAwait ? engine.awaitValue(undefined, state, f) : step(state, undefined)
-      return prep.flatMap(({ state: next }) => {
+      const prep = needsEmptyAwait ? await engine.awaitValue(undefined, state, f) : step(state, undefined)
+      return await flatMapAsync(prep, async ({ state: next }) => {
         if (resource.method === undefined)
           return step(next, {
             ...before,
@@ -199,9 +200,9 @@ export const cleanup = (engine: Engine, resources: readonly Resource[], s: State
             events: [...before.events, { resource: token, failure: undefined, threw: false, waited: false, invocationThrew: false }],
           })
         next.trace.push(`dispose(${resource.id})`)
-        return engine
-          .invoke(resource.method, [], resource.receiver, next, { ...f, awaited: resource.asynchronous && !resource.fallback }, node)
-          .flatMap(({ state: afterCall, value }) => {
+        return await flatMapAsync(
+          await engine.invoke(resource.method, [], resource.receiver, next, { ...f, awaited: resource.asynchronous && !resource.fallback }, node),
+          async ({ state: afterCall, value }) => {
             const promise = isKind(value, "ref") && afterCall.heap.get(value.id)?.kind === "promise"
             const invocationThrew = !resource.fallback && isKind(value, "exception")
             const waitResult = resource.asynchronous && !invocationThrew
@@ -222,7 +223,7 @@ export const cleanup = (engine: Engine, resources: readonly Resource[], s: State
                   syncFallback: resource.fallback,
                   trace: [...afterCall.trace],
                 },
-                replay: () => (!actualWaitsForValue ? { promiseReturned: true, awaitedByDisposal: false } : undefined),
+                replay: async () => (!actualWaitsForValue ? { promiseReturned: true, awaitedByDisposal: false } : undefined),
               })
             const forwarded =
               resource.fallback && isKind(value, "exception")
@@ -230,7 +231,7 @@ export const cleanup = (engine: Engine, resources: readonly Resource[], s: State
                 : resource.fallback
                   ? undefined
                   : value
-            const results = waitResult ? engine.awaitValue(forwarded, afterCall, f) : step(afterCall, value)
+            const results = waitResult ? await engine.awaitValue(forwarded, afterCall, f) : step(afterCall, value)
             return results.map(({ state: after, value: result }) => {
               const object = resource.id === undefined ? undefined : after.heap.get(resource.id)
               if (resource.id !== undefined && object?.resource !== undefined) after.heap.set(resource.id, { ...object, resource: { ...object.resource, disposed: true } })
@@ -245,11 +246,12 @@ export const cleanup = (engine: Engine, resources: readonly Resource[], s: State
                 },
               }
             })
-          })
+          }
+        )
       })
     })
-  return lanes.flatMap(({ state, value }) =>
-    (value.needsAwait && !value.hasAwaited ? engine.awaitValue(undefined, state, f) : step(state, undefined)).map(({ state: next }) => {
+  return await flatMapAsync(lanes, async ({ state, value }) =>
+    (value.needsAwait && !value.hasAwaited ? await engine.awaitValue(undefined, state, f) : step(state, undefined)).map(({ state: next }) => {
       const ids = new Map<Value, number>()
       const errorId = (v: Value): number => {
         const id = ids.get(v) ?? ids.size + 1
@@ -278,7 +280,7 @@ export const cleanup = (engine: Engine, resources: readonly Resource[], s: State
           trace: [...next.trace],
           errorChain: encodeCompletion(value.completion),
         },
-        replay: () => undefined,
+        replay: async () => undefined,
       })
       return { state: next, value: value.completion }
     })

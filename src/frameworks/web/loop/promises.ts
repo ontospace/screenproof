@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "../storage/model"
 import { Builtin, Future, ListValue, RecordValue, ScriptThrow, undef, type Completion, type Run, type Value } from "../storage/values"
 import type { Frame } from "../storage/vm"
@@ -34,7 +34,7 @@ export class LoopPromises {
     this.vm.loop.settle(future, { ok: false, error: new ScriptThrow(value) })
   }
 
-  private *settle(resolver: Resolver, value: Value): Run<Value> {
+  private async *settle(resolver: Resolver, value: Value): Run<Value> {
     if (resolver.latch.called) return undef
     resolver.latch.called = true
     if (resolver.fulfill) yield* this.resolve(resolver.promise, value, resolver.node, resolver.frame)
@@ -42,7 +42,7 @@ export class LoopPromises {
     return undef
   }
 
-  private *resolve(future: Future, value: Value, node: Node, frame: Frame): Run<void> {
+  private async *resolve(future: Future, value: Value, node: Node, frame: Frame): Run<void> {
     if (value instanceof RecordValue && value.properties.has("then")) {
       const then = yield* this.vm.get(value, "then", node, frame)
       if (this.vm.callable(then)) {
@@ -54,7 +54,7 @@ export class LoopPromises {
           frame.realm,
           "Microtask",
           "Adopt thenable",
-          function* (this: LoopPromises) {
+          async function* (this: LoopPromises) {
             try {
               yield* this.vm.invoke(then, [resolve, reject], value, node, frame)
             } catch (error) {
@@ -70,14 +70,14 @@ export class LoopPromises {
     this.vm.loop.resolve(future, value)
   }
 
-  private *toPromise(value: Value, node: Node, frame: Frame): Run<Future> {
+  private async *toPromise(value: Value, node: Node, frame: Frame): Run<Future> {
     if (value instanceof Future) return value
     const future = this.make(this.vm.site(node))
     yield* this.resolve(future, value, node, frame)
     return future
   }
 
-  private *create(executor: Value, node: Node, frame: Frame): Run {
+  private async *create(executor: Value, node: Node, frame: Frame): Run {
     if (!this.vm.callable(executor)) throw new ScriptThrow(undefined, "TypeError", "Promise executor must be callable.")
     const future = this.make(this.vm.site(node))
     const latch = { called: false }
@@ -103,7 +103,7 @@ export class LoopPromises {
         frame.realm,
         "Microtask",
         "Run promise reaction",
-        function* (this: LoopPromises) {
+        async function* (this: LoopPromises) {
           if (!this.vm.callable(callback)) {
             this.vm.loop.settle(next, completion)
             return
@@ -139,7 +139,7 @@ export class LoopPromises {
     return next
   }
 
-  private *combine(mode: string, input: Value, node: Node, frame: Frame): Run {
+  private async *combine(mode: string, input: Value, node: Node, frame: Frame): Run {
     if (!(input instanceof ListValue)) throw new Opaque(node, "Promise combinators require a lowered array iterator.")
     const site = this.vm.site(node)
     const next = this.make(site)
@@ -190,7 +190,7 @@ export class LoopPromises {
     return target instanceof Resolver || target.name === "Promise" || target.name.startsWith("Promise.") || target.name.startsWith("promise.")
   }
 
-  *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run {
+  async *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run {
     const first = args[0] ?? undef
     if (target instanceof Resolver) {
       if (constructing) throw new ScriptThrow(undefined, "TypeError", "Promise resolvers are not constructors.")

@@ -1,8 +1,9 @@
+import { reduceAsync } from "../../lang/ts/async"
 import { all, any, FALSE, TRUE, literal, not, term, type Term as Predicate } from "../../verify/auto-proof/float-terms"
 import type { Atom, ReactiveProgram, Term } from "../../verify/symbolic-reactive-program"
 import type { TsExpression } from "../../verify/ast-utils"
 
-type Type = import("typescript").Type
+type Type = import("../../lang/ts").Type
 export interface Origin {
   readonly root: string
   readonly keys: readonly string[]
@@ -57,31 +58,31 @@ export const feedbackValues = (p: ReactiveProgram) => {
     byOrigin.set(id, value)
     return value
   }
-  const field = (object: Value, name: string): Value => {
+  const field = async (object: Value, name: string): Promise<Value> => {
     if (object.host === "pixels" && name === "data") return { ...arbitrary(name), host: "bytes" }
     const base = object.path
     if (!base || !every(base.type, ts.TypeFlags.Object)) return arbitrary(name)
-    const prop = checker.getPropertyOfType(base.type, name)
+    const prop = await checker.getPropertyOfType(base.type, name)
     const decl = prop?.valueDeclaration
     // A getter can allocate a new object or read unrelated mutable state.
     if (!prop || !decl || !ts.isPropertySignature(decl)) return arbitrary(name)
-    const type = checker.getTypeOfSymbolAtLocation(prop, decl)
+    const type = await checker.getTypeOfSymbolAtLocation(prop, decl)
     const next = fromOrigin({ ...base, type, keys: [...base.keys, name] })
     return object.refs ? { ...next, refs: object.refs } : next
   }
-  const propRoot = (root: TsExpression) => {
+  const propRoot = async (root: TsExpression) => {
     if (!ts.isIdentifier(root)) return
-    const d = declaration(root)
+    const d = await declaration(root)
     if (!d || !ts.isBindingElement(d) || d.dotDotDotToken || !ts.isObjectBindingPattern(d.parent)) return
     const decl = d.parent.parent
-    if (!ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isCallExpression(decl.initializer) || api(decl.initializer.expression) !== "$props") return
+    if (!ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isCallExpression(decl.initializer) || (await api(decl.initializer.expression)) !== "$props") return
     return d
   }
-  const imported = (root: TsExpression) => {
-    const d = declaration(root)
+  const imported = async (root: TsExpression) => {
+    const d = await declaration(root)
     return !!d && (ts.isImportSpecifier(d) || ts.isImportClause(d) || ts.isNamespaceImport(d))
   }
-  const input = (n: Term, epoch: number) => {
+  const input = async (n: Term, epoch: number) => {
     let expr = p.lower.origins.get(n)
     if (!expr) return arbitrary("unresolved input")
     const keys: string[] = []
@@ -89,11 +90,11 @@ export const feedbackValues = (p: ReactiveProgram) => {
       keys.unshift(expr.name.text)
       expr = expr.expression
     }
-    const root = key(expr)
-    const binding = propRoot(expr)
+    const root = await key(expr)
+    const binding = await propRoot(expr)
     if (!root || !binding) return arbitrary("external input")
-    const type = checker.getTypeAtLocation(binding.name)
-    return keys.reduce(field, fromOrigin({ root, keys: [], epoch, type }))
+    const type = await checker.getTypeAtLocation(binding.name!)
+    return await reduceAsync(keys, field, fromOrigin({ root, keys: [], epoch, type }))
   }
   const strict = (x: Value, y: Value): Predicate => {
     if (x.constant && y.constant) return literal(x.constant.value === y.constant.value)

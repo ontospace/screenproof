@@ -1,7 +1,8 @@
+import { metaPolicy, type CspPolicy } from "../check/headers/csp"
 import { checkIframeSandbox } from "../check/postmessage"
 import type { SourceBatch } from "../kernel/source-batch"
 import { lowerHtml } from "../verify/jsx-audit/html"
-import { checkCspTrustedTypes } from "../verify/sanitizer/csp"
+import { checkTrustedTypesPolicies } from "../verify/sanitizer/csp"
 
 type DocumentRule = "core/postmessage-sandbox" | "security/trusted-types"
 export const documentPolicies = (ctx: SourceBatch, code: DocumentRule): void => {
@@ -17,7 +18,7 @@ export const documentPolicies = (ctx: SourceBatch, code: DocumentRule): void => 
     }
     const model = lowerHtml(content)
     const location = (offset: number) => file + ":" + content.slice(0, offset).split("\n").length
-    const policies: string[] = []
+    const policies: CspPolicy[] = []
     let policyOffset = 0
     if (model.gap) unknown(model.gap.reason)
     for (const node of model.elements) {
@@ -25,10 +26,6 @@ export const documentPolicies = (ctx: SourceBatch, code: DocumentRule): void => 
       if (code === "core/postmessage-sandbox" && node.tag === "iframe") {
         const sandbox = node.attributes.get("sandbox")
         if (!sandbox) continue
-        if (sandbox.unresolvedAt !== undefined) {
-          unknown("The frame's sandbox token list is unresolved.")
-          continue
-        }
         const id = location(node.offset)
         const tokens = sandbox.value.split(/[\t\n\f\r ]+/).filter(Boolean)
         const report = checkIframeSandbox([{ id, trustedOrigin: false, sandbox: tokens }])
@@ -54,23 +51,15 @@ export const documentPolicies = (ctx: SourceBatch, code: DocumentRule): void => 
       }
       if (code === "security/trusted-types" && node.tag === "meta" && node.inHead) {
         const header = node.attributes.get("http-equiv")
-        if (header?.unresolvedAt !== undefined) {
-          unknown("Cannot resolve the metadata directive.")
-          continue
-        }
         if (header?.value.toLowerCase() !== "content-security-policy") continue
         const value = node.attributes.get("content")
-        if (value?.unresolvedAt !== undefined) {
-          unknown("Cannot resolve all characters in this policy.")
-          continue
-        }
         if (!value) continue
-        policies.push(value.value)
+        policies.push(metaPolicy(value.value))
         policyOffset = node.offset
       }
     }
     if (policies.length) {
-      const result = checkCspTrustedTypes(policies, [])
+      const result = checkTrustedTypesPolicies(policies, [])
       ctx.coveredRuleIds.add(code)
       for (const f of result) ctx.findings.push({ code, severity: "warning", location: location(policyOffset), level: "static-ir-proved", message: f.message })
       if (!result.length && !model.gap && !ctx.findings.some((f) => f.code === code && f.location === file))

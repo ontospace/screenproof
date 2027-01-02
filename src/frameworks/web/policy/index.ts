@@ -93,7 +93,7 @@ export const runPolicy = async (ctx: SourceBatch): Promise<void> => {
   if (opts.skipSmt || opts.skipProve) return
   const enabled = new Set(policyRules.filter((entry) => opts.enabledRuleIds.has(entry.id)).map((entry) => entry.id as Rule))
   if (enabled.size === 0) return
-  const project = sourceProject(ctx, enabled)
+  const project = await sourceProject(ctx, enabled)
   if (project.plans.length === 0) return
   const settings = readOptions(opts)
   const active = new Set([...enabled].filter((rule) => !settings.errors.has(rule)))
@@ -118,7 +118,7 @@ export const runPolicy = async (ctx: SourceBatch): Promise<void> => {
       }
     }
     if (!plan.candidates.some(({ rule }) => active.has(rule))) continue
-    const result = explore(project, plan, settings, opts, active)
+    const result = await explore(project, plan, settings, opts, active)
     issues.push(...result.issues.filter(({ rule }) => active.has(rule)))
     for (const row of result.rows) {
       if (!selected(row.site.file)) continue
@@ -154,7 +154,7 @@ export const runPolicy = async (ctx: SourceBatch): Promise<void> => {
       continue
     }
     const failure = await isolate(ctx, digest, rows, decision)
-    if (failure === undefined || opts.signal?.aborted || !replayObservation(project, failure.row, settings, opts, active)) {
+    if (failure === undefined || opts.signal?.aborted || !(await replayObservation(project, failure.row, settings, opts, active))) {
       issues.push({
         ...row,
         reason: decision.status === "inconclusive" ? decision.reason : "The verifier could not certify and replay a concrete policy violation.",

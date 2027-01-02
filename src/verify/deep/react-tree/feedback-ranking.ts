@@ -64,20 +64,22 @@ export const rankNumericFeedback = async (origin: RootEnvironment, mounted: Feed
   if (base.kind === "heap" && field !== undefined) initial.heap.set(heapKey(base.id, field), variable)
   else fiberStart.stateSlots.set(owner.slot, variable)
   const tree = { ...mounted.tree, state: initial, fibers: mounted.tree.fibers.map((fiber) => (fiber === owner.fiber ? { ...fiber, state: fiberStart } : fiber)) }
-  const abstractPaths = chain(rerenderTree(origin, tree, new Set([owner.fiber.id])), (state, nextTree) =>
-    chain(runEffects({ ...nextTree, state }, new Map()), (after, prepared) => {
-      if (prepared.effects.size !== 1 || after.updates.length !== 1 || after.updates[0]?.slot !== owner.slot) return done<AppliedPath>(after, { prepared })
-      const target = prepared.tree.fibers.find((fiber) => fiber.id === owner.fiber.id)
-      after.stateSlots = new Map(target?.state.stateSlots ?? [])
-      after.stateReducers = new Map(target?.state.stateReducers ?? [])
-      return chain(applyBatch(owner.fiber.rt, after, false), (out, result) =>
-        done<AppliedPath>(out, {
-          prepared,
-          ...(out.stateSlots.has(owner.slot) ? { next: out.stateSlots.get(owner.slot)! } : {}),
-          changed: result.changed.length > 0,
-        })
-      )
-    })
+  const abstractPaths = await chain(
+    await rerenderTree(origin, tree, new Set([owner.fiber.id])),
+    async (state, nextTree) =>
+      await chain(await runEffects({ ...nextTree, state }, new Map()), async (after, prepared) => {
+        if (prepared.effects.size !== 1 || after.updates.length !== 1 || after.updates[0]?.slot !== owner.slot) return done<AppliedPath>(after, { prepared })
+        const target = prepared.tree.fibers.find((fiber) => fiber.id === owner.fiber.id)
+        after.stateSlots = new Map(target?.state.stateSlots ?? [])
+        after.stateReducers = new Map(target?.state.stateReducers ?? [])
+        return await chain(await applyBatch(owner.fiber.rt, after, false), async (out, result) =>
+          done<AppliedPath>(out, {
+            prepared,
+            ...(out.stateSlots.has(owner.slot) ? { next: out.stateSlots.get(owner.slot)! } : {}),
+            changed: result.changed.length > 0,
+          })
+        )
+      })
   )
   const transitions: Transition[] = []
   for (const out of abstractPaths) {

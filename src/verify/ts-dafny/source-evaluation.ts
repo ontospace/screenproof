@@ -14,10 +14,16 @@ export const observeOption = (value: IrExpr, type: IrType, ctx: ExprLowerCtx): I
 
 /** A desugaring may read its operand multiple times or need only its known
  * type. Keep any original evaluation, including effects of nested calls. */
-export const evaluateSourceOnce = (value: IrExpr, ctx: ExprLowerCtx, prefix: string, body: (value: IrExpr) => IrExpr, bindingType?: IrType): IrExpr => {
+export const evaluateSourceOnce = async (
+  value: IrExpr,
+  ctx: ExprLowerCtx,
+  prefix: string,
+  body: (value: IrExpr) => IrExpr | Promise<IrExpr>,
+  bindingType?: IrType
+): Promise<IrExpr> => {
   // A projection of an already bound local has no further JavaScript
   // effects in the plain-data model. Preserve the projection in the VC.
-  if (value.kind === "field" && (value.target.kind === "var" || (value.target.kind === "field" && value.target.target.kind === "var"))) return body(value)
+  if (value.kind === "field" && (value.target.kind === "var" || (value.target.kind === "field" && value.target.target.kind === "var"))) return await body(value)
   switch (value.kind) {
     case "var":
     case "result":
@@ -26,10 +32,10 @@ export const evaluateSourceOnce = (value: IrExpr, ctx: ExprLowerCtx, prefix: str
     case "real":
     case "string":
     case "null":
-      return body(value)
+      return await body(value)
     default: {
       const name = ctx.freshTemp?.(prefix) ?? `${prefix}_1`
-      return { kind: "let", name, value, ...(bindingType && bindingType.kind !== "unknown" ? { bindingType } : {}), body: body({ kind: "var", name }) }
+      return { kind: "let", name, value, ...(bindingType && bindingType.kind !== "unknown" ? { bindingType } : {}), body: await body({ kind: "var", name }) }
     }
   }
 }

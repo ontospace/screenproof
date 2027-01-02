@@ -1,6 +1,7 @@
 // Regression tests for core verifier gaps: vacuity tautologies, loop unrolling, sqrt lowering, and solver-noise sanitizing.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { sanitizeSolverCounterexample } from "../src/verify/counterexample-human"
 import { collectCfgEvents, lowerBodyToCfg, type CfgClassifier, type CfgStmt } from "../src/verify/symbolic-cfg"
 import { lowerMathCall } from "../src/verify/ts-dafny/lower-methods"
@@ -20,8 +21,8 @@ const maxWritesOnPath = (stmts: readonly CfgStmt[]): number => {
   return total
 }
 
-const lowerLoop = (code: string): ReturnType<typeof lowerBodyToCfg> => {
-  const sf = ts.createSourceFile("loop.ts", `function f(xs: number[]) { ${code} }`, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const lowerLoop = async (code: string): Promise<ReturnType<typeof lowerBodyToCfg>> => {
+  const sf = await parseSource("loop.ts", `function f(xs: number[]) { ${code} }`)
   const fn = sf.statements[0] as ts.FunctionDeclaration
   return lowerBodyToCfg(ts, sf, fn.body!, writeClassifier)
 }
@@ -33,13 +34,13 @@ describe("core verifier gaps", () => {
     expect(checkDafnyVacuity("method M(x: int) returns (r: int)\n  ensures r == x - 1\n{ r := x - 1; }").vacuous).toBe(false)
   })
 
-  test("symbolic CFG unrolls loops with events to two iterations", () => {
+  test("symbolic CFG unrolls loops with events to two iterations", async () => {
     for (const loop of ["for (const x of xs) { db.write(x) }", "while (xs.length > 0) { db.write(xs.pop()) }", "do { db.write(1) } while (xs.length > 0)"]) {
-      const lowered = lowerLoop(loop)
+      const lowered = await lowerLoop(loop)
       expect(collectCfgEvents(lowered.stmts).length).toBeGreaterThanOrEqual(2)
       expect(maxWritesOnPath(lowered.stmts)).toBeGreaterThanOrEqual(2)
     }
-    expect(lowerLoop("for (const x of xs) { console.log(x) }").branches).toHaveLength(0)
+    expect((await lowerLoop("for (const x of xs) { console.log(x) }")).branches).toHaveLength(0)
   })
 
   test("Math.sqrt lowers to a MathSqrt call", () => {

@@ -11,11 +11,11 @@ const source = (body: string) => [
 ${body}`,
   },
 ]
-const component = (body: string) => verifyReactComponent(source(body)[0]!.code, { fileName: "Events.tsx" })
+const component = async (body: string) => verifyReactComponent(source(body)[0]!.code, { fileName: "Events.tsx" })
 
 test("a single click batches its capture and bubble listeners in the order they actually run", async () => {
   for (const capture of [true, false]) {
-    const run = (body: string) =>
+    const run = async (body: string) =>
       component(`export function Step(){
       const [n,write]=useState(0)
       const increment=()=>write(n+1)
@@ -42,7 +42,7 @@ test("a single click batches its capture and bubble listeners in the order they 
 }, 30000)
 
 test("inherited listener guards use the dispatched target, and disabled controls do not dispatch a click", async () => {
-  const run = (attribute: string) =>
+  const run = async (attribute: string) =>
     component(`export function Editor(){
     const [n,set]=useState(0)
     return <main onClick={e=>{
@@ -70,7 +70,7 @@ test("a cross-component reducer queue preserves event phase, target, cancellatio
     ["later", 1234],
     ["throw", 1234],
   ] as const) {
-    const run = (value: number) =>
+    const run = async (value: number) =>
       verifyIdentityLeak(
         source(`
       function Action({send}){
@@ -115,7 +115,7 @@ test("a cross-component reducer queue preserves event phase, target, cancellatio
 }, 30000)
 
 test("literal JSX whitespace survives expression evaluation and empty comments do not add child positions", async () => {
-  const result = (expression: string) =>
+  const result = async (expression: string) =>
     verifyIdentityLeak(
       source(`
     function Field({children}){return <input value={children}/>}
@@ -139,7 +139,7 @@ test("literal JSX whitespace survives expression evaluation and empty comments d
 test("effect setup and dependency cleanup visit children first, but subtree deletion visits parents first", async () => {
   for (const operation of ["setup", "update", "remove", "key"]) {
     const expectTrace = operation === "setup" || operation === "update" ? 21 : 12
-    const check = (trace: number) =>
+    const check = async (trace: number) =>
       verifyIdentityLeak(
         source(`
     import {useEffect,useRef} from "react"
@@ -181,7 +181,7 @@ test("effect setup and dependency cleanup visit children first, but subtree dele
 test("object and callback refs receive the same committed host as a listener, and detach on removal", async () => {
   for (const mode of ["object", "callback", "cleanup", "remove"]) {
     const remove = mode === "cleanup" || mode === "remove"
-    const check = (equal: boolean) =>
+    const check = async (equal: boolean) =>
       verifyIdentityLeak(
         source(`
     import {useRef} from "react"

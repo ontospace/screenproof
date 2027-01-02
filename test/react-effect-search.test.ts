@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test"
 import { verifyReactComponent, verifyReactEffectScenario } from "../src/verify/react"
 import { createDataflowProgram } from "../src/verify/ts-dataflow"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 
 const retry = `import {useEffect as after,useState as slot} from "react"
 import {useSnapshot as read} from "./store"
@@ -72,7 +72,7 @@ test("states reached only through an external provider have explicit assumptions
 })
 test("a resolved implementation, cancelled work or disabled rule cannot gain a synthetic provider witness", async () => {
   const fileName = "app.tsx"
-  const program = createDataflowProgram(ts, [
+  const program = await createDataflowProgram(ts, [
     { path: fileName, code: retry },
     { path: "store.ts", code: 'export function useSnapshot(){return {error:false,phase:"done",busy:false}}' },
   ])

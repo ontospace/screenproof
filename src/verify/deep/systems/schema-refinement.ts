@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../../lang/ts/async"
 import type { EngineReceipt, ProofLevel, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { lineOf, loadTypeScript, unwrapExpr, type SharedAstCache, type TsExpression, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -48,8 +49,8 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
     mitigation: "Run the installed server validator and browser form tests to confirm application-specific formats and serialization.",
   },
 ]
-type Fn = import("typescript").FunctionLikeDeclaration
-type Symbol = import("typescript").Symbol
+type Fn = import("../../../lang/ts").FunctionLikeDeclaration
+type Symbol = import("../../../lang/ts").Symbol
 interface ClientField {
   readonly line: number
   readonly tag: string
@@ -59,7 +60,7 @@ interface ClientField {
 }
 type PayloadValue = { readonly expr: TsExpression; readonly symbol?: Symbol }
 
-const attrText = (p: DataflowProgram, a: import("typescript").JsxAttribute): string | undefined => {
+const attrText = (p: DataflowProgram, a: import("../../../lang/ts").JsxAttribute): string | undefined => {
   const { ts } = p
   if (!a.initializer) return "true"
   if (ts.isStringLiteral(a.initializer)) return a.initializer.text
@@ -71,29 +72,29 @@ const attrText = (p: DataflowProgram, a: import("typescript").JsxAttribute): str
   return undefined
 }
 
-const literalObj = (p: DataflowProgram, raw: TsExpression, depth = 0): import("typescript").ObjectLiteralExpression | undefined => {
+const literalObj = async (p: DataflowProgram, raw: TsExpression, depth = 0): Promise<import("../../../lang/ts").ObjectLiteralExpression | undefined> => {
   const { ts } = p
   if (depth > 20) return undefined
   const e = unwrapExpr(ts, raw)
   if (ts.isObjectLiteralExpression(e)) return e
-  const def = ts.isIdentifier(e) ? p.symbolOf(e)?.valueDeclaration : undefined
-  return def && ts.isVariableDeclaration(def) && def.initializer && (def.parent.flags & ts.NodeFlags.Const) !== 0 ? literalObj(p, def.initializer, depth + 1) : undefined
+  const def = ts.isIdentifier(e) ? (await p.symbolOf(e))?.valueDeclaration : undefined
+  return def && ts.isVariableDeclaration(def) && def.initializer && (def.parent.flags & ts.NodeFlags.Const) !== 0 ? await literalObj(p, def.initializer, depth + 1) : undefined
 }
 
-const payload = (p: DataflowProgram, raw: TsExpression): Map<string, PayloadValue> | undefined => {
+const payload = async (p: DataflowProgram, raw: TsExpression): Promise<Map<string, PayloadValue> | undefined> => {
   const { ts } = p
-  const obj = literalObj(p, raw)
+  const obj = await literalObj(p, raw)
   if (!obj) return undefined
   const fields = new Map<string, PayloadValue>()
   for (const prop of obj.properties) {
     if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return undefined
     if (!ts.isIdentifier(prop.name) && !ts.isStringLiteral(prop.name)) return undefined
     if (ts.isShorthandPropertyAssignment(prop)) {
-      const symbol = p.checker.getShorthandAssignmentValueSymbol(prop)
+      const symbol = await p.checker.getShorthandAssignmentValueSymbol(prop)
       fields.set(prop.name.text, { expr: prop.name, ...(symbol !== undefined ? { symbol } : {}) })
     } else {
       const expr = unwrapExpr(ts, prop.initializer)
-      const symbol = ts.isIdentifier(expr) ? p.symbolOf(expr) : undefined
+      const symbol = ts.isIdentifier(expr) ? await p.symbolOf(expr) : undefined
       fields.set(prop.name.text, { expr, ...(symbol !== undefined ? { symbol } : {}) })
     }
   }
@@ -113,7 +114,7 @@ const nullDecode = (p: DataflowProgram, expr: TsExpression): string | undefined 
     return undefined
   return e.left.name.text
 }
-const checkNullableEncode = (p: DataflowProgram, field: string, raw: PayloadValue): { applicable: boolean; restore: boolean; incomplete: boolean } => {
+const checkNullableEncode = async (p: DataflowProgram, field: string, raw: PayloadValue): Promise<{ applicable: boolean; restore: boolean; incomplete: boolean }> => {
   const { ts } = p
   const bindingField = (symbol: Symbol | undefined): string | undefined => {
     const decl = symbol?.valueDeclaration
@@ -137,12 +138,12 @@ const checkNullableEncode = (p: DataflowProgram, field: string, raw: PayloadValu
   if (ts.isConditionalExpression(exp) && ts.isBinaryExpression(exp.condition)) {
     const { left, right, operatorToken } = exp.condition
     const pair = ts.isStringLiteral(left) && left.text === "" ? right : ts.isStringLiteral(right) && right.text === "" ? left : undefined
-    if (pair && ts.isIdentifier(pair) && bindingField(p.symbolOf(pair)) === field) {
+    if (pair && ts.isIdentifier(pair) && bindingField(await p.symbolOf(pair)) === field) {
       const positive = operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
       const negative = operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken
       const nullArm = positive ? exp.whenTrue : exp.whenFalse
       const valueArm = positive ? exp.whenFalse : exp.whenTrue
-      const own = (positive || negative) && ts.isIdentifier(valueArm) && p.symbolOf(pair) === p.symbolOf(valueArm)
+      const own = (positive || negative) && ts.isIdentifier(valueArm) && (await p.symbolOf(pair)) === (await p.symbolOf(valueArm))
       return { applicable: true, restore: own && nullArm.kind === ts.SyntaxKind.NullKeyword, incomplete: !own || nullArm.kind !== ts.SyntaxKind.NullKeyword }
     }
   }
@@ -176,20 +177,23 @@ const numericDomain = (field: FieldSchema, client: ClientField): { client: strin
   return { client: c, server: s, parse: (model) => extractModelNum(model, "v")?.toString() }
 }
 
-const stringDomain = (field: FieldSchema, client: ClientField): { client: string; server: string; parse: (model: string | undefined) => string | undefined } | undefined => {
+const stringDomain = (
+  field: FieldSchema,
+  client: ClientField
+): { client: string; server: string; parse: (model: string | undefined) => string | undefined } | { readonly unsupported: string } | undefined => {
   const inputType = client.attrs.get("type") ?? "text"
   if (!["text", "search", "email", "password", "tel"].includes(inputType) || client.tag !== "input") return undefined
   const min = numericAttr(client.attrs, "minLength")
   const max = numericAttr(client.attrs, "maxLength")
   const required = client.attrs.has("required") && client.attrs.get("required") !== "false"
   const pattern = client.attrs.get("pattern")
-  const regex = pattern !== undefined ? lowerPattern(pattern) : undefined
-  if (pattern !== undefined && regex === undefined) return undefined
+  const lowered = pattern !== undefined ? lowerPattern(pattern) : undefined
+  if (lowered !== undefined && "unsupported" in lowered) return lowered
   const clientBounds = and([
     `(str.in_re v ${INPUT_STRING})`,
     ...(min !== undefined && min >= 0 ? [`(>= (str.len v) ${Math.trunc(min)})`] : []),
     ...(max !== undefined && max >= 0 ? [`(<= (str.len v) ${Math.trunc(max)})`] : []),
-    ...(regex ? [`(str.in_re v ${regex})`] : []),
+    ...(lowered ? [`(str.in_re v ${lowered.regex})`] : []),
     ...(inputType === "email" ? [`(str.in_re v ${EMAIL})`] : []),
   ])
   const c = required ? `(and (> (str.len v) 0) ${clientBounds})` : `(or (= v "") ${clientBounds})`
@@ -226,24 +230,24 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
     for (const code of CODES) problem(code, 1, "TypeScript source parser is unavailable.")
     return report()
   }
-  const program = createDataflowProgram(ts, [{ path: fileName, code: input.source }])
+  const program = await createDataflowProgram(ts, [{ path: fileName, code: input.source }])
   const sf = program.getSourceFile(fileName)
   if (!sf) return report()
-  const definitions: NonNullable<ReturnType<typeof lowerSchemaObject>>[] = []
+  const definitions: NonNullable<Awaited<ReturnType<typeof lowerSchemaObject>>>[] = []
   const clients = new Map<string, ClientField[]>()
   const handlers = new Set<Fn>()
   const functions = new Set<Fn>()
   const posts: { owner: Fn | undefined; expr: TsExpression; line: number }[] = []
   const returns: { owner: Fn | undefined; expr: TsExpression; line: number }[] = []
-  const visit = (node: TsNode): void => {
+  const visit = async (node: TsNode): Promise<void> => {
     if (ts.isCallExpression(node) || ts.isObjectLiteralExpression(node)) {
-      const definition = lowerSchemaObject(program, sf, node)
+      const definition = await lowerSchemaObject(program, sf, node)
       if (definition) definitions.push(definition)
     }
     if (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node)) functions.add(node)
     if (ts.isReturnStatement(node) && node.expression) returns.push({ owner: owningFunction(program, node), expr: node.expression, line: lineOf(sf, node) })
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && knownGlobal(program, node.expression, "fetch") && node.arguments[1]) {
-      const opts = payload(program, node.arguments[1])
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && (await knownGlobal(program, node.expression, "fetch")) && node.arguments[1]) {
+      const opts = await payload(program, node.arguments[1])
       const body = opts?.get("body")?.expr
       if (
         body &&
@@ -251,7 +255,7 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
         ts.isPropertyAccessExpression(body.expression) &&
         body.expression.name.text === "stringify" &&
         ts.isIdentifier(body.expression.expression) &&
-        knownGlobal(program, body.expression.expression, "JSON") &&
+        (await knownGlobal(program, body.expression.expression, "JSON")) &&
         body.arguments.length === 1
       )
         posts.push({ owner: owningFunction(program, node), expr: body.arguments[0]!, line: lineOf(sf, node) })
@@ -264,7 +268,7 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
           if (!ts.isJsxAttribute(attr) || attr.name.getText(sf) !== "onSubmit" || !attr.initializer || !ts.isJsxExpression(attr.initializer)) continue
           const expr = attr.initializer.expression
           if (!expr) continue
-          const decl = ts.isIdentifier(expr) ? program.symbolOf(expr)?.valueDeclaration : undefined
+          const decl = ts.isIdentifier(expr) ? (await program.symbolOf(expr))?.valueDeclaration : undefined
           const fn = decl && ts.isVariableDeclaration(decl) ? decl.initializer : (decl ?? expr)
           if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn))) handlers.add(fn)
         }
@@ -305,11 +309,11 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
         }
       }
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(sf)
+  await visit(sf)
   for (const fn of functions) {
-    for (const status of checkSubmitStatus(program, fn)) {
+    for (const status of await checkSubmitStatus(program, fn)) {
       modeled ||= status.checked
       const line = lineOf(sf, fn)
       if (status.incomplete) problem("schema-unhandled-error-status", line, "An opaque operation or exploration bound prevents complete submit-status analysis.")
@@ -336,7 +340,7 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
   const outgoing = posts.filter((p) => p.owner !== undefined && (handlers.has(p.owner) || handlers.size === 0))
   const submits = outgoing.length > 0 ? outgoing : returns.filter((r) => r.owner !== undefined && handlers.has(r.owner))
   for (const submit of submits) {
-    const serialized = payload(program, submit.expr)
+    const serialized = await payload(program, submit.expr)
     if (!serialized) {
       problem("schema-roundtrip-loss", submit.line, "Cannot resolve the serialized form object.")
       continue
@@ -356,7 +360,7 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
         })
       }
       if (!entry || !field.nullable) continue
-      const check = checkNullableEncode(program, field.name, entry)
+      const check = await checkNullableEncode(program, field.name, entry)
       if (check.incomplete) problem("schema-roundtrip-loss", submit.line, `Cannot lower the inverse conversion for '${field.name}'.`)
       else if (check.applicable) {
         modeled = true
@@ -386,8 +390,16 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
             : field.type === "string"
               ? stringDomain(field, client)
               : undefined
-      if (!domain || client.dynamic || client.attrs.get("disabled") === "true" || client.attrs.get("readOnly") === "true" || client.attrs.get("multiple") === "true") {
-        for (const code of CODES.slice(0, 2)) problem(code, client.line, `Cannot lower all client constraints for field '${field.name}'.`)
+      const unsupported = domain && "unsupported" in domain ? `: pattern has unsupported ${domain.unsupported}` : ""
+      if (
+        !domain ||
+        "unsupported" in domain ||
+        client.dynamic ||
+        client.attrs.get("disabled") === "true" ||
+        client.attrs.get("readOnly") === "true" ||
+        client.attrs.get("multiple") === "true"
+      ) {
+        for (const code of CODES.slice(0, 2)) problem(code, client.line, `Cannot lower all client constraints for field '${field.name}'${unsupported}.`)
         continue
       }
       const logic = numeric ? "QF_LIRA" : "QF_SLIA"

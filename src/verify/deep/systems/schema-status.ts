@@ -1,16 +1,17 @@
+import { forEachChildAsync, mapAsync } from "../../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode } from "../../ast-utils"
 import type { DataflowProgram } from "../../ts-dataflow"
 import { knownGlobal, owningFunction } from "./financial-model"
 import { lowerResourceFlow } from "./resource-flow"
 
 type Primitive = number | boolean | "response"
-type Symbol = import("typescript").Symbol
-type Fn = import("typescript").FunctionLikeDeclaration
+type Symbol = import("../../../lang/ts").Symbol
+type Fn = import("../../../lang/ts").FunctionLikeDeclaration
 
-const flagSetter = (p: DataflowProgram, e: TsExpression): Symbol | undefined => {
+const flagSetter = async (p: DataflowProgram, e: TsExpression): Promise<Symbol | undefined> => {
   const { ts } = p
   if (!ts.isIdentifier(e)) return undefined
-  const symbol = p.symbolOf(e)
+  const symbol = await p.symbolOf(e)
   const decl = symbol?.valueDeclaration
   if (
     decl &&
@@ -26,39 +27,42 @@ const flagSetter = (p: DataflowProgram, e: TsExpression): Symbol | undefined => 
     if (
       stateName &&
       ts.isBindingElement(stateName) &&
-      ts.isIdentifier(stateName.name) &&
-      /(?:submit|sav|load|pending|busy)/i.test(stateName.name.text) &&
+      ts.isIdentifier(stateName.name!) &&
+      /(?:submit|sav|load|pending|busy)/i.test(stateName.name!.text) &&
       ts.isIdentifier(source.expression) &&
-      (knownGlobal(p, source.expression, "useState") || (source.expression.text === "useState" && (p.symbolOf(source.expression)?.declarations ?? []).some(ts.isImportSpecifier)))
+      ((await knownGlobal(p, source.expression, "useState")) ||
+        (source.expression.text === "useState" && ((await p.symbolOf(source.expression))?.declarations ?? []).some(ts.isImportSpecifier)))
     )
       return symbol
   }
   return undefined
 }
 
-export const checkSubmitStatus = (
+export const checkSubmitStatus = async (
   p: DataflowProgram,
   fn: Fn
-): readonly {
-  readonly setter: string
-  readonly checked: boolean
-  readonly incomplete: boolean
-  readonly witness?: string
-}[] => {
+): Promise<
+  readonly {
+    readonly setter: string
+    readonly checked: boolean
+    readonly incomplete: boolean
+    readonly witness?: string
+  }[]
+> => {
   const { ts } = p
   if (!fn.body) return []
   const flags = new Set<Symbol>()
-  const scan = (n: TsNode): void => {
+  const scan = async (n: TsNode): Promise<void> => {
     if (ts.isCallExpression(n) && n.arguments.length === 1 && n.arguments[0]!.kind === ts.SyntaxKind.TrueKeyword && owningFunction(p, n) === fn) {
-      const setter = flagSetter(p, n.expression)
+      const setter = await flagSetter(p, n.expression)
       if (setter) flags.add(setter)
     }
-    ts.forEachChild(n, scan)
+    await forEachChildAsync(n, scan)
   }
-  scan(fn.body)
+  await scan(fn.body)
   const cfg = flags.size > 0 ? lowerResourceFlow(p, fn) : undefined
   if (!cfg) return []
-  return [...flags].map((setter) => {
+  return await mapAsync([...flags], async (setter) => {
     let incomplete = false
     let checked = false
     let witness: string | undefined
@@ -77,32 +81,32 @@ export const checkSubmitStatus = (
         let response = prev.response
         let unknown = prev.unknown
         const env = new Map(prev.env)
-        const evaluate = (raw: TsExpression, depth = 0): Primitive | undefined => {
+        const evaluate = async (raw: TsExpression, depth = 0): Promise<Primitive | undefined> => {
           if (depth > 24) return undefined
           const e = unwrapExpr(ts, raw)
           if (ts.isNumericLiteral(e)) return Number(e.text)
           if (e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword) return e.kind === ts.SyntaxKind.TrueKeyword
-          if (ts.isIdentifier(e)) return env.get(p.symbolOf(e)!)
-          if (ts.isPropertyAccessExpression(e) && evaluate(e.expression, depth + 1) === "response") {
+          if (ts.isIdentifier(e)) return env.get((await p.symbolOf(e))!)
+          if (ts.isPropertyAccessExpression(e) && (await evaluate(e.expression, depth + 1)) === "response") {
             if (e.name.text === "status") return status
             if (e.name.text === "ok") return status >= 200 && status < 300
           }
           if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
-            const inner = evaluate(e.operand, depth + 1)
+            const inner = await evaluate(e.operand, depth + 1)
             return inner === undefined ? undefined : !inner
           }
           if (ts.isBinaryExpression(e)) {
-            const lhs = evaluate(e.left, depth + 1)
+            const lhs = await evaluate(e.left, depth + 1)
             if (e.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(e.left)) {
-              const rhs = evaluate(e.right, depth + 1)
-              const sym = p.symbolOf(e.left)
+              const rhs = await evaluate(e.right, depth + 1)
+              const sym = await p.symbolOf(e.left)
               if (sym && rhs === undefined) env.delete(sym)
               else if (sym && rhs !== undefined) env.set(sym, rhs)
               return rhs
             }
             const op = e.operatorToken.getText()
             if ((op === "&&" && lhs === false) || (op === "||" && lhs === true)) return lhs
-            const rhs = evaluate(e.right, depth + 1)
+            const rhs = await evaluate(e.right, depth + 1)
             if (lhs === undefined || rhs === undefined) return undefined
             if (op === "===" || op === "!==") return (lhs === rhs) === (op === "===")
             if (op === "&&" || op === "||") return op === "&&" ? lhs && rhs : lhs || rhs
@@ -114,12 +118,12 @@ export const checkSubmitStatus = (
             }
           }
           if (ts.isCallExpression(e) && ts.isIdentifier(e.expression)) {
-            if (knownGlobal(p, e.expression, "fetch")) {
+            if (await knownGlobal(p, e.expression, "fetch")) {
               response = true
               return "response"
             }
-            if (p.symbolOf(e.expression) === setter) {
-              const value = e.arguments[0] && evaluate(e.arguments[0], depth + 1)
+            if ((await p.symbolOf(e.expression)) === setter) {
+              const value = e.arguments[0] && (await evaluate(e.arguments[0], depth + 1))
               if (typeof value === "boolean") busy = value
               else unknown = true
             }
@@ -137,11 +141,11 @@ export const checkSubmitStatus = (
           for (const id of destinations) queue.push({ id, busy, response, unknown: true, env })
           incomplete = true
         } else if (node.kind === "branch") {
-          const condition = evaluate(node.expr)
+          const condition = await evaluate(node.expr)
           if (condition === undefined || Boolean(condition)) queue.push({ id: node.yes, busy, response, unknown: unknown || condition === undefined, env })
           if (condition === undefined || !condition) queue.push({ id: node.no, busy, response, unknown: unknown || condition === undefined, env })
         } else {
-          const result = evaluate(node.expr)
+          const result = await evaluate(node.expr)
           if (node.rejected !== undefined && result === "response" && status === -1) {
             queue.push({ id: node.rejected, busy, response, unknown, env })
             continue
@@ -150,7 +154,7 @@ export const checkSubmitStatus = (
             queue.push({ id: node.rejected, busy, response, unknown: true, env })
           }
           if (node.binding && ts.isIdentifier(node.binding) && result !== undefined) {
-            const id = p.symbolOf(node.binding)
+            const id = await p.symbolOf(node.binding)
             if (id) env.set(id, result)
           }
           queue.push({ id: node.next, busy, response, unknown, env })

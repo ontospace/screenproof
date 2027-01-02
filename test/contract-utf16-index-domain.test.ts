@@ -1,10 +1,11 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { lowerTsModule } from "../src/verify/ts-dafny/lower-stmt"
 import type { TsDafnyVerifyOptions, TsDafnyVerifyResult } from "../src/verify/ts-dafny/types"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 
-const verify = (name: string, code: string, options: TsDafnyVerifyOptions = {}) =>
+const verify = async (name: string, code: string, options: TsDafnyVerifyOptions = {}) =>
   verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 9000, ...options })
 
 const proved = (result: TsDafnyVerifyResult, subject: string): void => {
@@ -30,7 +31,7 @@ const suffix = String.raw`
 
 describe("UTF-16 index representation", () => {
   it("preserves the suffix-length relation through a local binding, a loop and a quantifier", async () => {
-    const lowered = lowerTsModule(ts, ts.createSourceFile("affine.ts", suffix, ts.ScriptTarget.ESNext, true))
+    const lowered = await lowerTsModule(ts, await parseSource("affine.ts", suffix))
     expect(lowered.trustNotes.filter((note) => note.kind === "utf16-index")).toEqual([])
     const safe = await verify("utf16-affine", suffix)
     proved(safe, "suffixMatches")
@@ -70,7 +71,7 @@ describe("UTF-16 index representation", () => {
         return text.startsWith("-") ? 1 : 0
       }
     `
-    const lowered = lowerTsModule(ts, ts.createSourceFile("call.ts", source, ts.ScriptTarget.ESNext, true))
+    const lowered = await lowerTsModule(ts, await parseSource("call.ts", source))
     expect(lowered.trustNotes.filter((note) => note.kind === "utf16-index")).toEqual([])
     const result = await verify("utf16-call", source)
     proved(result, "firstDigit")

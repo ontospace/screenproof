@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { emitter, emitterMethods } from "./emitter"
 import { fsMethod } from "./filesystem"
 import { RuntimeThrow, callable, isRef, isText, queueTarget, textOf, unbox, type Callable, type Code, type Native, type Ref, type Value } from "./model"
@@ -190,7 +190,7 @@ export const timer = (vm: Vm, target: Native, args: readonly Value[], node: Node
   return handle
 }
 
-export const storage = function* (vm: Vm, method: string, ref: Ref, args: readonly Value[], node: Node): Code<Value> {
+export const storage = async function* (vm: Vm, method: string, ref: Ref, args: readonly Value[], node: Node): Code<Value> {
   const r = vm.runtime
   if (method === "getStore") return r.readStore(ref, node)
   if (method === "disable") return r.unsupported(node, "Disabling AsyncLocalStorage needs context generations across active async resources.")
@@ -213,11 +213,11 @@ export const storage = function* (vm: Vm, method: string, ref: Ref, args: readon
   }
 }
 
-export const resource = function* (vm: Vm, method: string, receiver: Value, args: readonly Value[], node: Node): Code<Value> {
+export const resource = async function* (vm: Vm, method: string, receiver: Value, args: readonly Value[], node: Node): Code<Value> {
   const r = vm.runtime
   if (method === "snapshot") {
     const snapshot = r.stores
-    return r.internal("internal AsyncLocalStorage snapshot", [...snapshot.values()], function* (values, at) {
+    return r.internal("internal AsyncLocalStorage snapshot", [...snapshot.values()], async function* (values, at) {
       const bound: Callable = { kind: "bound", id: r.id(), target: callback(vm, values[0]), receiver: undefined, args: [], context: snapshot }
       return yield* vm.invoke(bound, values.slice(1), undefined, at)
     })
@@ -234,7 +234,7 @@ export const resource = function* (vm: Vm, method: string, receiver: Value, args
   return yield* vm.invoke(bound, args.slice(2), undefined, node)
 }
 
-export const arrayOperation = function* (vm: Vm, ref: Ref, method: string, args: readonly Value[], node: Node): Code<Value> {
+export const arrayOperation = async function* (vm: Vm, ref: Ref, method: string, args: readonly Value[], node: Node): Code<Value> {
   const r = vm.runtime
   const items = r.object(ref).items
   if (items === undefined) return r.unsupported(node, "Array operation requires a modeled array.")
@@ -311,7 +311,7 @@ export const stringOperation = (vm: Vm, receiver: Value, target: Native, args: r
   }
 }
 
-export const constructHost = function* (vm: Vm, target: Native, args: readonly Value[], node: Node): Code<Value> {
+export const constructHost = async function* (vm: Vm, target: Native, args: readonly Value[], node: Node): Code<Value> {
   const r = vm.runtime
   const { module, name } = target
   if (module === "events" && name === "EventEmitter") {

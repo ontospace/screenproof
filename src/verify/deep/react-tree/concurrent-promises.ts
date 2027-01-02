@@ -1,3 +1,4 @@
+import { filterAsync, someAsync } from "../../../lang/ts/async"
 import { render } from "../../react/lifecycle"
 import { describeValue, fork, literal, type Value } from "../../react/model"
 import { readSettlement } from "../../react/promises"
@@ -15,12 +16,12 @@ type Use = ReturnType<typeof calls>[number]
 const isUse = (event: Use) => apiName(event.target) === "react:use"
 const argument = (use: Use) => concrete(use.args[0] ?? literal(undefined))
 
-const asyncArgument = (fiber: Fiber, call: Use): boolean | undefined => {
+const asyncArgument = async (fiber: Fiber, call: Use): Promise<boolean | undefined> => {
   const v = argument(call)
   if (v.kind === "promise" || (v.kind === "atom" && v.intrinsic === "external-promise")) return true
   if (v.kind === "heap" && v.type === "context") return false
   const { ts } = fiber.rt.program
-  if (ts.isCallExpression(call.node) && call.node.arguments[0] !== undefined && fiber.rt.program.isPromiseType(call.node.arguments[0])) return true
+  if (ts.isCallExpression(call.node) && call.node.arguments[0] !== undefined && (await fiber.rt.program.isPromiseType(call.node.arguments[0]))) return true
   return undefined
 }
 
@@ -45,8 +46,8 @@ export const checkConcurrentUse = async (fiber: Fiber, evidence: DeepEvidence, o
   const { rt } = fiber
   const label = rt.component.name
   const candidates = calls(fiber.renderEvents).filter(isUse)
-  const uses = candidates.filter((call) => asyncArgument(fiber, call) === true)
-  const unresolved = candidates.filter((call) => asyncArgument(fiber, call) === undefined)
+  const uses = await filterAsync(candidates, async (call) => (await asyncArgument(fiber, call)) === true)
+  const unresolved = await filterAsync(candidates, async (call) => (await asyncArgument(fiber, call)) === undefined)
   for (const site of unresolved) {
     for (const rule of [LIVELOCK, SUSPENSE, ERROR]) evidence.incomplete(rule, site.node, label, "React.use input has no resolved Context or Thenable protocol.")
   }
@@ -100,18 +101,18 @@ export const checkConcurrentUse = async (fiber: Fiber, evidence: DeepEvidence, o
     retry.refSlots.clear()
     retry.memoSlots.clear()
     retry.updates = []
-    const retried = render(rt, retry, fiber.view.args, fiber.closure)
+    const retried = await render(rt, retry, fiber.view.args, fiber.closure)
     if (!retried.length) fail("No retry could be executed.")
     for (const next of retried) {
       const sequence = calls(next.state.events).filter(isUse)
-      const thenables = sequence.filter((use) => asyncArgument(fiber, use) === true)
+      const thenables = await filterAsync(sequence, async (use) => (await asyncArgument(fiber, use)) === true)
       const match = thenables[i]
       if (!match?.suspension) {
         fail("The retry did not reach the corresponding promise slot.")
         continue
       }
       const through = sequence.slice(0, sequence.indexOf(match) + 1)
-      if (through.some((use) => asyncArgument(fiber, use) === undefined)) {
+      if (await someAsync(through, async (use) => (await asyncArgument(fiber, use)) === undefined)) {
         fail("A retry read has an unresolved slot kind.")
         continue
       }

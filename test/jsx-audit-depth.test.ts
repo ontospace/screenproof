@@ -9,7 +9,7 @@ const project = (files: Readonly<Record<string, string>>) => ({
   readFile: (file: string) => files[file],
 })
 
-const audit = (files: Readonly<Record<string, string>>, options?: JsxAuditOptions) => {
+const audit = async (files: Readonly<Record<string, string>>, options?: JsxAuditOptions) => {
   const snapshot = project(files)
   return auditJsxDirectory(snapshot.rootDir, { ...options, files: snapshot.files, readFile: snapshot.readFile })
 }
@@ -140,8 +140,8 @@ describe("JSX snapshots and runtime entry states", () => {
 })
 
 describe("HTML and artifact language contexts", () => {
-  test("handles duplicate HTML attrs, escaped script state, and tag-specific URL sinks", () => {
-    const safe = auditBundleSecurity([
+  test("handles duplicate HTML attrs, escaped script state, and tag-specific URL sinks", async () => {
+    const safe = await auditBundleSecurity([
       {
         path: "example.html",
         content:
@@ -152,7 +152,7 @@ describe("HTML and artifact language contexts", () => {
     ])
     expect(safe.issues).toEqual([])
     expect(safe.proved.map(({ ruleId }) => ruleId).sort()).toEqual(["inline-script", "javascript-url", "leaked-secret", "missing-csp"])
-    const unsafe = auditBundleSecurity([
+    const unsafe = await auditBundleSecurity([
       { path: "example.html", content: '<body><img srcset="safe.png 1x, javascript:sentinel 2x">', headers: { "CONTENT-SECURITY-POLICY": " ; " } },
     ])
     expect(unsafe.issues.map(({ code, level }) => [code, level])).toEqual([
@@ -161,8 +161,8 @@ describe("HTML and artifact language contexts", () => {
     ])
   })
 
-  test("keeps unmodeled HTML contexts outside claims", () => {
-    const report = auditBundleSecurity([{ path: "legacy.html", content: '<frameset><frame src="old.html"></frameset>' }])
+  test("keeps unmodeled HTML contexts outside claims", async () => {
+    const report = await auditBundleSecurity([{ path: "legacy.html", content: "<svg><script>run()</script></svg>" }])
     expect(report.issues.map(({ code, severity, level }) => [code, severity, level]).sort()).toEqual([
       ["inline-script", "inconclusive", "unverified"],
       ["javascript-url", "inconclusive", "unverified"],
@@ -171,10 +171,16 @@ describe("HTML and artifact language contexts", () => {
     expect(report.proved).toEqual([expect.objectContaining({ ruleId: "leaked-secret", level: "static-ir-proved" })])
   })
 
-  test("lowers static inline script and stylesheet operands without treating comments as URLs", () => {
-    const safe = auditBundleSecurity([{ path: "safe.html", content: '<style>/* url(javascript:comment) */</style><script>/* "javascript:comment" */</script>' }])
+  test("reads frames from the browser tree of a frameset document", async () => {
+    const audit = async (url: string) => await auditBundleSecurity([{ path: "legacy.html", content: `<frameset><frame src="${url}"></frameset>` }], new Set(["javascript-url"]))
+    expect(await audit("old.html")).toMatchObject({ issues: [], proved: [{ ruleId: "javascript-url", level: "static-ir-proved" }] })
+    expect(await audit("java&Tab;script:x")).toMatchObject({ issues: [{ code: "javascript-url", severity: "error", line: 1 }], proved: [] })
+  })
+
+  test("lowers static inline script and stylesheet operands without treating comments as URLs", async () => {
+    const safe = await auditBundleSecurity([{ path: "safe.html", content: '<style>/* url(javascript:comment) */</style><script>/* "javascript:comment" */</script>' }])
     expect(safe.issues.some(({ code }) => code === "javascript-url")).toBe(false)
-    const unsafe = auditBundleSecurity([
+    const unsafe = await auditBundleSecurity([
       { path: "unsafe.html", content: '<style>main { background: url(javascript:sentinel) }</style><script>const value = "java" + "script:sentinel"</script>' },
     ])
     expect(unsafe.issues.filter(({ code }) => code === "javascript-url")).toEqual([

@@ -1,6 +1,7 @@
 // A scenario checks explicit exported calls against an additional module
 // graph. Its evidence is existential and cannot discharge a universal goal
 // or replace any result from the original graph.
+import { someAsync } from "../../lang/ts/async"
 import { createHash } from "node:crypto"
 import type { ReceiptClaim, TrustBoundaryItem } from "../../receipt"
 import type { DataflowProgram } from "../ts-dataflow"
@@ -34,7 +35,7 @@ export interface BranchScenarioResult {
 const digest = (data: string) => createHash("sha256").update(data).digest("hex")
 const ruleId = "ts/unreachable-or-assertion-fail"
 
-const linkedScenario = (prog: DataflowProgram, files: readonly AutoProofFile[], scenario: BranchScenario) => {
+const linkedScenario = async (prog: DataflowProgram, files: readonly AutoProofFile[], scenario: BranchScenario) => {
   const { ts } = prog
   if (!scenario.label.trim()) throw new TypeError("A branch scenario needs a name")
   const paths = new Map(files.map((f) => [f.path, f]))
@@ -50,18 +51,31 @@ const linkedScenario = (prog: DataflowProgram, files: readonly AutoProofFile[], 
       const source = f && prog.getSourceFile(f.path)
       if (!source || !f) throw new TypeError("Unknown importer " + importer)
       const edges = bySource.get(importer) ?? new Map(f.imports)
-      const found = source.statements.some((stmt) => {
+      const found = await someAsync(source.statements, async (stmt) => {
         if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) return false
         const ref = stmt.moduleSpecifier
-        return ref && ts.isStringLiteral(ref) && ref.text === specifier && !prog.checker.getSymbolAtLocation(ref)
+        return ref && ts.isStringLiteral(ref) && ref.text === specifier && !(await prog.checker.getSymbolAtLocation(ref))
       })
       // Supplying an explicit map replaces the project's automatic module
       // resolution. Keep the original edges, including literal dynamic imports.
-      if (!f.imports)
-        for (const ref of ts.preProcessFile(f.code, true, true).importedFiles) {
-          const target = prog.resolveSourceFile(importer, ref.fileName)
-          if (target) edges.set(ref.fileName, target.fileName)
+      if (!f.imports) {
+        const specs = new Set<string>()
+        const collect = (node: import("../ast-utils").TsNode): void => {
+          if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier))
+            specs.add(node.moduleSpecifier.text)
+          else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0]))
+            specs.add(node.arguments[0].text)
+          else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression))
+            specs.add(node.moduleReference.expression.text)
+          else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) specs.add(node.argument.literal.text)
+          ts.forEachChild(node, collect)
         }
+        collect(source)
+        for (const fileName of specs) {
+          const target = prog.resolveSourceFile(importer, fileName)
+          if (target) edges.set(fileName, target.fileName)
+        }
+      }
       if (!found || edges.has(specifier)) throw new TypeError("Scenario binding requires an unresolved import of " + specifier + " in " + importer)
       edges.set(specifier, path)
       bySource.set(importer, edges)
@@ -72,7 +86,7 @@ const linkedScenario = (prog: DataflowProgram, files: readonly AutoProofFile[], 
   const sources = [...files.map((f) => (bySource.has(f.path) ? { ...f, imports: bySource.get(f.path)! } : f)), ...modules]
   for (const call of scenario.calls) if (!paths.has(call.file)) throw new TypeError("A scenario call must enter original source")
   if (modules.length) {
-    const linked = getOrCreateDataflowProgram(ts, sources)
+    const linked = await getOrCreateDataflowProgram(ts, sources)
     for (const model of modules) {
       const source = linked.getSourceFile(model.path)
       if (!source || !ts.isExternalModule(source) || linked.program.getSyntacticDiagnostics(source).length)
@@ -93,7 +107,7 @@ export const runScenario = async (
   scenario: BranchScenario,
   options: AutoProofOptions
 ): Promise<BranchScenarioResult> => {
-  const { bindings, sources, graphDigest } = linkedScenario(prog, files, scenario)
+  const { bindings, sources, graphDigest } = await linkedScenario(prog, files, scenario)
   const traces = await replayBranchInputs(sources, scenario.calls, options)
   const pairs = new Map<string, Map<Reached["arm"], Reached>>()
   for (const t of traces)

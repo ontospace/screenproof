@@ -1,5 +1,8 @@
 // Built bundle security auditor checking XSS sinks, secrets, CSP directives, use-client boundaries, and Bun.* leaks.
 
+import { cspValues, headerPolicies, metaPolicy, type CspPolicy } from "../check/headers/csp"
+import { lowerHtml, type HtmlElement, type HtmlModel } from "./jsx-audit/html"
+
 export type BundleIssueCode = "xss-sink" | "javascript-url" | "leaked-secret" | "inline-script" | "missing-csp" | "weak-csp" | "use-client-server-leak" | "bun-global-leak"
 
 export interface BundleAssetInput {
@@ -66,49 +69,43 @@ const getHeaderCaseInsensitive = (headers: Readonly<Record<string, string | unde
   return undefined
 }
 
-const extractMetaCsp = (html: string): string | undefined => {
-  const metaMatch = /<meta\b[^>]*http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*content\s*=\s*["']([^"']*)["'][^>]*>/i.exec(html)
-  if (metaMatch?.[1] !== undefined) return metaMatch[1]
-  const reversed = /<meta\b[^>]*content\s*=\s*["']([^"']*)["'][^>]*http-equiv\s*=\s*["']Content-Security-Policy["'][^>]*>/i.exec(html)
-  return reversed?.[1]
-}
+/** The first nonempty policy that the browser reads from a meta element in the document head. */
+const extractMetaCsp = ({ elements }: HtmlModel): string | undefined =>
+  elements
+    .filter(({ tag, inHead, attributes }) => tag === "meta" && inHead && attributes.get("http-equiv")?.value.toLowerCase() === "content-security-policy")
+    .map(({ attributes }) => attributes.get("content")?.value)
+    .find((policy) => policy !== undefined && policy.trim() !== "")
 
-const parseCspDirectives = (csp: string): Map<string, string> => {
-  const map = new Map<string, string>()
-  for (const part of csp.split(";")) {
-    const trimmed = part.trim()
-    if (trimmed.length === 0) continue
-    const ws = trimmed.search(/\s/)
-    const key = (ws === -1 ? trimmed : trimmed.slice(0, ws)).toLowerCase()
-    const val = ws === -1 ? "" : trimmed.slice(ws).trim().toLowerCase()
-    map.set(key, val)
-  }
-  return map
-}
+const isInlineScript = ({ tag, namespace, attributes }: HtmlElement): boolean =>
+  tag === "script" && !(namespace === "html" ? attributes.has("src") : attributes.has("href") || attributes.has("xlink:href"))
 
-const auditCsp = (file: string, csp: string, issues: BundleAuditIssue[]): void => {
-  const directives = parseCspDirectives(csp)
-  const scriptSrc = directives.get("script-src") ?? directives.get("default-src") ?? ""
-  if (scriptSrc.length === 0) {
+/** Every policy applies, so a source is permitted only when no policy blocks it. */
+const auditCsp = (file: string, policies: readonly CspPolicy[], issues: BundleAuditIssue[]): void => {
+  const scriptSources = policies.flatMap((policy) => {
+    const sources = cspValues(policy, "script-src") ?? cspValues(policy, "default-src")
+    return sources === undefined ? [] : [sources]
+  })
+  const permits = (source: string): boolean => scriptSources.length > 0 && scriptSources.every((sources) => sources.includes(source))
+  const requires = (name: string, value: string): boolean => policies.some((policy) => cspValues(policy, name)?.join(" ") === value)
+  if (scriptSources.length === 0) {
     issues.push({ code: "weak-csp", severity: "warn", file, message: "CSP omits both script-src and default-src." })
   }
-  if (scriptSrc.includes("'unsafe-eval'")) {
+  if (permits("'unsafe-eval'")) {
     issues.push({ code: "weak-csp", severity: "error", file, message: "CSP script-src permits 'unsafe-eval'." })
   }
-  if (scriptSrc.includes("'unsafe-inline'")) {
+  if (permits("'unsafe-inline'")) {
     issues.push({ code: "weak-csp", severity: "warn", file, message: "CSP script-src permits 'unsafe-inline'." })
   }
-  if (/(?:^|\s)\*(?:\s|$)/.test(scriptSrc)) {
+  if (permits("*")) {
     issues.push({ code: "weak-csp", severity: "error", file, message: "CSP script-src allows wildcard '*'." })
   }
-  const objectSrc = directives.get("object-src")
-  if (objectSrc !== "'none'") {
+  if (!requires("object-src", "'none'")) {
     issues.push({ code: "weak-csp", severity: "warn", file, message: "CSP should set object-src 'none'." })
   }
-  if (!directives.has("frame-ancestors")) {
+  if (!policies.some((policy) => policy.has("frame-ancestors"))) {
     issues.push({ code: "weak-csp", severity: "warn", file, message: "CSP omits frame-ancestors directive." })
   }
-  if (directives.get("require-trusted-types-for") !== "'script'") {
+  if (!requires("require-trusted-types-for", "'script'")) {
     issues.push({ code: "weak-csp", severity: "warn", file, message: "CSP omits require-trusted-types-for 'script'." })
   }
 }
@@ -193,15 +190,19 @@ export const auditBuiltBundle = (assets: readonly BundleAssetInput[]): BundleAud
     }
 
     if (isHtml) {
-      if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(content)) {
+      const model = lowerHtml(content)
+      const inline = model.elements.find(isInlineScript)
+      if (inline !== undefined) {
         issues.push({
           code: "inline-script",
           severity: "warn",
           file: asset.path,
+          line: findLine(content, inline.offset),
           message: "HTML asset contains an inline <script> block.",
         })
       }
-      const csp = getHeaderCaseInsensitive(asset.headers, "content-security-policy") ?? extractMetaCsp(content)
+      const header = getHeaderCaseInsensitive(asset.headers, "content-security-policy")
+      const csp = header ?? extractMetaCsp(model)
       if (csp === undefined || csp.trim().length === 0) {
         issues.push({
           code: "missing-csp",
@@ -210,7 +211,7 @@ export const auditBuiltBundle = (assets: readonly BundleAssetInput[]): BundleAud
           message: "HTML asset has no Content-Security-Policy header or meta tag.",
         })
       } else {
-        auditCsp(asset.path, csp, issues)
+        auditCsp(asset.path, header === undefined ? [metaPolicy(csp)] : headerPolicies(header), issues)
       }
     }
   }

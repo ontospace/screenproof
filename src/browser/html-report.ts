@@ -1,6 +1,7 @@
 // Opt-in self-contained HTML visual failure replay report emitter (--html <file>).
 import { mkdirSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
+import { parseXml, XmlElement, XmlText } from "@rgrove/parse-xml"
 import type { CrawlReport } from "./crawler"
 import type { GeometryIssue, GeometryReport } from "./geometry-oracle"
 import type { BrowserCapabilityGap, LaunchedEngineKind } from "./launcher"
@@ -72,35 +73,34 @@ const ALLOWED_SVG_ATTRS = new Set([
   "class",
 ])
 const DATA_ATTR_RE = /^data-[a-z0-9-]+$/
-const SVG_TOKEN_RE = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^<>]*?)(\/?)>/g
-const SVG_ATTR_RE = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
-const UNSAFE_SVG_VALUE_RE = /(?:javascript|vbscript|data)\s*:|expression\s*\(|url\s*\(/i
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+const UNSAFE_SVG_VALUE_RE = /(?:javascript|vbscript|data):|expression\(|url\(|[<>]/i
 
-const safeFromCodePoint = (cp: number): string => (cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "")
-
-const decodeBasicEntities = (value: string): string =>
-  value
-    .replaceAll(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => safeFromCodePoint(Number.parseInt(hex, 16)))
-    .replaceAll(/&#([0-9]+);?/g, (_m, dec: string) => safeFromCodePoint(Number.parseInt(dec, 10)))
-    .replaceAll("&colon;", ":")
-    .replaceAll("&tab;", "")
-    .replaceAll("&newline;", "")
-
-const stripControlAndSpace = (raw: string): string => {
-  let out = ""
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i)
-    if (code > 32 && code !== 127) out += raw[i] ?? ""
-  }
-  return out
-}
-
-const hasUnsafeSvgValue = (rawValue: string): boolean => {
-  const normalized = stripControlAndSpace(decodeBasicEntities(rawValue))
-  return UNSAFE_SVG_VALUE_RE.test(normalized) || normalized.includes("<") || normalized.includes(">")
-}
+/** A browser ignores white space and control characters in a URL scheme, so the check does not see them. */
+const hasUnsafeSvgValue = (value: string): boolean => UNSAFE_SVG_VALUE_RE.test(value.replaceAll(/[\p{Cc}\s]/gu, ""))
 
 const escapeHtml = (value: string): string => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;")
+
+const isSafeSvgAttribute = (name: string, value: string): boolean => {
+  const lower = name.toLowerCase()
+  if (lower === "xmlns" && value !== SVG_NAMESPACE) return false
+  return (ALLOWED_SVG_ATTRS.has(lower) || DATA_ATTR_RE.test(lower)) && !hasUnsafeSvgValue(value)
+}
+
+/** Write one element from allowed names and escaped values only. Undefined means that some part is not allowed. */
+const printSvgElement = (element: XmlElement): string | undefined => {
+  const tag = element.name.toLowerCase()
+  const attributes = Object.entries(element.attributes)
+  if (!ALLOWED_SVG_TAGS.has(tag) || !attributes.every(([name, value]) => isSafeSvgAttribute(name, value))) return undefined
+  let content = ""
+  for (const child of element.children) {
+    if (child instanceof XmlText && child.text.trim().length === 0) continue
+    const printed = child instanceof XmlElement ? printSvgElement(child) : undefined
+    if (printed === undefined) return undefined
+    content += printed
+  }
+  return `<${tag}${attributes.map(([name, value]) => ` ${escapeHtml(name)}="${escapeHtml(value)}"`).join("")}>${content}</${tag}>`
+}
 
 /** Strictly sanitize an optional inline SVG mark or fall back to the built-in prism mark. */
 const resolveSvgMark = (raw: string | undefined): string => {
@@ -108,67 +108,16 @@ const resolveSvgMark = (raw: string | undefined): string => {
   const trimmed = raw.trim()
   const builtin = Object.hasOwn(BUILTIN_SVG_MARKS, trimmed) ? BUILTIN_SVG_MARKS[trimmed] : undefined
   if (builtin !== undefined) return builtin
-  if (!/^<svg[\s>]/i.test(trimmed) || !/<\/svg\s*>$/i.test(trimmed)) return DEFAULT_SVG_MARK
-  if (trimmed.includes("<!--") || trimmed.includes("<!") || trimmed.includes("<?")) return DEFAULT_SVG_MARK
-
-  SVG_TOKEN_RE.lastIndex = 0
-  const out: string[] = []
-  const stack: string[] = []
-  let cursor = 0
-  let rootSeen = false
-
-  for (let match = SVG_TOKEN_RE.exec(trimmed); match !== null; match = SVG_TOKEN_RE.exec(trimmed)) {
-    const gap = trimmed.slice(cursor, match.index)
-    if (gap.trim().length > 0) return DEFAULT_SVG_MARK
-    cursor = match.index + match[0].length
-
-    const isClose = match[1] === "/"
-    const rawTag = match[2] ?? ""
-    const tag = rawTag.toLowerCase()
-    const rawAttrs = match[3] ?? ""
-    const isSelfClose = match[4] === "/"
-
-    if (!ALLOWED_SVG_TAGS.has(tag)) return DEFAULT_SVG_MARK
-    if (isClose) {
-      if (rawAttrs.trim().length > 0 || isSelfClose || stack.pop() !== tag) return DEFAULT_SVG_MARK
-      out.push(`</${tag}>`)
-      continue
-    }
-
-    if (!rootSeen) {
-      if (tag !== "svg") return DEFAULT_SVG_MARK
-      rootSeen = true
-    } else if (stack.length === 0) {
-      return DEFAULT_SVG_MARK
-    }
-
-    const attrsOut: string[] = []
-    SVG_ATTR_RE.lastIndex = 0
-    let attrCursor = 0
-    for (let am = SVG_ATTR_RE.exec(rawAttrs); am !== null; am = SVG_ATTR_RE.exec(rawAttrs)) {
-      if (rawAttrs.slice(attrCursor, am.index).trim().length > 0) return DEFAULT_SVG_MARK
-      attrCursor = am.index + am[0].length
-      const attrName = am[1] ?? ""
-      const lowerAttr = attrName.toLowerCase()
-      if (lowerAttr.startsWith("on")) return DEFAULT_SVG_MARK
-      if (!ALLOWED_SVG_ATTRS.has(lowerAttr) && !DATA_ATTR_RE.test(lowerAttr)) return DEFAULT_SVG_MARK
-      const attrValue = am[2] ?? am[3] ?? am[4] ?? ""
-      if (lowerAttr === "xmlns" && attrValue !== "http://www.w3.org/2000/svg") return DEFAULT_SVG_MARK
-      if (hasUnsafeSvgValue(attrValue)) return DEFAULT_SVG_MARK
-      attrsOut.push(` ${escapeHtml(attrName)}="${escapeHtml(attrValue)}"`)
-    }
-    if (rawAttrs.slice(attrCursor).trim().length > 0) return DEFAULT_SVG_MARK
-
-    if (isSelfClose) {
-      out.push(`<${tag}${attrsOut.join("")} />`)
-    } else {
-      stack.push(tag)
-      out.push(`<${tag}${attrsOut.join("")}>`)
-    }
+  try {
+    // Keep comments, document types and declarations in the tree, so that the next check rejects them.
+    const { children } = parseXml(trimmed, { preserveComments: true, preserveDocumentType: true, preserveXmlDeclaration: true })
+    const [root] = children
+    if (children.length !== 1 || !(root instanceof XmlElement) || root.name.toLowerCase() !== "svg") return DEFAULT_SVG_MARK
+    return printSvgElement(root) ?? DEFAULT_SVG_MARK
+  } catch {
+    // Malformed XML, or a tree that is too deep.
+    return DEFAULT_SVG_MARK
   }
-
-  if (trimmed.slice(cursor).trim().length > 0 || !rootSeen || stack.length !== 0) return DEFAULT_SVG_MARK
-  return out.join("")
 }
 
 const renderIssueRows = (issues: readonly GeometryIssue[]): string => {

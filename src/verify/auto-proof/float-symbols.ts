@@ -1,7 +1,7 @@
 import { concreteValue, nullish, OBJECT, textValue, UNDEF, value, type ExprFlow, type FloatModel, type FlowState, type Value } from "./float-model"
 import { constOf } from "./float-terms"
 import { SYNTHETIC_LIB_PATH } from "../ts-dataflow/lib-source"
-import type { Identifier } from "typescript"
+import type { Identifier } from "../../lang/ts"
 
 export type JsPropertyKey = string | symbol
 export const keyValue = (key: JsPropertyKey): Value => (typeof key === "symbol" ? value({ kind: "symbol", key }) : textValue(key))
@@ -10,9 +10,9 @@ const symbolCoercingOperators = new Set(["+", "-", "*", "/", "%", "**", ">", "<"
 export const rejectsSymbolOperands = (op: string, a: Value, b: Value): boolean => symbolCoercingOperators.has(op) && (nonNullSymbol(a) || nonNullSymbol(b))
 
 const SYMBOL_CTOR = "@intrinsic:Symbol"
-export const isSymbolGlobal = (m: FloatModel, node: Identifier): boolean => {
+export const isSymbolGlobal = async (m: FloatModel, node: Identifier): Promise<boolean> => {
   if (node.text !== "Symbol") return false
-  const binding = m.prog.checker.getSymbolAtLocation(node)
+  const binding = await m.prog.checker.getSymbolAtLocation(node)
   return binding === undefined || Boolean(binding.declarations?.length && binding.declarations.every((d) => d.getSourceFile().fileName === SYNTHETIC_LIB_PATH))
 }
 const wellKnown = new Map<JsPropertyKey, symbol>(
@@ -72,7 +72,7 @@ const isPrimitive = (v: Value): boolean => v.kind === "number" || v.kind === "bo
 
 /** Symbol allocation and the registry use distinct identities. The registry
  * is local to this analysis and uses runtime string values as its keys. */
-export const callSymbol = (m: FloatModel, s: FlowState, target: Value, argument = UNDEF): ExprFlow[] | undefined => {
+export const callSymbol = async (m: FloatModel, s: FlowState, target: Value, argument = UNDEF): Promise<ExprFlow[] | undefined> => {
   const op = target.kind === "ref" && symbolReceiver(s, target.id) ? "allocate" : target.kind === "known-object" ? target.symbolMethod : undefined
   if (op === undefined) return
   const map = registry(m)
@@ -94,7 +94,7 @@ export const callSymbol = (m: FloatModel, s: FlowState, target: Value, argument 
   }
   if (!isPrimitive(argument)) {
     s.gaps.add("Symbol argument conversion is unmodelled")
-    m.opaqueEffects(s, "Symbol argument conversion", [argument], false)
+    await m.opaqueEffects(s, "Symbol argument conversion", [argument], false)
     return [{ state: s, value: m.unknown("Symbol conversion result") }, thrown]
   }
   const primitive = concreteValue(argument)

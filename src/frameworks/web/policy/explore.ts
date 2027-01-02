@@ -1,4 +1,5 @@
-import type { Type } from "typescript"
+import { mapAsync } from "../../../lang/ts/async"
+import type { Type } from "../../../lang/ts"
 import type { AnalysisInput } from "../../../kernel/analysis"
 import { Branch, Boundary, Decisions } from "../nav/model"
 import { BrowserPromise, JavaScriptThrow, type Value } from "../nav/values"
@@ -25,36 +26,36 @@ interface Result {
   readonly branch: Branch | undefined
 }
 
-const literals = (host: PolicyHost, type: Type): Value[] | undefined => {
+const literals = async (host: PolicyHost, type: Type): Promise<Value[] | undefined> => {
   const { ts } = host.program
   const flags = type.flags
   if (flags & ts.TypeFlags.Boolean) return [false, true]
-  if (flags & ts.TypeFlags.BooleanLiteral) return [host.program.checker.typeToString(type) === "true"]
+  if (flags & ts.TypeFlags.BooleanLiteral) return [(await host.program.checker.typeToString(type)) === "true"]
   if (flags & ts.TypeFlags.Undefined) return [undefined]
   if (flags & ts.TypeFlags.Null) return [null]
   if (type.isStringLiteral() || type.isNumberLiteral()) return [type.value]
   if (!type.isUnion()) return undefined
-  const parts = type.types.map((part) => literals(host, part))
+  const parts = await mapAsync(type.types, async (part) => await literals(host, part))
   if (parts.some((values) => values === undefined)) return undefined
   return [...new Set(parts.flat())]
 }
 
-const invoke = (host: PolicyHost, root: Root): void => {
-  const args = root.function.parameters.map((param) => {
-    const values = literals(host, host.program.checker.getTypeAtLocation(param))
+const invoke = async (host: PolicyHost, root: Root): Promise<void> => {
+  const args = await mapAsync(root.function.parameters, async (param) => {
+    const values = await literals(host, await host.program.checker.getTypeAtLocation(param))
     if (values === undefined || values.length === 0 || values.length > 12 || param.dotDotDotToken)
       throw new Boundary("The exported entry needs a finite source input domain.", param)
     if (param.initializer && !values.includes(undefined)) values.push(undefined)
     return values[host.decisions.select(values.length, "input " + param.name.getText())]
   })
-  const callable = root.binding === undefined ? host.vm.callable(root.function) : host.vm.lookup(root.binding, host.vm.frame(root.binding.getSourceFile()))
+  const callable = root.binding === undefined ? host.vm.callable(root.function) : await host.vm.lookup(root.binding, host.vm.frame(root.binding.getSourceFile()))
   if (!isCallable(callable)) return
   if (host.options.activation.entries.has(root.name)) host.grant(`declared trusted activation before ${root.name}`)
-  const result = host.vm.invoke(callable, args, root.function)
-  host.queue.drain()
+  const result = await host.vm.invoke(callable, args, root.function)
+  await host.queue.drain()
   if (result instanceof BrowserPromise && result.state !== "fulfilled") return
   const value = result instanceof BrowserPromise ? result.value : result
-  host.dom.mount(value)
+  await host.dom.mount(value)
   host.responseCookies(value, root.name, root.function)
 }
 
@@ -66,7 +67,7 @@ const pendingIssues = (project: Project, plan: Plan, reason: string): Issue[] =>
   return [...first.values()]
 }
 
-const execute = (
+const execute = async (
   project: Project,
   plan: Plan,
   root: Root | undefined,
@@ -74,7 +75,7 @@ const execute = (
   opts: AnalysisInput,
   active: ReadonlySet<Rule>,
   choices: readonly number[]
-): Result => {
+): Promise<Result> => {
   const replay = { plan: plan.path, root: root?.name ?? null, choices }
   const decisions = new Decisions(choices)
   const host = new PolicyHost(project.program, config, opts, active, decisions, project.site, plan.sourceSite, project.paths, plan.document?.html)
@@ -84,33 +85,33 @@ const execute = (
     if (plan.document?.html !== undefined) host.dom.loadMarkup(plan.document.html, plan.markupSite)
     const layers = host.dom.root.layers
     if (layers !== undefined && !permits(layers, "Scripts")) {
-      host.queue.drain()
+      await host.queue.drain()
       return { rows: host.rows.map((row) => ({ ...row, replay })), issues: host.issues, branch }
     }
     for (const [index, file] of plan.files.entries()) {
-      const state = host.vm.module(file)
+      const state = await host.vm.module(file)
       if (state.state === "pending") {
         if (index !== plan.files.length - 1) throw new Boundary("A dependency suspends during module initialization.", file)
-        host.queue.drain()
+        await host.queue.drain()
       }
       if (state.state === "rejected") return { rows: host.rows.map((row) => ({ ...row, replay })), issues: host.issues, branch }
       if (state.state === "pending") throw new Boundary("Module initialization cannot settle in the declared browser schedule.", file)
     }
-    host.queue.drain()
-    host.pageShow(false)
-    host.queue.drain()
+    await host.queue.drain()
+    await host.pageShow(false)
+    await host.queue.drain()
     // Export entries are independent public calls, each on a fresh initialization.
     if (root !== undefined) {
       try {
-        invoke(host, root)
+        await invoke(host, root)
       } catch (error) {
         if (!(error instanceof JavaScriptThrow)) throw error
       }
     }
     if (!config.activation.inputsDeclared && host.dom.hasUserInputListeners())
       issues.push(...pendingIssues(project, plan, "Declare inputEvents to explore the document's registered user-input callbacks."))
-    host.inputEvents()
-    host.finishLifecycle()
+    await host.inputEvents()
+    await host.finishLifecycle()
     host.runtime.checkPendingApis()
   } catch (error) {
     if (error instanceof Branch) branch = error
@@ -128,7 +129,7 @@ const execute = (
   return { rows: host.rows.map((row) => ({ ...row, replay })), issues: [...host.issues, ...issues], branch }
 }
 
-export const explore = (project: Project, plan: Plan, config: PolicyOptions, opts: AnalysisInput, active: ReadonlySet<Rule>): Pick<Result, "issues" | "rows"> => {
+export const explore = async (project: Project, plan: Plan, config: PolicyOptions, opts: AnalysisInput, active: ReadonlySet<Rule>): Promise<Pick<Result, "issues" | "rows">> => {
   const invalid = plan.problems.filter((problem) => problem !== "")
   if (invalid.length > 0) return { rows: [], issues: invalid.flatMap((reason) => pendingIssues(project, plan, reason)) }
   const rows: Reachable[] = []
@@ -145,7 +146,7 @@ export const explore = (project: Project, plan: Plan, config: PolicyOptions, opt
         return { rows, issues }
       }
       const path = queue.shift()!
-      const next = execute(project, plan, root, config, opts, active, path)
+      const next = await execute(project, plan, root, config, opts, active, path)
       if (next.branch !== undefined) {
         for (let index = 0; index < next.branch.count; index += 1) queue.push([...path, index])
       } else {
@@ -157,11 +158,11 @@ export const explore = (project: Project, plan: Plan, config: PolicyOptions, opt
   return { rows, issues }
 }
 
-export const replayObservation = (project: Project, target: Reachable, config: PolicyOptions, opts: AnalysisInput, active: ReadonlySet<Rule>): boolean => {
+export const replayObservation = async (project: Project, target: Reachable, config: PolicyOptions, opts: AnalysisInput, active: ReadonlySet<Rule>): Promise<boolean> => {
   const found = project.plans.find((plan) => plan.path === target.replay.plan)
   if (found === undefined) return false
   const root = found.roots.find((candidate) => candidate.name === target.replay.root)
-  const result = execute(project, found, root, config, opts, active, target.replay.choices)
+  const result = await execute(project, found, root, config, opts, active, target.replay.choices)
   return (
     result.branch === undefined &&
     result.rows.some(

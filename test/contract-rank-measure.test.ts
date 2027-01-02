@@ -1,5 +1,6 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { verifyTsModuleWithBayleaf, lowerTsModule } from "../src/verify/ts-dafny"
 import { createOrderCompiler } from "../src/verify/ts-dafny/order-module"
 import { verifyNativeBatches } from "../src/verify/ts-dafny/native-batch"
@@ -46,9 +47,9 @@ it("replays a failed loop exit against the checked rank obligation", async () =>
 
 it("does not treat an inferred metric as proof when the induction can stall", async () => {
   const source = input.replace("i++)", "i = i)")
-  const mod = lowerTsModule(ts, ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true), [], undefined, true)
+  const mod = await lowerTsModule(ts, await parseSource(filePath, source), [], undefined, true)
   const compiler = createOrderCompiler(mod, false, false, true)
-  const root = compiler.lower(mod.functions.find((f) => f.name === "anyMarked")!)
+  const root = await compiler.lower(mod.functions.find((f) => f.name === "anyMarked")!)
   expect(root).toBeDefined()
   const [proof] = await verifyNativeBatches(compiler.compiledModule(), [root!], opts)
   expect(proof?.verifiedFunctions).toEqual([])

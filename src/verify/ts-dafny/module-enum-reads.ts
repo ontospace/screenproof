@@ -1,3 +1,4 @@
+import { forEachAsync, forEachChildAsync } from "../../lang/ts/async"
 import type { TsExpression, TsModule, TsNode, TsSourceFile } from "../ast-utils"
 
 export const memberUses = (ts: TsModule) => {
@@ -38,10 +39,14 @@ export const memberUses = (ts: TsModule) => {
 
 /** A runtime enum object may escape or have a property changed, even when
  * TypeScript accepts its uses through a cast. Stop folding reads of that object. */
-export const mutableEnumObjects = (ts: TsModule, sources: readonly TsSourceFile[], binding: (expr: TsExpression) => string | undefined): ReadonlySet<string> => {
+export const mutableEnumObjects = async (
+  ts: TsModule,
+  sources: readonly TsSourceFile[],
+  binding: (expr: TsExpression) => string | undefined | Promise<string | undefined>
+): Promise<ReadonlySet<string>> => {
   const mutable = new Set<string>()
   const { valueUse, writes } = memberUses(ts)
-  const visit = (node: TsNode): void => {
+  const visit = async (node: TsNode): Promise<void> => {
     if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return
     const parent = node.parent
     const valueId =
@@ -50,7 +55,7 @@ export const mutableEnumObjects = (ts: TsModule, sources: readonly TsSourceFile[
       !(ts.isPropertyAccessExpression(parent) && parent.name === node) &&
       !(ts.isPropertyAssignment(parent) && parent.name === node)
     if (valueId || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      const site = binding(node)
+      const site = await binding(node)
       if (site !== undefined) {
         const use = valueUse(node)
         const member = use.parent
@@ -58,8 +63,8 @@ export const mutableEnumObjects = (ts: TsModule, sources: readonly TsSourceFile[
         if (!lookup || writes(member)) mutable.add(site)
       }
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  sources.forEach(visit)
+  await forEachAsync(sources, visit)
   return mutable
 }

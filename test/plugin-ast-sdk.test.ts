@@ -1,5 +1,6 @@
+import { someAsync } from "../src/lang/ts/async"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { createPluginAst, createPluginAstSync, defineConfig, definePlugin, defineRule, runRules, type PluginAstFile } from "../src/index"
 import { defineFrameworkPlugin, registerFrameworkPlugin, testFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/sdk"
 import { runFrameworkPlugins } from "../src/frameworks/index"
@@ -40,10 +41,10 @@ export default exprFn
 describe("plugin AST SDK", () => {
   test("createPluginAst and createPluginAstSync expose accurate imports, exports, and comment/string immunity", async () => {
     const ast = await createPluginAst("src/Widget.tsx", SAMPLE_TSX)
-    const syncAst = createPluginAstSync(ts, "src/Widget.tsx", SAMPLE_TSX)
+    const syncAst = await createPluginAstSync(ts, "src/Widget.tsx", SAMPLE_TSX)
     expect(createPluginAstSyncFromPlugins).toBe(createPluginAstSync)
     expect(ast.path).toBe("src/Widget.tsx")
-    expect(syncAst.sourceFile.fileName).toBe("src/Widget.tsx")
+    expect<string>(syncAst.sourceFile.fileName).toBe("src/Widget.tsx")
 
     expect(ast.hasImportFrom("react")).toBe(true)
     expect(ast.hasImportFrom("@acme/utils")).toBe(true)
@@ -202,16 +203,16 @@ export function run(db: { query?: (s: string) => void }, sql: (s: TemplateString
     }
   })
 
-  test("lazy cache reuses SourceFile across createPluginAstSync calls via SharedAstCache", () => {
+  test("lazy cache reuses SourceFile across createPluginAstSync calls via SharedAstCache", async () => {
     const cache = createAstCache(ts)
-    const a = createPluginAstSync(ts, "a.ts", "export const x = 1", undefined, cache)
-    const b = createPluginAstSync(ts, "a.ts", "export const x = 1", undefined, cache)
+    const a = await createPluginAstSync(ts, "a.ts", "export const x = 1", undefined, cache)
+    const b = await createPluginAstSync(ts, "a.ts", "export const x = 1", undefined, cache)
     expect(a.sourceFile).toBe(b.sourceFile)
     expect(cache.size()).toBe(1)
 
     const mapCache = new Map<string, ts.SourceFile>()
-    const m1 = createPluginAstSync(ts, "m.ts", "export const y = 2", undefined, mapCache)
-    const m2 = createPluginAstSync(ts, "m.ts", "export const y = 2", undefined, mapCache)
+    const m1 = await createPluginAstSync(ts, "m.ts", "export const y = 2", undefined, mapCache)
+    const m2 = await createPluginAstSync(ts, "m.ts", "export const y = 2", undefined, mapCache)
     expect(m1.sourceFile).toBe(m2.sourceFile)
     expect(mapCache.size).toBe(1)
   })
@@ -230,11 +231,11 @@ export function run(db: { query?: (s: string) => void }, sql: (s: TemplateString
         trustBoundary: "AST",
         needs: ["ast"],
         appliesTo: () => true,
-        run: (ctx) => {
+        run: async (ctx) => {
           legacyAst = ctx.ast("app.ts")
-          const ast = ctx.parseAst?.("app.ts")
+          const ast = await ctx.parseAst?.("app.ts")
           expect(ast).toBeDefined()
-          expect(ctx.parseAst?.("missing.ts")).toBeUndefined()
+          expect(await ctx.parseAst?.("missing.ts")).toBeUndefined()
           if (ast !== undefined) seen.push(ast)
           if (ast?.hasImportFrom("danger-pkg") && ast.findCalls("exec").length > 0) {
             return [
@@ -286,12 +287,12 @@ export function run(db: { query?: (s: string) => void }, sql: (s: TemplateString
           remediation: "Use safeOp instead.",
         },
       ],
-      cue: (ctx) => ctx.codeFiles.some((f) => ctx.parseAst?.(f)?.hasImportFrom("my-sdk") ?? false),
+      cue: async (ctx) => await someAsync(ctx.codeFiles, async (f) => (await ctx.parseAst?.(f))?.hasImportFrom("my-sdk") ?? false),
       verify: async (ctx) => {
         const findings = []
         for (const file of ctx.codeFiles) {
-          const ast = ctx.parseAst?.(file)
-          const byPath = ctx.parseAst?.(file.path)
+          const ast = await ctx.parseAst?.(file)
+          const byPath = await ctx.parseAst?.(file.path)
           expect(ast).toBeDefined()
           expect(ast?.sourceFile).toBe(byPath?.sourceFile)
           if (ast !== undefined) seenSources.push(ast.sourceFile)

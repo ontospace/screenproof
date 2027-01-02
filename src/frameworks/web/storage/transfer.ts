@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque, TRANSFER, seq, siteOf, type Projection } from "./model"
 import { Block, BufferValue, CanvasValue, View } from "./memory-values"
 import type { Scheduler } from "./scheduler"

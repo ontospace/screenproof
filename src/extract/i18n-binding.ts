@@ -1,4 +1,5 @@
-import type * as ts from "typescript"
+import { isTypeOnlyImport } from "../lang/ts/compat"
+import type * as ts from "../lang/ts"
 import { SYNTHETIC_LIB_PATH } from "../verify/ts-dataflow/lib-source"
 
 import { allocate, hasKind, opaque, type Adapter, type Context, type Env, type State, type Value } from "./i18n-model"
@@ -14,18 +15,18 @@ export const packageBinding = (packageName: string, name?: string): Value =>
       ? { kind: "adapter", packageName, ...(name === undefined || name === "default" || name === "export=" ? {} : { name }) }
       : opaque(`unmodeled import "${name ?? "*"}" from "${packageName}"`, /(?:^|[/@])(?:i18n|localization|translations?)(?:$|\/)/i.test(packageName))
 
-const moduleMember = (ctx: Context, symbol: ts.Symbol, name: string): ts.Symbol | undefined =>
-  ctx.execution.program.checker.getExportsOfModule(symbol).find((item) => item.getName() === name)
+const moduleMember = async (ctx: Context, symbol: ts.Symbol, name: string): Promise<ts.Symbol | undefined> =>
+  (await ctx.execution.program.checker.getExportsOfModule(symbol)).find((item) => item.getName() === name)
 
-const importFrom = (ctx: Context, state: State, specifier: ts.Expression, name: string | undefined, seen: ReadonlySet<ts.Symbol>): Value => {
+const importFrom = async (ctx: Context, state: State, specifier: ts.Expression, name: string | undefined, seen: ReadonlySet<ts.Symbol>): Promise<Value> => {
   const { ts: api, checker } = ctx.execution.program
   if (!api.isStringLiteralLike(specifier)) return opaque("nonliteral module specifier")
   if (translationPackage(specifier.text)) return packageBinding(specifier.text, name)
-  const source = checker.getSymbolAtLocation(specifier)
+  const source = await checker.getSymbolAtLocation(specifier)
   if (source) {
     if (name === undefined) return { kind: "module", symbol: source }
-    const member = moduleMember(ctx, source, name)
-    if (member) return readSymbol(ctx, state, member, seen)
+    const member = await moduleMember(ctx, source, name)
+    if (member) return await readSymbol(ctx, state, member, seen)
     return opaque(`module "${specifier.text}" has no resolved export "${name}"`)
   }
   return packageBinding(specifier.text, name)
@@ -56,9 +57,11 @@ export const nearestFunction = (env: Env): Env => {
   return scope
 }
 
-export const resolveIdentifier = (ctx: Context, node: ts.Identifier): ts.Symbol | undefined => {
+export const resolveIdentifier = async (ctx: Context, node: ts.Identifier): Promise<ts.Symbol | undefined> => {
   const { ts: api, checker } = ctx.execution.program
-  return api.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node)
+  return api.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? await checker.getShorthandAssignmentValueSymbol(node.parent)
+    : await checker.getSymbolAtLocation(node)
 }
 
 const inheritedRuntimeName = (ctx: Context, name: string): Value => {
@@ -92,35 +95,35 @@ const ambientTranslation = (name: string): Adapter | undefined => {
   return undefined
 }
 
-export const readIdentifier = (ctx: Context, state: State, node: ts.Identifier): Value => {
-  const symbol = resolveIdentifier(ctx, node)
-  return symbol ? readSymbol(ctx, state, symbol) : inheritedRuntimeName(ctx, node.text)
+export const readIdentifier = async (ctx: Context, state: State, node: ts.Identifier): Promise<Value> => {
+  const symbol = await resolveIdentifier(ctx, node)
+  return symbol ? await readSymbol(ctx, state, symbol) : inheritedRuntimeName(ctx, node.text)
 }
 
-export const attributeOfModule = (ctx: Context, state: State, namespace: ts.Symbol, name: string): Value => {
-  const member = moduleMember(ctx, namespace, name)
-  return member ? readSymbol(ctx, state, member) : opaque(`unresolved module export "${name}"`)
+export const attributeOfModule = async (ctx: Context, state: State, namespace: ts.Symbol, name: string): Promise<Value> => {
+  const member = await moduleMember(ctx, namespace, name)
+  return member ? await readSymbol(ctx, state, member) : opaque(`unresolved module export "${name}"`)
 }
 
-export const readSymbol = (ctx: Context, state: State, symbol: ts.Symbol, seen: ReadonlySet<ts.Symbol> = new Set()): Value => {
+export const readSymbol = async (ctx: Context, state: State, symbol: ts.Symbol, seen: ReadonlySet<ts.Symbol> = new Set()): Promise<Value> => {
   if (seen.has(symbol)) return opaque(`cyclic binding "${symbol.getName()}"`)
   const { ts: api, checker } = ctx.execution.program
   const decl = symbol.valueDeclaration ?? symbol.declarations?.[0]
   const next = new Set([...seen, symbol])
   if (decl) {
     if (api.isImportSpecifier(decl)) {
-      if (decl.isTypeOnly || decl.parent.parent.isTypeOnly) return opaque("translation binding is type-only", true)
-      return importFrom(ctx, state, decl.parent.parent.parent.moduleSpecifier, (decl.propertyName ?? decl.name).text, next)
+      if (decl.isTypeOnly || isTypeOnlyImport(decl.parent.parent)) return opaque("translation binding is type-only", true)
+      return await importFrom(ctx, state, decl.parent.parent.parent.moduleSpecifier, (decl.propertyName ?? decl.name).text, next)
     }
     if (api.isImportClause(decl)) {
-      return decl.isTypeOnly ? opaque("translation binding is type-only", true) : importFrom(ctx, state, decl.parent.moduleSpecifier, "default", next)
+      return isTypeOnlyImport(decl) ? opaque("translation binding is type-only", true) : await importFrom(ctx, state, decl.parent.moduleSpecifier, "default", next)
     }
-    if (api.isNamespaceImport(decl)) return importFrom(ctx, state, decl.parent.parent.moduleSpecifier, undefined, next)
-    if (api.isNamespaceExport(decl) && decl.parent.moduleSpecifier) return importFrom(ctx, state, decl.parent.moduleSpecifier, undefined, next)
+    if (api.isNamespaceImport(decl)) return await importFrom(ctx, state, decl.parent.parent.moduleSpecifier, undefined, next)
+    if (api.isNamespaceExport(decl) && decl.parent.moduleSpecifier) return await importFrom(ctx, state, decl.parent.moduleSpecifier, undefined, next)
     if (api.isExportSpecifier(decl)) {
-      if (decl.parent.parent.moduleSpecifier) return importFrom(ctx, state, decl.parent.parent.moduleSpecifier, (decl.propertyName ?? decl.name).text, next)
-      const local = checker.getExportSpecifierLocalTargetSymbol(decl)
-      if (local && local !== symbol) return readSymbol(ctx, state, local, next)
+      if (decl.parent.parent.moduleSpecifier) return await importFrom(ctx, state, decl.parent.parent.moduleSpecifier, (decl.propertyName ?? decl.name).text, next)
+      const local = await checker.getExportSpecifierLocalTargetSymbol(decl)
+      if (local && local !== symbol) return await readSymbol(ctx, state, local, next)
     }
     if (decl.getSourceFile().fileName === SYNTHETIC_LIB_PATH) return inheritedRuntimeName(ctx, symbol.getName())
     if ((api.getCombinedModifierFlags(decl as ts.Declaration) & api.ModifierFlags.Ambient) !== 0 || decl.getSourceFile().isDeclarationFile) {
@@ -150,11 +153,11 @@ export const readSymbol = (ctx: Context, state: State, symbol: ts.Symbol, seen: 
     return value
   }
   if ((symbol.flags & api.SymbolFlags.Alias) !== 0) {
-    const target = checker.getAliasedSymbol(symbol)
-    if (target && target !== symbol && target.getName() !== "unknown") return readSymbol(ctx, state, target, next)
+    const target = await checker.getAliasedSymbol(symbol)
+    if (target && target !== symbol && target.getName() !== "unknown") return await readSymbol(ctx, state, target, next)
   }
   if (decl && api.isFunctionDeclaration(decl) && !decl.body) return opaque(`external function "${symbol.getName()}"`)
-  const constant = decl && api.isEnumMember(decl) ? checker.getConstantValue(decl) : undefined
+  const constant = decl && api.isEnumMember(decl) ? await checker.getConstantValue(decl) : undefined
   if (constant !== undefined) return constant
   return opaque(`binding "${symbol.getName()}" has no reachable definition`)
 }
@@ -168,12 +171,12 @@ export const legacyParameter = (ctx: Context, parameter: ts.ParameterDeclaration
 
 export const legacyProperty = (ctx: Context, name: string): Value | undefined => (ctx.execution.legacy ? ambientTranslation(name) : undefined)
 
-export const makeEnum = (ctx: Context, state: State, declaration: ts.EnumDeclaration): Value => {
+export const makeEnum = async (ctx: Context, state: State, declaration: ts.EnumDeclaration): Promise<Value> => {
   const { ts: api, checker } = ctx.execution.program
   const fields = new Map<string, Value>()
   for (const member of declaration.members) {
     if (!api.isIdentifier(member.name) && !api.isStringLiteralLike(member.name) && !api.isNumericLiteral(member.name)) return opaque("enum has a dynamic member name")
-    const value = checker.getConstantValue(member)
+    const value = await checker.getConstantValue(member)
     if (value === undefined) return opaque("enum has a computed runtime value")
     fields.set(member.name.text, value)
     if (typeof value === "number") fields.set(String(value), member.name.text)

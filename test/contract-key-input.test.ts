@@ -1,9 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { lowerTsModule, verifyTsModuleWithBayleaf, type TsDafnyVerifyResult } from "../src/verify/ts-dafny"
 
 const filePath = "lib/key-input.ts"
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath, ts, backend: "native", timeoutMs: 15000 })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath, ts, backend: "native", timeoutMs: 15000 })
 const proof = async (source: string) => {
   const result = await verify(source)
   expect(result.status, result.reason).toBe("verified")
@@ -37,7 +38,7 @@ describe("input projections for dictionary observations", () => {
     expect(emitted).toMatch(/method list\(options: spKeyInput_\d+/)
     expect(emitted).toMatch(/datatype spKeyInput_\d+ = spKeyInput_\d+\(rows: Option<map<string, string>>, required: string, spOwn_rows: bool\)/)
     expect(emitted).toContain("SpKeySnapshot(options.rows.value")
-    const mod = lowerTsModule(ts, ts.createSourceFile(filePath, simple, ts.ScriptTarget.Latest, true))
+    const mod = await lowerTsModule(ts, await parseSource(filePath, simple))
     expect(mod.sourceFunctions?.get("list")?.params[0]?.type).toMatchObject({ kind: "named", name: "Options" })
     const wrong = await verify(simple.replace("return []", 'return ["wrong"]'))
     const witness = violation(wrong)

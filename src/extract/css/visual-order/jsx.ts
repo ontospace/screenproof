@@ -1,11 +1,12 @@
-import type { Node, SourceFile } from "typescript"
+import { flatMapAsync, mapAsync } from "../../../lang/ts/async"
+import type { Node, SourceFile } from "../../../lang/ts"
 import { isTsxRel, lineOf, resolveLocalTsImport, type TsModule } from "../../../verify/ast-utils"
 import { readDeclaration, readExport, readName } from "../../../verify/jsx-audit/bindings"
 import { makeModel, SourceExecution } from "../../../verify/jsx-audit/execution"
 import { bounded, type Path, type State } from "../../../verify/jsx-audit/model"
 import { exportSymbols, importsOf } from "../../../verify/jsx-audit/source-index"
 import { getOrCreateDataflowProgram, type DataflowFile } from "../../../verify/ts-dataflow"
-import { resolveCssPath } from "../paths"
+import { isStyleImport, resolveCssPath } from "../paths"
 import type { CssSite, CssSource } from "../syntax"
 import { mountJsxDocument, type JsxDocument } from "./jsx-dom"
 import { expandRender, JsxLayoutGap, visitRenderAssignments } from "./jsx-render"
@@ -33,26 +34,32 @@ const containsJsx = (ts: TsModule, node: Node): boolean => {
   return ts.forEachChild(node, (child) => containsJsx(ts, child) || undefined) === true
 }
 
-const scriptEntries = (execution: SourceExecution, state: State, source: SourceFile): readonly { name: string; values: readonly Path[] }[] => {
+const scriptEntries = async (execution: SourceExecution, state: State, source: SourceFile): Promise<readonly { name: string; values: readonly Path[] }[]> => {
   const { ts } = execution.model.program
   if (ts.isExternalModule(source)) {
-    return exportSymbols(execution.model, source)
-      .filter(({ flags }) => (flags & (ts.SymbolFlags.Value | ts.SymbolFlags.Alias)) !== 0)
-      .map(({ name }) => ({ name, values: readExport(execution.model, state, source, name) }))
+    return await mapAsync(
+      (await exportSymbols(execution.model, source)).filter(({ flags }) => (flags & (ts.SymbolFlags.Value | ts.SymbolFlags.Alias)) !== 0),
+      async ({ name }) => ({ name, values: await readExport(execution.model, state, source, name) })
+    )
   }
-  return source.statements.flatMap((node) => {
+  return await flatMapAsync(source.statements, async (node) => {
     if (ts.isFunctionDeclaration(node) && node.name !== undefined && node.body !== undefined)
-      return [{ name: node.name.text, values: readDeclaration(execution.model, state, node, node) }]
+      return [{ name: node.name.text, values: await readDeclaration(execution.model, state, node, node) }]
     if (!ts.isVariableStatement(node)) return []
-    return node.declarationList.declarations.flatMap(({ name }) => (ts.isIdentifier(name) ? [{ name: name.text, values: readName(execution.model, state, name) }] : []))
+    return await flatMapAsync(node.declarationList.declarations, async ({ name }) =>
+      ts.isIdentifier(name) ? [{ name: name.text, values: await readName(execution.model, state, name) }] : []
+    )
   })
 }
 
-const cssFile = (path: string): boolean => path.toLowerCase().endsWith(".css")
-
-export const lowerJsxDocuments = (ts: TsModule, code: readonly DataflowFile[], files: ReadonlyMap<string, CssSource>, options: JsxLayoutOptions): readonly JsxLayoutRoot[] => {
+export const lowerJsxDocuments = async (
+  ts: TsModule,
+  code: readonly DataflowFile[],
+  files: ReadonlyMap<string, CssSource>,
+  options: JsxLayoutOptions
+): Promise<readonly JsxLayoutRoot[]> => {
   const paths = new Set(code.map(({ path }) => path))
-  const program = getOrCreateDataflowProgram(ts, code)
+  const program = await getOrCreateDataflowProgram(ts, code)
   const sources = [...paths].flatMap((path) => program.getSourceFile(path) ?? [])
   const model = makeModel(program, sources, paths, options, false)
   const execution = new SourceExecution(model)
@@ -74,7 +81,7 @@ export const lowerJsxDocuments = (ts: TsModule, code: readonly DataflowFile[], f
       if (imports.has(path)) return
       imports.add(path)
       for (const { specifier, at } of importsOf(ts, module)) {
-        if (cssFile(specifier)) {
+        if (isStyleImport(specifier)) {
           const ref = resolveCssPath(path, specifier)
           const sheet = ref === undefined ? undefined : files.get(ref)
           if (sheet !== undefined) css.set(sheet.filePath, sheet)
@@ -90,7 +97,7 @@ export const lowerJsxDocuments = (ts: TsModule, code: readonly DataflowFile[], f
     if (
       options.onlyFiles !== undefined &&
       ![...imports].some((path) => options.onlyFiles?.has(path)) &&
-      ![...options.onlyFiles].some((path) => cssFile(path) || path.toLowerCase().endsWith(".svg"))
+      ![...options.onlyFiles].some((path) => isStyleImport(path) || path.toLowerCase().endsWith(".svg"))
     )
       continue
     const problem = spend()
@@ -105,7 +112,7 @@ export const lowerJsxDocuments = (ts: TsModule, code: readonly DataflowFile[], f
         line: 1,
         name: "JSX entry",
         documents: [],
-        issues: [{ file: owner, line: syntactic.start === undefined ? 1 : lineOf(source, syntactic.start), reason: "JSX source contains a syntax error." }],
+        issues: [{ file: owner, line: lineOf(source, syntactic.pos), reason: "JSX source contains a syntax error." }],
       })
       continue
     }
@@ -123,22 +130,18 @@ export const lowerJsxDocuments = (ts: TsModule, code: readonly DataflowFile[], f
     }
     model.observed.gaps.length = 0
     const rootGap = (): (CssSite & { reason: string })[] => getGroup("JSX entry", source).issues
-    for (const loaded of execution.load(execution.start(source), source)) {
+    for (const loaded of await execution.load(execution.start(source), source)) {
       if (loaded.value.kind === "throw") {
         rootGap().push({ file: owner, line: 1, reason: loaded.value.reason })
         continue
       }
-      for (const entry of scriptEntries(execution, loaded.state, source))
+      for (const entry of await scriptEntries(execution, loaded.state, source))
         for (const { state, value } of entry.values) {
           const at = value.kind === "function" ? value.fn : value.kind === "element" ? value.node : source
           const renderBearing = at !== source && containsJsx(ts, at)
           const returns =
             value.kind === "function"
-              ? bounded(
-                  model,
-                  at,
-                  execution.entryArguments(state, value).flatMap((args) => execution.invoke(args.state, value, args.value, at))
-                )
+              ? bounded(model, at, await flatMapAsync(await execution.entryArguments(state, value), async (args) => await execution.invoke(args.state, value, args.value, at)))
               : value.kind === "element" || value.kind === "record"
                 ? [{ state, value }]
                 : []
@@ -146,7 +149,7 @@ export const lowerJsxDocuments = (ts: TsModule, code: readonly DataflowFile[], f
             if (!renderBearing && result.value.kind !== "element" && result.value.kind !== "record") continue
             const group = getGroup(entry.name, at)
             try {
-              const expansions = expandRender(execution, result.state, result.value, at)
+              const expansions = await expandRender(execution, result.state, result.value, at)
               for (const expanded of expansions)
                 visitRenderAssignments(expanded, at, spend, (input) => {
                   try {

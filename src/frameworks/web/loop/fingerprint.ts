@@ -1,5 +1,5 @@
 import { Builtin, Closure, ListValue, RecordValue, Scope, Unknown, isScalar } from "../storage/values"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 
 export type HostFingerprint = (value: object) => readonly unknown[] | null | undefined
 

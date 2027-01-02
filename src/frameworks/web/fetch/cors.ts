@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { CORS, seq, term, units } from "./model"
 import { originTerm, type OriginInfo } from "./origins"
 import type { FetchHost } from "./host"

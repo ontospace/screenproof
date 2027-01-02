@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../lang/ts/async"
 import type { TsNode } from "./ast-utils"
 import type { ReactiveCheck } from "./symbolic-reactive-analysis"
 import { walkReactiveAst } from "./symbolic-reactive-bindings"
@@ -11,7 +12,7 @@ export interface ReferenceCheckSite {
 }
 
 /** Select callback entries whose lowered read/write or heap effects can reach a ref-observed slot. */
-export const referenceCheckSites = (program: ReactiveProgram): readonly ReferenceCheckSite[] => {
+export const referenceCheckSites = async (program: ReactiveProgram): Promise<readonly ReferenceCheckSite[]> => {
   const { ts, sf } = program.bindings
   const cellKinds = new Set([...program.cells.values()].flatMap((c) => (c.referenceRule === undefined ? [] : [c.referenceRule])))
   if (cellKinds.size === 0) return []
@@ -26,17 +27,17 @@ export const referenceCheckSites = (program: ReactiveProgram): readonly Referenc
   }
   if (program.bindings.framework === "svelte") {
     const top = sf.statements.filter((n) => ts.isExpressionStatement(n) && !program.callbacks.some((s) => s.node === n.expression))
-    add(sf, "<script>", { params: [], body: top.flatMap(program.lower.statement) })
+    add(sf, "<script>", { params: [], body: await flatMapAsync(top, program.lower.statement) })
     for (const site of program.callbacks) if (site.kind === "effect") add(site.node, site.nodeName, site.fn)
   }
-  walkReactiveAst(ts, sf, (n) => {
+  await walkReactiveAst(ts, sf, async (n) => {
     if (!(ts.isMethodDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) || !n.body) return
     if (program.bindings.framework === "angular" && !ts.isMethodDeclaration(n)) return
     if (program.callbacks.some((site) => site.node.arguments.some((arg) => arg === n))) return
     const parent = n.parent
     if (program.bindings.framework === "svelte" && !ts.isFunctionDeclaration(n) && !ts.isVariableDeclaration(parent)) return
     const name = n.name?.getText(sf) ?? (ts.isVariableDeclaration(parent) ? parent.name.getText(sf) : "callback")
-    add(n, name, program.lower.lowerFunction(n))
+    add(n, name, await program.lower.lowerFunction(n))
   })
   return out
 }

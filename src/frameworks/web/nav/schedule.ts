@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary, type Decisions } from "./model"
 import { BrowserPromise, JavaScriptThrow, type BrowserContext, type Evaluation, type Value } from "./values"
 
@@ -8,7 +8,7 @@ interface Job {
   readonly due: number
   readonly label: string
   readonly context: BrowserContext
-  readonly run: () => void
+  readonly run: () => Promise<unknown>
 }
 
 export class Scheduler {
@@ -27,21 +27,21 @@ export class Scheduler {
     readonly signal: AbortSignal | undefined
   ) {}
 
-  private job(queue: string, delay: number, label: string, run: () => void, context: BrowserContext): Job {
+  private job(queue: string, delay: number, label: string, run: () => Promise<unknown>, context: BrowserContext): Job {
     return { id: ++this.id, queue, due: this.now + delay, label, context, run }
   }
 
-  task(queue: string, delay: number, label: string, run: () => void, context = this.context): number {
+  task(queue: string, delay: number, label: string, run: () => Promise<unknown>, context = this.context): number {
     const job = this.job(queue, delay, label, run, context)
     this.jobs.push(job)
     return job.id
   }
 
-  microtask(label: string, run: () => void, context = this.context): void {
+  microtask(label: string, run: () => Promise<unknown>, context = this.context): void {
     this.micros.push(this.job("microtask", 0, label, run, context))
   }
 
-  onIdle(label: string, run: () => void, context: BrowserContext = {}): void {
+  onIdle(label: string, run: () => Promise<unknown>, context: BrowserContext = {}): void {
     this.idleJobs.push(() => this.job("user", 0, label, run, context))
   }
 
@@ -50,27 +50,27 @@ export class Scheduler {
     if (index >= 0) this.jobs.splice(index, 1)
   }
 
-  within<T>(context: BrowserContext, run: () => T): T {
+  async within<T>(context: BrowserContext, run: () => T | Promise<T>): Promise<T> {
     const previous = this.context
     this.context = context
     try {
-      return run()
+      return await run()
     } finally {
       this.context = previous
     }
   }
 
-  drain(): void {
+  async drain(): Promise<void> {
     while (this.micros.length !== 0 || this.jobs.length !== 0 || this.idleJobs.length !== 0) {
       if (this.signal?.aborted) throw new Boundary("Browser schedule verification was cancelled.")
       if (++this.steps > this.cap) throw new Boundary(`The browser schedule exceeded ${this.cap} jobs.`)
       const micro = this.micros.shift()
       if (micro !== undefined) {
-        this.run(micro)
+        await this.run(micro)
         continue
       }
       if (this.jobs.length === 0) {
-        this.run(this.idleJobs.shift()!())
+        await this.run(this.idleJobs.shift()!())
         continue
       }
       this.now = Math.max(this.now, Math.min(...this.jobs.map((job) => job.due)))
@@ -85,15 +85,15 @@ export class Scheduler {
         })
       const job = ready[this.decisions.select(ready.length, "ready browser task source")]!
       this.jobs.splice(this.jobs.indexOf(job), 1)
-      this.run(job)
+      await this.run(job)
     }
   }
 
-  private run(job: Job): void {
+  private async run(job: Job): Promise<void> {
     this.trace.push({ time: this.now, queue: job.queue, job: job.label })
-    this.within(job.context, () => {
+    await this.within(job.context, async () => {
       try {
-        job.run()
+        await job.run()
       } catch (error) {
         // Browser event-loop exceptions end the current job, without erasing
         // its effects or suppressing later jobs.
@@ -102,7 +102,7 @@ export class Scheduler {
     })
   }
 
-  wait(promise: BrowserPromise, label: string, run: () => void): void {
+  wait(promise: BrowserPromise, label: string, run: () => Promise<unknown>): void {
     const context = this.context
     const enqueue = (): void => this.microtask(label, run, context)
     if (promise.state === "pending") promise.waiters.push(enqueue)
@@ -116,7 +116,7 @@ export class Scheduler {
         this.settle(target, undefined, true)
         return
       }
-      this.wait(value, "adopt promise", () => this.settle(target, value.value, value.state === "rejected"))
+      this.wait(value, "adopt promise", async () => this.settle(target, value.value, value.state === "rejected"))
       return
     }
     if (!rejected && value !== null && typeof value === "object" && "fields" in value && value.fields.has("then"))
@@ -133,27 +133,31 @@ export class Scheduler {
     return promise
   }
 
-  start(evaluation: Evaluation, result = new BrowserPromise()): BrowserPromise {
-    const resume = (fulfilled: boolean, value: Value): void => {
+  async start(evaluation: Evaluation, result = new BrowserPromise()): Promise<BrowserPromise> {
+    const resume = async (fulfilled: boolean, value: Value): Promise<void> => {
       try {
-        const next = fulfilled ? evaluation.next(value) : evaluation.throw(new JavaScriptThrow(value))
+        const next = fulfilled ? await evaluation.next(value) : await evaluation.throw(new JavaScriptThrow(value))
         if (next.done) {
           this.settle(result, next.value)
           return
         }
         const { promise, node } = next.value
-        this.wait(promise, `await line ${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}`, () => resume(promise.state === "fulfilled", promise.value))
+        this.wait(
+          promise,
+          `await line ${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}`,
+          async () => await resume(promise.state === "fulfilled", promise.value)
+        )
       } catch (error) {
         if (!(error instanceof JavaScriptThrow)) throw error
         this.settle(result, error.value, true)
       }
     }
-    resume(true, undefined)
+    await resume(true, undefined)
     return result
   }
 
-  synchronous<T>(evaluation: Evaluation<T>, node: Node): T {
-    const next = evaluation.next()
+  async synchronous<T>(evaluation: Evaluation<T>, node: Node): Promise<T> {
+    const next = await evaluation.next()
     if (!next.done) throw new Boundary("This synchronous operation unexpectedly suspended.", node)
     return next.value
   }

@@ -1,7 +1,6 @@
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import { visitEffectSteps, type EffectPipeline } from "./ir"
-import type { EffectModelReport } from "./machine"
-import type { EffectWitness } from "./machine"
+import type { EffectModelReport, EffectWitness } from "./machine"
 
 export const EFFECT_LAYER_RULE = "effect/missing-layer-dependency"
 export const EFFECT_STREAM_GUARD_RULE = "effect/unguarded-stream"

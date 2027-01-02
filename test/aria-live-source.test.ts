@@ -13,7 +13,7 @@ export function Alerts(){
  return ${jsx}
 }
 `
-const inspect = (source: string, opts: Record<string, unknown> = {}) =>
+const inspect = async (source: string, opts: Record<string, unknown> = {}) =>
   liveAnalysis.run({ project: snapshot("Live.tsx", source), enabledRuleIds: new Set([liveId]), options: new Map([[liveId, opts]]) })
 const periodic = (dt: number, markup?: string) => component("const t=setInterval(()=>set(n=>n+1)," + dt + ");return ()=>clearInterval(t)", markup)
 test("a static assertive live region creates no spurious storm", async () => {

@@ -4,6 +4,7 @@ import { replaceLiteral } from "./float-string-code"
 import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise, typedRange } from "./float-array"
 export { readIndexed } from "./float-array"
 import type { TsExpression } from "../ast-utils"
+import { mayReadPosition, OPEN_LENGTH, openSlice } from "./float-open-sites"
 import { demand, observe, tagRead, type Lookup } from "./float-demand"
 import type { StoredObject } from "./float-heap-store"
 import { keyValue, symbolReadOnly, symbolReceiver, type JsPropertyKey } from "./float-symbols"
@@ -45,16 +46,16 @@ const keyOf = (v: Value): JsPropertyKey | undefined => {
 }
 const labelOf = (s: FlowState, v: Value): string | undefined => (v.kind === "ref" ? s.heap.get(v.id)?.label : v.kind === "string" ? (v.text ?? v.key) : undefined)
 
-export const readElement = (m: FloatModel, s: FlowState, node: import("typescript").ElementAccessExpression, recv: Value, ix: Value, frame?: Frame): Value => {
+export const readElement = async (m: FloatModel, s: FlowState, node: import("../../lang/ts").ElementAccessExpression, recv: Value, ix: Value, frame?: Frame): Promise<Value> => {
   demand(s, ix)
   const len = lengthsOf(recv, s)
   if (len === undefined) {
     const key = ix.kind === "string" ? ix.text : undefined
     if (recv.kind === "ref" && key !== undefined) {
       const object = s.heap.get(recv.id)
-      if (object !== undefined) return m.getField(s, recv.id, key)
+      if (object !== undefined) return await m.getField(s, recv.id, key)
     }
-    return m.unknown(`indexed read ${node.getText()}`)
+    if (recv.kind !== "opaque" || !(await mayReadPosition(m, node, ix))) return m.unknown(`indexed read ${node.getText()}`)
   }
   // Property keys are strings. In particular, null, undefined, false and "01" are
   // not equivalent to the numeric indices that Number(...) would produce.
@@ -69,14 +70,18 @@ export const readElement = (m: FloatModel, s: FlowState, node: import("typescrip
       node,
       code: "ts/bounds-out-of-range",
       lookup,
-      ...(index !== undefined ? { bad: not(validIndex(index, len)), witness: { index, [`${t}.length`]: len } } : { why: "index property-key conversion is unmodelled" }),
+      ...(len === undefined
+        ? { why: OPEN_LENGTH }
+        : index === undefined
+          ? { why: "index property-key conversion is unmodelled" }
+          : { bad: not(validIndex(index, len)), witness: { index, [`${t}.length`]: len } }),
       property: `0 <= ${node.argumentExpression.getText()} < ${t}.length and the index is integral`,
       message: `Index \`${node.argumentExpression.getText()}\` can be fractional or outside \`${t}\` in \`${node.getText()}\`.`,
       remediation: "Require Number.isInteger(index) and 0 <= index < length before indexing.",
     },
     frame
   )
-  return tagRead(index !== undefined ? readIndexed(m, s, recv, index) : m.unknown("non-numeric property key"), lookup)
+  return tagRead(index !== undefined ? await readIndexed(m, s, recv, index) : m.unknown("non-numeric property key"), lookup)
 }
 
 export const assertNonNull = (m: FloatModel, s: FlowState, node: TsExpression, v: Value, frame?: Frame): void => {
@@ -119,13 +124,13 @@ export const mutationCanContinue = (s: FlowState, recv: Value, name: string, arg
   return undefined
 }
 
-const mapEntry = (m: FloatModel, s: FlowState, o: ObjectState, key: Value): { present: Term; item: Value } | undefined => {
+const mapEntry = async (m: FloatModel, s: FlowState, o: ObjectState, key: Value): Promise<{ present: Term; item: Value } | undefined> => {
   const token = keyOf(key)
   if (token === undefined) return undefined
   const found = o.entries.get(token)
   if (found !== undefined) return { present: found.present, item: found.value }
   let present = o.mapCleared ? FALSE : m.fresh(`${o.label}.has(${String(token)})`, "Bool", o.input)
-  let item = o.element === undefined ? m.unknown(`${o.label} value`) : m.fromType(s, o.element, `${o.label}.get(${String(token)})`, o.input)
+  let item = o.element === undefined ? m.unknown(`${o.label} value`) : await m.fromType(s, o.element, `${o.label}.get(${String(token)})`, o.input)
   for (const e of o.entries.values()) {
     let eq = equalValues(key, e.key, "map")
     if (eq === undefined) {
@@ -189,13 +194,13 @@ export const observeGroup = (s: FlowState, o: ObjectState, key: Value, item: Val
   constrainEntries(s, o)
 }
 
-export const seedMapEntry = (m: FloatModel, s: FlowState, o: ObjectState, key: Value, item: Value): void => {
-  const previous = o.mapCleared ? containsKey(m, o, key) : mapEntry(m, s, o, key)?.present
+export const seedMapEntry = async (m: FloatModel, s: FlowState, o: ObjectState, key: Value, item: Value): Promise<void> => {
+  const previous = o.mapCleared ? containsKey(m, o, key) : (await mapEntry(m, s, o, key))?.present
   updateCount(m, s, o, previous, true)
   mutateMap(o, key, TRUE, item)
 }
 
-const mapCall = (m: FloatModel, s: FlowState, o: ObjectState, v: Value, method: string, args: readonly Value[]): Value | undefined => {
+const mapCall = async (m: FloatModel, s: FlowState, o: ObjectState, v: Value, method: string, args: readonly Value[]): Promise<Value | undefined> => {
   if (method === "clear" || method === "set" || method === "delete" || (method === "add" && o.isSet)) {
     if (method !== "clear") cardinality(m, s, o)
     o.written = true
@@ -211,15 +216,15 @@ const mapCall = (m: FloatModel, s: FlowState, o: ObjectState, v: Value, method: 
   const raw = args[0] ?? UNDEF
   const key = constOf(nullish(raw)) === undefined && knownGuard(s.facts, raw.nil) === false && knownGuard(s.facts, raw.undef) === false ? value(raw, FALSE, FALSE) : raw
   if (method === "add" && o.isSet) {
-    seedMapEntry(m, s, o, key, key)
+    await seedMapEntry(m, s, o, key, key)
     return v
   }
   if (method === "set") {
-    seedMapEntry(m, s, o, key, args[1] ?? UNDEF)
+    await seedMapEntry(m, s, o, key, args[1] ?? UNDEF)
     return v
   }
   if (method !== "get" && method !== "has" && method !== "delete") return undefined
-  const e = mapEntry(m, s, o, key)
+  const e = await mapEntry(m, s, o, key)
   if (method === "delete") {
     updateCount(m, s, o, e?.present ?? (o.mapCleared ? containsKey(m, o, key) : undefined), false)
     mutateMap(o, key, FALSE, UNDEF)
@@ -231,31 +236,31 @@ const mapCall = (m: FloatModel, s: FlowState, o: ObjectState, v: Value, method: 
 
 // A write to a typed array of optional values preserves absence. Keep the
 // lookup on the stored value so a subsequent consumer still has to prove it.
-const storeElement = (m: FloatModel, s: FlowState, target: StoredObject, v: Value) => {
+const storeElement = async (m: FloatModel, s: FlowState, target: StoredObject, v: Value) => {
   if (!v.reads) return
-  if (target.element && m.prog.checker.isTypeAssignableTo(m.prog.checker.getUndefinedType(), target.element)) observe(v)
+  if (target.element && (await m.prog.checker.isTypeAssignableTo(await m.prog.checker.getUndefinedType(), target.element))) observe(v)
   else demand(s, v)
 }
 
-export const collectionCall = (
+export const collectionCall = async (
   m: FloatModel,
   s: FlowState,
-  node: import("typescript").CallExpression,
+  node: import("../../lang/ts").CallExpression,
   recv: Value,
   method: string,
   args: readonly Value[],
   frame?: Frame
-): Value | undefined => {
+): Promise<Value | undefined> => {
   const o = recv.kind === "ref" ? s.heap.get(recv.id) : undefined
-  if (recv.kind === "ref" && o?.kind === "map") return mapCall(m, s, s.heap.edit(recv.id), recv, method, args)
+  if (recv.kind === "ref" && o?.kind === "map") return await mapCall(m, s, s.heap.edit(recv.id), recv, method, args)
   const len = lengthsOf(recv, s)
-  if (len === undefined) return undefined
+  if (len === undefined) return void (await openSlice(m, s, node, recv, method, args, OPEN_LENGTH, frame))
   if (method === "at") {
     const n = args[0] !== undefined ? toNumber(args[0]) : ZERO
     if (n === undefined) return undefined
     const i = truncated(n)
     const idx = choose(term("lt", i, ZERO), term("plus", len, i), i)
-    return readIndexed(m, s, recv, idx)
+    return await readIndexed(m, s, recv, idx)
   }
   if (recv.kind === "string" && recv.text !== undefined && (method === "replace" || method === "replaceAll")) return replaceLiteral(m, node, recv.text, method, args)
   if (recv.kind === "string" && recv.text !== undefined && (method === "indexOf" || method === "lastIndexOf" || method === "split")) {
@@ -278,7 +283,7 @@ export const collectionCall = (
   if (live || method === "slice" || ((method === "substring" || method === "substr") && recv.kind === "string")) {
     const a = args[0] === undefined ? ZERO : toNumber(args[0])
     const b = args[1] === undefined ? len : toNumber(args[1])
-    if (a === undefined || b === undefined) return undefined
+    if (a === undefined || b === undefined) return void (await openSlice(m, s, node, recv, method, args, "slice endpoint coercion is unmodelled", frame))
     const sub = method === "substring"
     const start = sub ? clip(truncated(a), ZERO, len) : relative(a, len)
     if (method === "substr" && recv.kind === "string") {
@@ -339,7 +344,7 @@ export const collectionCall = (
     if (raw === undefined && constOf(separator.undef) !== true) return undefined
     const parts: string[] = []
     for (let i = 0; i < n; i++) {
-      const item = readIndexed(m, s, recv, literal(i))
+      const item = await readIndexed(m, s, recv, literal(i))
       if (constOf(nullish(item)) === true) {
         parts.push("")
         continue
@@ -357,7 +362,7 @@ export const collectionCall = (
   }
   if (method === "push" || method === "unshift" || method === "splice" || method === "fill") {
     const offset = method === "splice" ? 2 : 0
-    for (const item of args.slice(offset, method === "fill" ? 1 : undefined)) storeElement(m, s, o, item)
+    for (const item of args.slice(offset, method === "fill" ? 1 : undefined)) await storeElement(m, s, o, item)
   }
   if (method === "filter" || method === "map" || method === "flat" || method === "flatMap") {
     const n = method === "map" ? len : m.fresh(`${node.getText()}.length`, "Float64", false)
@@ -377,7 +382,7 @@ export const collectionCall = (
     s.domains.push(term("or", not(match), term("gt", len, ZERO)))
     const ix = m.fresh("matching index", "Float64", false)
     s.domains.push(term("or", not(match), validIndex(ix, len)))
-    const got = readIndexed(m, s, recv, ix)
+    const got = await readIndexed(m, s, recv, ix)
     return value(got, all([match, got.nil]), any([not(match), got.undef]))
   }
   if (o.frozen) return undefined
@@ -419,7 +424,7 @@ export const collectionCall = (
   target.written = true
   if (method === "pop" || method === "shift") {
     const idx = method === "pop" ? term("minus", len, ONE) : ZERO
-    const datum = readIndexed(m, s, recv, idx)
+    const datum = await readIndexed(m, s, recv, idx)
     revise(target, { kind: "edit", source: snapshotArray(m, s, target), start: idx, removed: ONE, items: [] }, term("max", ZERO, term("minus", len, ONE)))
     return datum
   }
@@ -445,16 +450,16 @@ export const collectionCall = (
   return undefined
 }
 
-export const writeIndex = (m: FloatModel, s: FlowState, o: ObjectState, index: Term, rhs: Value): Term | undefined => {
+export const writeIndex = async (m: FloatModel, s: FlowState, o: ObjectState, index: Term, rhs: Value): Promise<Term | undefined> => {
   const len = o.length
   if (o.frozen || len === undefined) return
   if (o.view?.kind === "subarray") {
     const { source, start } = o.view
     if (source.kind !== "ref" || toNumber(rhs) === undefined) return
     const target = choose(validIndex(index, len), term("plus", start, index), literal(-1))
-    return writeIndex(m, s, s.heap.edit(source.id), target, rhs)
+    return await writeIndex(m, s, s.heap.edit(source.id), target, rhs)
   }
-  storeElement(m, s, o, rhs)
+  await storeElement(m, s, o, rhs)
   const ordinary = o.typedArrayKind === undefined
   const accepted = validIndex(index, ordinary ? literal(4294967295) : len)
   const size = ordinary ? choose(accepted, term("max", len, term("plus", index, ONE)), len) : len
@@ -464,7 +469,7 @@ export const writeIndex = (m: FloatModel, s: FlowState, o: ObjectState, index: T
   return TRUE
 }
 
-export const setProperty = (m: FloatModel, s: FlowState, recv: Value, name: JsPropertyKey, rhs: Value): Term | undefined => {
+export const setProperty = async (m: FloatModel, s: FlowState, recv: Value, name: JsPropertyKey, rhs: Value): Promise<Term | undefined> => {
   if (recv.kind !== "ref") return
   const stored = s.heap.get(recv.id)
   if (stored === undefined || stored.frozen) return
@@ -483,7 +488,7 @@ export const setProperty = (m: FloatModel, s: FlowState, recv: Value, name: JsPr
   }
   if (o.kind === "array" && o.length !== undefined && typeof name === "string" && /^(?:0|[1-9]\d*)$/.test(name) && Number(name) < 0xffff_ffff) {
     const ix = literal(Number(name))
-    return writeIndex(m, s, o, ix, rhs)
+    return await writeIndex(m, s, o, ix, rhs)
   }
   if (o.kind === "record" && recv.kind === "ref") s.edits.push({ id: recv.id, key: name, prior: o.fields.get(name), value: rhs })
   if (o.computed) o.computed = [...o.computed, { key: keyValue(name), item: rhs }]

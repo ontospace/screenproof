@@ -1,7 +1,8 @@
 // Shared LinearSpec adapter for Z3 and Bayleaf, with independent domain feasibility and exact witness replay.
+import { readSmtModel, smtRational } from "./smt-output"
 import { emitLayoutAssumptionsSmt2, emitLayoutDafny, emitLayoutSmt2, layoutIdentifiers, lowerLinearSpec, validateLinearSpec, type LinearSpec } from "../check/layout/constraints"
 import { checkExactLayout, checkLinearAssumptions, formatLinearWitness, replayLinearWitness, type LinearWitness } from "../check/layout/linear-proof"
-import { divRat, formatRat, negateRat, parseRat, type Rational } from "../check/layout/rational"
+import { formatRat } from "../check/layout/rational"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import { proveDafnyWithBayleaf, type BayleafBackend } from "./bayleaf"
 import type { VcCache } from "./cache"
@@ -47,34 +48,19 @@ const solverOptions = (opts: SolveLinearOptions, ruleId: string) => ({
   z3Path: opts.z3Path,
 })
 
-const evaluateModelTerm = (next: () => string | undefined, depth = 0): Rational | undefined => {
-  if (depth > 16) return undefined
-  const token = next()
-  if (token === undefined) return undefined
-  if (token !== "(") return parseRat(token)
-  const operation = next()
-  const left = evaluateModelTerm(next, depth + 1)
-  if (left === undefined) return undefined
-  if (operation === "-" && next() === ")") return negateRat(left)
-  if (operation !== "/") return undefined
-  const right = evaluateModelTerm(next, depth + 1)
-  if (right === undefined || right[0] === 0n || next() !== ")") return undefined
-  return divRat(left, right)
-}
-
-const readSmtWitness = (spec: LinearSpec, model: string | undefined): LinearWitness | undefined => {
-  if (model === undefined || model.length > 1_000_000) return undefined
+const readSmtWitness = (spec: LinearSpec, source: string | undefined): LinearWitness | undefined => {
+  if (source === undefined || source.length > 1_000_000) return undefined
+  const model = readSmtModel(source)
+  if (model === undefined) return undefined
   const assignment = new Map<string, string>()
-  const ids = layoutIdentifiers(spec.variables.map(({ name }) => name))
-  const term = /\s*(\(|\)|[^\s()]+)/y
-  const next = (): string | undefined => term.exec(model)?.[1]
-  for (const form of model.matchAll(/\(define-fun\s+([A-Za-z][A-Za-z0-9_]*)\s+\(\s*\)\s+Real\s+/g)) {
-    term.lastIndex = form.index + form[0].length
-    const value = evaluateModelTerm(next)
-    if (value === undefined || next() !== ")" || assignment.has(form[1]!)) return undefined
-    assignment.set(form[1]!, formatRat(value))
+  for (const [name, { sort, value }] of model) {
+    if (sort !== "Real") continue
+    const exact = smtRational(value)
+    if (exact === undefined) return undefined
+    assignment.set(name, formatRat(exact))
   }
-  // An unconstrained variable may be omitted. Replay checks whether zero is valid.
+  // The solver may omit an unconstrained variable. Replay checks whether zero is valid.
+  const ids = layoutIdentifiers(spec.variables.map(({ name }) => name))
   return Object.fromEntries([...ids].map(([name, id]) => [name, assignment.get(id) ?? "0"]))
 }
 

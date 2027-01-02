@@ -2,7 +2,7 @@
 // or presence tests. This is a search heuristic only. The caller must
 // evaluate the original DAG under JS semantics and, for a reported witness,
 // still run the exact pinned SMT query.
-import { readSmtConstantForms } from "../float-bindings"
+import { readSmtModel, smtBoolean, smtInteger } from "../smt-output"
 import { evalTerm, type Scalar, type SymbolTerm, type Term } from "./float-terms"
 
 type Guard = { readonly predicate: Term; readonly wanted: boolean }
@@ -34,12 +34,12 @@ const conjuncts = (facts: readonly Term[], goal: Term): Guard[] => {
 // for feasibility on its own.
 export const integerSeed = (model: string): Map<string, Scalar> => {
   const result = new Map<string, Scalar>()
-  for (const [name, sort, raw] of readSmtConstantForms(model, "spv_")) {
-    if (sort === "Bool" && (raw === "true" || raw === "false")) result.set("spv_" + name, raw === "true")
-    if (sort === "Int") {
-      const n = Number(raw.replace(/^\(- (\d+)\)$/, "-$1"))
-      if (Number.isInteger(n) && Math.abs(n) <= 2 ** 53) result.set("spv_" + name, n)
-    }
+  for (const [name, { sort, value }] of readSmtModel(model) ?? []) {
+    if (!name.startsWith("spv_")) continue
+    const truth = sort === "Bool" ? smtBoolean(value) : undefined
+    const integer = sort === "Int" ? smtInteger(value) : undefined
+    if (truth !== undefined) result.set(name, truth)
+    if (integer !== undefined && integer >= -(2n ** 53n) && integer <= 2n ** 53n) result.set(name, Number(integer))
   }
   return result
 }

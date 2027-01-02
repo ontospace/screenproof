@@ -1,4 +1,5 @@
-import type { Node, SourceFile } from "typescript"
+import { forEachChildAsync, mapAsync } from "../../../lang/ts/async"
+import type { Node, SourceFile } from "../../../lang/ts"
 import type { SourceBatch } from "../../../standard/define"
 import { resolveLocalTsImport } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
@@ -63,13 +64,13 @@ const ruleForMember = (name: string): readonly Rule[] => {
   return []
 }
 
-const inventoryOf = (program: DataflowProgram, ast: SourceFile): Inventory => {
+const inventoryOf = async (program: DataflowProgram, ast: SourceFile): Promise<Inventory> => {
   const { ts } = program
   const dependencies: string[] = []
   const available = new Set<Rule>()
   const exports = new Map<string, Node>()
   const candidates: Candidate[] = []
-  const importApi = new Map<import("typescript").Symbol, string>()
+  const importApi = new Map<import("../../../lang/ts").Symbol, string>()
   const noteModule = (text: string): void => {
     const module = builtinModule(text)
     if (module === undefined) dependencies.push(text)
@@ -81,7 +82,7 @@ const inventoryOf = (program: DataflowProgram, ast: SourceFile): Inventory => {
       const named = stmt.importClause?.namedBindings
       if (named !== undefined && ts.isNamedImports(named) && builtinModule(stmt.moduleSpecifier.text) !== undefined) {
         for (const element of named.elements) {
-          const symbol = program.checker.getSymbolAtLocation(element.name)
+          const symbol = await program.checker.getSymbolAtLocation(element.name)
           if (symbol !== undefined) importApi.set(symbol, element.propertyName?.text ?? element.name.text)
         }
       }
@@ -99,20 +100,20 @@ const inventoryOf = (program: DataflowProgram, ast: SourceFile): Inventory => {
     if (ts.isVariableStatement(stmt))
       for (const decl of stmt.declarationList.declarations) if (ts.isIdentifier(decl.name) && decl.initializer !== undefined) exports.set(decl.name.text, decl.initializer)
   }
-  const walk = (node: Node): void => {
+  const walk = async (node: Node): Promise<void> => {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const target = node.expression
       let name: string | undefined
       if (ts.isPropertyAccessExpression(target)) name = target.name.text
       else if (ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)) name = target.argumentExpression.text
       else if (ts.isIdentifier(target)) {
-        const symbol = program.checker.getSymbolAtLocation(target)
+        const symbol = await program.checker.getSymbolAtLocation(target)
         name = symbol !== undefined ? (importApi.get(symbol) ?? target.text) : target.text
         if (name === "require" && symbol === undefined && node.arguments?.[0] !== undefined && ts.isStringLiteralLike(node.arguments[0])) noteModule(node.arguments[0].text)
       }
       if (name !== undefined) for (const rule of ruleForMember(name)) candidates.push({ rule, node })
     }
-    if (ts.isIdentifier(node) && node.text === "process" && program.checker.getSymbolAtLocation(node) === undefined) available.add(TICK)
+    if (ts.isIdentifier(node) && node.text === "process" && (await program.checker.getSymbolAtLocation(node)) === undefined) available.add(TICK)
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
       const target = node.left.expression
       if (ts.isIdentifier(target) && target.text === "module" && node.left.name.text === "exports") exports.set("default", node.right)
@@ -120,9 +121,9 @@ const inventoryOf = (program: DataflowProgram, ast: SourceFile): Inventory => {
       else if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === "module" && target.name.text === "exports")
         exports.set(node.left.name.text, node.right)
     }
-    ts.forEachChild(node, walk)
+    await forEachChildAsync(node, walk)
   }
-  walk(ast)
+  await walk(ast)
   return { available, candidates, dependencies, exports }
 }
 
@@ -138,8 +139,8 @@ const moduleSources = (ctx: SourceBatch, program: DataflowProgram): ReadonlyMap<
   )
 }
 
-const workload = (program: DataflowProgram, sources: ReadonlyMap<string, Source>, enabled: ReadonlySet<Rule>, selected?: ReadonlySet<string>): Work[] => {
-  const inventories = new Map([...sources].map(([path, source]) => [path, inventoryOf(program, source.ast)]))
+const workload = async (program: DataflowProgram, sources: ReadonlyMap<string, Source>, enabled: ReadonlySet<Rule>, selected?: ReadonlySet<string>): Promise<Work[]> => {
+  const inventories = new Map(await mapAsync([...sources], async ([path, source]) => [path, await inventoryOf(program, source.ast)]))
   const known = new Set(sources.keys())
   const jobs: Work[] = []
   for (const [path, source] of sources) {
@@ -180,7 +181,7 @@ const fault = (r: Runtime, error: RuntimeThrow, anchor: Node): void => {
   r.record(anchor, "uncaught entry error", { error: describe(error.value) })
 }
 
-const runWork = (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): readonly unknown[] => {
+const runWork = async (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): Promise<readonly unknown[]> => {
   const modules = new Modules(r, sources)
   const { vm } = modules
   const anchor = job.entry?.node ?? job.source.ast
@@ -190,9 +191,9 @@ const runWork = (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): r
   let limit = 0
   let completed = false
   try {
-    const init = startAsync(vm, modules.initialize(job.source))
+    const init = await startAsync(vm, modules.initialize(job.source))
     r.object(init).promise!.observed = true
-    const initialized = drain(vm, job.source.ast, job.source.esm, init)
+    const initialized = await drain(vm, job.source.ast, job.source.esm, init)
     const state = r.object(init).promise!
     if (state.status === "rejected") {
       fault(r, new RuntimeThrow(state.result), anchor)
@@ -207,7 +208,7 @@ const runWork = (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): r
       r.issue(anchor, "The module did not reach a completed state before its exported entry could run.")
       return entryArgs
     }
-    const entry = modules.entry(job.source, job.entry.name)
+    const entry = await modules.entry(job.source, job.entry.name)
     if (!callable(entry)) {
       completed = true
       return entryArgs
@@ -216,15 +217,15 @@ const runWork = (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): r
     limit = r.id()
     const twice = r.enabled.has(EMITTER) || r.enabled.has(ALS)
     const overlap = twice && r.choose("request scheduling for " + job.entry.name, 2) === 1
-    const launch = (request: number): void => {
+    const launch = async (request: number): Promise<void> => {
       const before = r.request
       r.request = request
       try {
-        const args = entryInputs(vm, entry)
+        const args = await entryInputs(vm, entry)
         const supplied = args.map((arg) => describeInput(r, arg))
         entryArgs.push({ request, args: supplied })
         r.record(anchor, "call exported entry", { name: job.entry!.name, request, args: supplied })
-        const result = runCode(vm, vm.invoke(entry, args, undefined, anchor))
+        const result = await runCode(vm, vm.invoke(entry, args, undefined, anchor))
         if (isRef(result)) {
           const promise = r.object(result).promise
           if (promise !== undefined) promise.observed = true
@@ -234,14 +235,14 @@ const runWork = (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): r
         r.request = before
       }
     }
-    launch(1)
-    if (overlap) launch(2)
-    const after = drain(vm, anchor, false)
+    await launch(1)
+    if (overlap) await launch(2)
+    const after = await drain(vm, anchor, false)
     completed = after.complete
     if (twice && !overlap && after.idle) {
       split = r.listenerOps.length
-      launch(2)
-      completed = drain(vm, anchor, false).complete
+      await launch(2)
+      completed = (await drain(vm, anchor, false)).complete
     }
   } catch (error) {
     if (error instanceof RuntimeThrow) {
@@ -258,8 +259,8 @@ const runWork = (r: Runtime, sources: ReadonlyMap<string, Source>, job: Work): r
   return entryArgs
 }
 
-export const lowerNode = (ctx: SourceBatch, enabled: ReadonlySet<Rule>): Lowered => {
-  const program = getOrCreateDataflowProgram(ctx.ts, ctx.codeFiles)
+export const lowerNode = async (ctx: SourceBatch, enabled: ReadonlySet<Rule>): Promise<Lowered> => {
+  const program = await getOrCreateDataflowProgram(ctx.ts, ctx.codeFiles)
   const sources = moduleSources(ctx, program)
   const rows: Observation[] = []
   const issues: Issue[] = []
@@ -268,7 +269,7 @@ export const lowerNode = (ctx: SourceBatch, enabled: ReadonlySet<Rule>): Lowered
   const evaluationSteps = 20_000
   const selected = ctx.opts.onlyFiles
   const bounds = { choiceLimit, turnLimit, evaluationSteps }
-  for (const job of workload(program, sources, enabled, selected)) {
+  for (const job of await workload(program, sources, enabled, selected)) {
     if (ctx.opts.skipProve || ctx.opts.skipSmt || ctx.opts.signal?.aborted) {
       const reason = ctx.opts.signal?.aborted ? "Node host verification was cancelled." : "Node host kernel verification was disabled."
       for (const { rule, node } of job.candidates) issues.push({ rule, site: point(node.getSourceFile(), node.getStart()), reason })
@@ -295,7 +296,7 @@ export const lowerNode = (ctx: SourceBatch, enabled: ReadonlySet<Rule>): Lowered
       )
       let entryArgs: readonly unknown[] = []
       try {
-        entryArgs = runWork(r, sources, job)
+        entryArgs = await runWork(r, sources, job)
       } catch (error) {
         if (error instanceof Choice) {
           for (let value = 0; value < error.count; value++) tapes.push([...tape, value])

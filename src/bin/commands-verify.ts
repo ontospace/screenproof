@@ -1,4 +1,5 @@
 // Unified verification CLI commands (check, prove) with step opt-outs, auto-fuzz, optional crawl, autofix, baselines, and VC cache.
+import { scanExtensions } from "../kernel/project-sources"
 import { existsSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import type { CrawlReport, GeometryReport, LaunchedEngineKind } from "../browser/index"
@@ -69,7 +70,7 @@ interface PhaseRunInput {
 
 const runAnalysisPhases = async (input: PhaseRunInput) => {
   const { cli, scan, snapshot, effectiveConfig, skips, solverTimeoutMs, chart, resolvedMachines, onlyFiles, vcCache, signal } = input
-  const sharedAstCache = new Map<string, import("typescript").SourceFile>()
+  const sharedAstCache = new Map<string, import("../lang/ts").SourceFile>()
   const activePrefixes = DEEP_RULES.filter((p) => hasEnabledDeepPrefix(p, effectiveConfig.rules ?? {}, input.ruleSeverityMap))
   const otherDeep = new Set(
     getFrameworkPlugins("deep")
@@ -124,7 +125,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
     astCache: sharedAstCache,
     ...(onlyFiles ? { onlyFiles } : {}),
   }
-  const extractTask = () =>
+  const extractTask = async () =>
     skips.extract
       ? Promise.resolve(EMPTY_AUDIT)
       : runAutoExtractAudit({
@@ -141,7 +142,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
           ...authOpts,
           ...(onlyFiles ? { onlyFiles } : {}),
         })
-  const deepTask = () =>
+  const deepTask = async () =>
     skips.deep
       ? Promise.resolve(EMPTY_AUDIT)
       : runDeepAudit({
@@ -159,7 +160,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
     skips.fuzz || signal.aborted
       ? Promise.resolve(EMPTY_RECEIPT_PARTS)
       : fuzz.runMachines({ project: snapshot, runs, seed, twice: cli.twice, ...(onlyFiles ? { onlyFiles } : {}), signal })
-  const runUnsharded = () =>
+  const runUnsharded = async () =>
     Promise.all([verifyProject(baseVerifyOpts), skips.formal ? Promise.resolve(EMPTY_AUDIT) : runFormalVerifiers(formalOpts), extractTask(), deepTask(), fuzzTask()])
   if (!useShards) return runUnsharded()
   const [sh, proj, glob] = await Promise.all([
@@ -237,37 +238,41 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
 
   const deadline = createDeadlineSignal(callerSignal, cli.maxDuration)
   try {
-    const ignorePatterns = loaded.config.ignore ?? []
-    const scan = scanProjectFiles(absTarget, {
-      ignore: (rel) => ignorePatterns.some((pat) => matchGlob(pat, rel)),
-      ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
-      ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
-      signal: deadline.signal,
-    })
-    if (callerSignal.aborted) {
-      process.stderr.write("Cancelled.\n")
-      return EXIT_CANCELLED
-    }
-    const features = detectProjectFeatures(scan.rootDir, scan.files)
-    const snapshot = buildProjectSnapshot(scan, features)
-    const vcCache = sharedVcCache ?? resolveCache(cli, scan.rootDir)
-    const scoped = scopeFiles(cli, scan.rootDir)
-    if (!scoped.ok) {
-      process.stderr.write(scoped.error)
-      return EXIT_USAGE
-    }
-    const { onlyFiles, label: scopeLabel } = scoped
-    const sources = new Map<string, string>()
-    if (cli.fix)
-      for (const file of scan.files) {
-        if (onlyFiles !== undefined && !onlyFiles.has(file)) continue
-        const source = snapshot.readFile(file)
-        if (source !== undefined) sources.set(file, source)
-      }
-    const resolvedMachines = cli.machines.map((m) => (existsSync(resolve(scan.rootDir, m)) ? m : resolve(process.cwd(), m)))
-    const baseSkips = resolveSkipFlags(cli)
-    const discovered = await activateDiscoveredPlugins(scan.rootDir, resolveEffectiveConfig(loaded.config, cli.profile))
+    const discovered = await activateDiscoveredPlugins(resolveTargetDir(absTarget, isSingleFile), resolveEffectiveConfig(loaded.config, cli.profile))
     try {
+      const ignorePatterns = loaded.config.ignore ?? []
+      const scan = scanProjectFiles(absTarget, {
+        ignore: (rel) => ignorePatterns.some((pat) => matchGlob(pat, rel)),
+        ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
+        ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
+        signal: deadline.signal,
+        extensions: scanExtensions(
+          discovered.config,
+          getFrameworkPlugins().filter((p) => !BUILTIN_FRAMEWORK_PLUGINS.includes(p))
+        ),
+      })
+      if (callerSignal.aborted) {
+        process.stderr.write("Cancelled.\n")
+        return EXIT_CANCELLED
+      }
+      const features = detectProjectFeatures(scan.rootDir, scan.files)
+      const snapshot = buildProjectSnapshot(scan, features)
+      const vcCache = sharedVcCache ?? resolveCache(cli, scan.rootDir)
+      const scoped = scopeFiles(cli, scan.rootDir)
+      if (!scoped.ok) {
+        process.stderr.write(scoped.error)
+        return EXIT_USAGE
+      }
+      const { onlyFiles, label: scopeLabel } = scoped
+      const sources = new Map<string, string>()
+      if (cli.fix)
+        for (const file of scan.files) {
+          if (onlyFiles !== undefined && !onlyFiles.has(file)) continue
+          const source = snapshot.readFile(file)
+          if (source !== undefined) sources.set(file, source)
+        }
+      const resolvedMachines = cli.machines.map((m) => (existsSync(resolve(scan.rootDir, m)) ? m : resolve(process.cwd(), m)))
+      const baseSkips = resolveSkipFlags(cli)
       const effectiveConfig = discovered.config
       const ruleSelection = resolveRuleSelection(cli.rules, effectiveConfig)
       if (!ruleSelection.ok) {
@@ -438,7 +443,7 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
       }
 
       const coverage = scanCoverage(scan.files, scan.exclusions, onlyFiles)
-      return finalizeCheckRun({
+      return await finalizeCheckRun({
         sources,
         cli,
         target,
@@ -486,5 +491,5 @@ export const runCheckCommand = async (cli: ParsedCli, callerSignal: AbortSignal)
   const absTarget = resolve(cli.positionals[0] ?? ".")
   const rootDir = resolveTargetDir(absTarget, existsSync(absTarget) && statSync(absTarget).isFile())
   const vcCache = resolveCache(cli, rootDir)
-  return runWatchLoop({ rootDir, signal: callerSignal, onRun: () => runCheckOnce(cli, callerSignal, vcCache) })
+  return runWatchLoop({ rootDir, signal: callerSignal, onRun: async () => runCheckOnce(cli, callerSignal, vcCache) })
 }

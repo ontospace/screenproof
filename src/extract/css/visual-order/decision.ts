@@ -39,8 +39,9 @@ const rename = (expression: Dimension, prefix: string, shared: ReadonlyMap<strin
 }
 
 /** Relational proof over the same viewport and input metrics. Derived sizes
- * and CSS paths are independent in the two worlds. */
-export const combineWorlds = (before: TraceResult<unknown>, after: TraceResult<unknown>): Worlds => {
+ * and CSS paths are independent in the two worlds. A replaced font has
+ * independent metrics too. */
+export const combineWorlds = (before: TraceResult<unknown>, after: TraceResult<unknown>, replacedFonts: ReadonlySet<string> = new Set()): Worlds => {
   const left = new Map([
     ["vw", "vw"],
     ["vh", "vh"],
@@ -49,7 +50,7 @@ export const combineWorlds = (before: TraceResult<unknown>, after: TraceResult<u
   let index = 0
   for (const [key, first] of before.trace.styles.metricReferences) {
     const second = after.trace.styles.metricReferences.get(key)
-    if (first.kind !== "var" || second?.kind !== "var") continue
+    if (first.kind !== "var" || second?.kind !== "var" || [...replacedFonts].some((font) => key.startsWith(`${font}:`))) continue
     const id = `shared_font_${index++}`
     left.set(first.name, id)
     right.set(second.name, id)

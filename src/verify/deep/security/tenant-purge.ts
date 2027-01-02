@@ -1,5 +1,7 @@
 // Whole-app tenant-switch and logout 2-tenant non-interference hyperproperty verifier backed by real CFG-to-SMT2 lowering in Z3 QF_LIA.
-import type tsModule from "typescript"
+import { forEachAsync, someAsync } from "../../../lang/ts/async"
+import { parseSource } from "../../../lang/ts/client"
+import type * as tsModule from "../../../lang/ts"
 import type { ReceiptClaim } from "../../../receipt"
 import { getCachedAst, lineOf, loadTypeScript } from "../../ast-utils"
 import { enclosingFunctionDeclaring, isNonEscapingLocal } from "./tenant-purge-dominance"
@@ -95,8 +97,11 @@ const mkCell = (name: string, kind: TenantStateKind, location: string, keySites:
   ...(storageKey !== undefined ? { storageKey } : {}),
 })
 
-const isTenantKeyedProvider = (ts: TsModule, sources: readonly TenantPurgeSource[], astCache: TenantPurgeOptions["astCache"], ctxName: string): boolean =>
-  sources.some((s) => s.code.includes(`<${ctxName}.Provider`) && hasTenantKeyedProviderJsx(ts, s.sourceFile ?? getCachedAst(ts, astCache, s.path, s.code), ctxName))
+const isTenantKeyedProvider = async (ts: TsModule, sources: readonly TenantPurgeSource[], astCache: TenantPurgeOptions["astCache"], ctxName: string): Promise<boolean> =>
+  await someAsync(
+    sources,
+    async (s) => s.code.includes(`<${ctxName}.Provider`) && hasTenantKeyedProviderJsx(ts, s.sourceFile ?? (await getCachedAst(ts, astCache, s.path, s.code)), ctxName)
+  )
 const isNameProp = (ts: TsModule, sf: TsSourceFile, p: tsModule.ObjectLiteralElementLike): p is tsModule.PropertyAssignment =>
   ts.isPropertyAssignment(p) && p.name.getText(sf) === "name"
 const sliceNameOf = (ts: TsModule, sf: TsSourceFile, init: tsModule.CallExpression, fallback: string): string => {
@@ -107,7 +112,7 @@ const sliceNameOf = (ts: TsModule, sf: TsSourceFile, init: tsModule.CallExpressi
 const keySitesForInit = (ts: TsModule, sf: TsSourceFile, init: tsModule.Expression, loc: string, forceTenant = false): readonly TenantKeySite[] =>
   forceTenant ? [{ kind: "tenant-scoped", expr: init.getText(sf).trim().slice(0, 60), location: loc }] : exprReferencesTenantVar(ts, init) ? [makeKeySite(ts, sf, init, loc)] : []
 
-const classifyCallInit = (
+const classifyCallInit = async (
   ts: TsModule,
   sf: TsSourceFile,
   init: tsModule.CallExpression,
@@ -116,14 +121,14 @@ const classifyCallInit = (
   name: string,
   loc: string,
   srcCode: string
-): TenantStateCell | undefined => {
+): Promise<TenantStateCell | undefined> => {
   const callee = init.expression.getText(sf)
   const text = init.getText(sf)
   if ((callee === "create" || callee.startsWith("create<")) && (/zustand/i.test(srcCode) || text.includes("set(")))
     return mkCell(name, "zustand", loc, keySitesForInit(ts, sf, init, loc))
   if (callee === "createSlice") return mkCell(sliceNameOf(ts, sf, init, name), "redux", loc, keySitesForInit(ts, sf, init, loc))
   if (callee === "atom") return mkCell(name, "jotai", loc, keySitesForInit(ts, sf, init, loc))
-  if (callee === "createContext") return mkCell(name, "context", loc, keySitesForInit(ts, sf, init, loc, isTenantKeyedProvider(ts, sources, astCache, name)))
+  if (callee === "createContext") return mkCell(name, "context", loc, keySitesForInit(ts, sf, init, loc, await isTenantKeyedProvider(ts, sources, astCache, name)))
   return undefined
 }
 const classifyNewInit = (ts: TsModule, sf: TsSourceFile, init: tsModule.NewExpression, name: string, loc: string): TenantStateCell | undefined => {
@@ -132,7 +137,7 @@ const classifyNewInit = (ts: TsModule, sf: TsSourceFile, init: tsModule.NewExpre
   const kind = kindMap[ctor]
   return kind !== undefined ? mkCell(name, kind, loc, keySitesForInit(ts, sf, init, loc)) : undefined
 }
-const classifyVarInit = (
+const classifyVarInit = async (
   ts: TsModule,
   sf: TsSourceFile,
   init: tsModule.Expression,
@@ -141,8 +146,12 @@ const classifyVarInit = (
   name: string,
   loc: string,
   code: string
-): TenantStateCell | undefined =>
-  ts.isCallExpression(init) ? classifyCallInit(ts, sf, init, sources, astCache, name, loc, code) : ts.isNewExpression(init) ? classifyNewInit(ts, sf, init, name, loc) : undefined
+): Promise<TenantStateCell | undefined> =>
+  ts.isCallExpression(init)
+    ? await classifyCallInit(ts, sf, init, sources, astCache, name, loc, code)
+    : ts.isNewExpression(init)
+      ? classifyNewInit(ts, sf, init, name, loc)
+      : undefined
 
 const isFnBlockInit = (ts: TsModule, init: tsModule.Expression): boolean => (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && ts.isBlock(init.body)
 
@@ -166,7 +175,7 @@ const recordVarCell = (
     addCell(mkCell(name, "module-let", loc, keySites, false))
   }
 }
-const inspectVarDecl = (
+const inspectVarDecl = async (
   ts: TsModule,
   sf: TsSourceFile,
   decl: tsModule.VariableDeclaration,
@@ -178,7 +187,7 @@ const inspectVarDecl = (
   addCell: (c: TenantStateCell) => void,
   addBoundary: (n: string, b: tsModule.Block, node: TsNode, sf: TsSourceFile) => void,
   moduleLets: Set<string>
-): void => {
+): Promise<void> => {
   if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) return
   const name = decl.name.getText(sf)
   const init = decl.initializer
@@ -186,7 +195,7 @@ const inspectVarDecl = (
   if (isFnBlockInit(ts, init)) return addBoundary(name, (init as tsModule.ArrowFunction).body as tsModule.Block, decl, sf)
   if (isLet) moduleLets.add(name)
   if (!isLet && (isReadonlyCollectionType(ts, decl.type) || (isStaticLiteralCollectionInit(ts, init) && !mutatedCols.has(name)))) return
-  recordVarCell(ts, sf, decl, name, loc, classifyVarInit(ts, sf, init, sources, astCache, name, loc, src.code), isLet, addCell)
+  recordVarCell(ts, sf, decl, name, loc, await classifyVarInit(ts, sf, init, sources, astCache, name, loc, src.code), isLet, addCell)
 }
 
 const extractAsyncWrite = (
@@ -323,7 +332,7 @@ const inspectVisitAssign = (
 const isNamedFnDecl = (ts: TsModule, stmt: TsStatement): stmt is tsModule.FunctionDeclaration =>
   ts.isFunctionDeclaration(stmt) && stmt.name !== undefined && stmt.body !== undefined
 
-const visitTopStmt = (
+const visitTopStmt = async (
   ts: TsModule,
   sf: TsSourceFile,
   stmt: TsStatement,
@@ -334,11 +343,11 @@ const visitTopStmt = (
   addCell: (c: TenantStateCell) => void,
   addBoundary: (n: string, b: tsModule.Block, node: TsNode, sf: TsSourceFile) => void,
   moduleLets: Set<string>
-): void => {
+): Promise<void> => {
   if (isNamedFnDecl(ts, stmt)) addBoundary(stmt.name!.text, stmt.body!, stmt, sf)
   if (!ts.isVariableStatement(stmt)) return
   const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
-  stmt.declarationList.declarations.forEach((d) => inspectVarDecl(ts, sf, d, isLet, src, sources, astCache, mutatedCols, addCell, addBoundary, moduleLets))
+  await forEachAsync(stmt.declarationList.declarations, async (d) => await inspectVarDecl(ts, sf, d, isLet, src, sources, astCache, mutatedCols, addCell, addBoundary, moduleLets))
 }
 
 const inspectVisitAwait = (ts: TsModule, sf: TsSourceFile, n: tsModule.AwaitExpression, path: string, asyncWrites: AsyncWriteSite[], hookSetters: ReadonlySet<string>): void => {
@@ -382,7 +391,7 @@ const visitTenantNode = (
   dispatchTenantNode(ts, sf, n, path, cells, addCell, asyncWrites, flags)
   ts.forEachChild(n, (c) => visitTenantNode(ts, sf, c, path, cells, addCell, asyncWrites, flags))
 }
-const extractFileState = (
+const extractFileState = async (
   ts: TsModule,
   src: TenantPurgeSource,
   sf: TsSourceFile,
@@ -392,7 +401,7 @@ const extractFileState = (
   boundaries: BoundaryFunctionInfo[],
   asyncWrites: AsyncWriteSite[],
   moduleLets: Set<string>
-): void => {
+): Promise<void> => {
   if (isPlaywrightSource(ts, sf)) return
   const seen = new Set<string>()
   const addCell = (cell: TenantStateCell): void => {
@@ -405,7 +414,7 @@ const extractFileState = (
     if (BOUNDARY_NAMES.has(lower(name))) boundaries.push({ name, location: `${src.path}:${lineOf(fileSf, node)}`, statements: body.statements, sourceFile: fileSf })
   }
   const mutatedCols = collectMutatedCollections(ts, sf)
-  sf.statements.forEach((stmt) => visitTopStmt(ts, sf, stmt, src, sources, astCache, mutatedCols, addCell, addBoundary, moduleLets))
+  await forEachAsync(sf.statements, async (stmt) => await visitTopStmt(ts, sf, stmt, src, sources, astCache, mutatedCols, addCell, addBoundary, moduleLets))
   const flags: VisitFlags = {
     assign: cells.some((c) => c.kind === "module-let") || src.code.includes("onmessage"),
     fetch: src.code.includes("fetch("),
@@ -440,12 +449,12 @@ export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], o
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", stateCells: [], boundaryFunctions: [], asyncWrites: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
   const [rawCells, boundaries, asyncWrites, moduleLets]: [TenantStateCell[], BoundaryFunctionInfo[], AsyncWriteSite[], Set<string>] = [[], [], [], new Set()]
   const providerSources = sources.filter((s) => s.code.includes(".Provider"))
-  sources.forEach((src) => {
+  await forEachAsync(sources, async (src) => {
     if (!needsTenantAst(src.code) || NON_PROD_PATH_RE.test(src.path.replaceAll("\\", "/"))) return
-    extractFileState(
+    await extractFileState(
       ts,
       src,
-      src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code),
+      src.sourceFile ?? (await getCachedAst(ts, options.astCache, src.path, src.code)),
       providerSources,
       options.astCache,
       rawCells,
@@ -454,8 +463,8 @@ export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], o
       moduleLets
     )
   })
-  const fallbackSf = ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024)
-  const boundaryFacts = collectBoundaryVarFacts(ts, moduleLets, boundaries)
+  const fallbackSf = await parseSource("b.ts", "")
+  const boundaryFacts = await collectBoundaryVarFacts(ts, moduleLets, boundaries)
   const activeCells = rawCells.filter((c) => c.written && (cellInBoundaryScope(c, boundaries) || c.keyedByTenant))
   const [boundaryLabel, z3Opts] = [boundaries[0]?.name ?? "switchTenant", buildSecurityZ3Opts(options, "QF_LIA")]
   const [findings, proved]: [TenantPurgeFinding[], ReceiptClaim[]] = [[], []]

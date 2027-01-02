@@ -21,7 +21,6 @@ const CODE_SUBPATHS = [
   "@ontoapp/screenproof/react",
   "@ontoapp/screenproof/expo",
   "@ontoapp/screenproof/effect",
-  "@ontoapp/screenproof/exact",
   "@ontoapp/screenproof/bundler",
   "@ontoapp/screenproof/frameworks",
   "@ontoapp/screenproof/contracts",
@@ -49,8 +48,8 @@ const retry = definePlugin({
   rules: [defineSourceRule({
     id: "example/delay", title: "Positive retry delay", engine: "z3",
     trustBoundary: "Safe integer delays on imported calls",
-    check({ calls, prove }) {
-      for (const call of calls({ from: "client", name: "retry" })) prove(call, gt(call.integer(0, "delay"), 0));
+    async check({ calls, prove }) {
+      for (const call of await calls({ from: "client", name: "retry" })) prove(call, gt(await call.integer(0, "delay"), 0));
     }
   })]
 });
@@ -118,8 +117,6 @@ import type { ExpoAppStateAdapter, ExpoGeometryReport } from "@ontoapp/screenpro
 import { EXPO_MIN_TOUCH_TARGET } from "@ontoapp/screenproof/expo";
 import type { EffectMachineReport, EffectMachineSpec } from "@ontoapp/screenproof/effect";
 import { verifyEffectMachine } from "@ontoapp/screenproof/effect";
-import type { ExactCompileResult, ExactContract } from "@ontoapp/screenproof/exact";
-import { compileExactContract } from "@ontoapp/screenproof/exact";
 import type { BundlerScreenproofOptions, ViteScreenproofPlugin } from "@ontoapp/screenproof/bundler";
 import { viteScreenproof } from "@ontoapp/screenproof/bundler";
 import { composeWithKernel, defineFrameworkPlugin, testFrameworkPlugin, type FrameworkRuleSpec } from "@ontoapp/screenproof/frameworks";
@@ -145,8 +142,6 @@ export type CheckTypes = [
   ExpoGeometryReport,
   EffectMachineReport,
   EffectMachineSpec,
-  ExactCompileResult,
-  ExactContract,
   BundlerScreenproofOptions,
   ViteScreenproofPlugin,
   ProjectMode,
@@ -181,7 +176,6 @@ export const checkValues = {
   verifyReactTransitionScheduleContract,
   EXPO_MIN_TOUCH_TARGET,
   verifyEffectMachine,
-  compileExactContract,
   viteScreenproof,
   composeWithKernel,
   defineFrameworkPlugin,
@@ -312,6 +306,7 @@ const verifyTypecheck = (consumer: string): void => {
         {
           compilerOptions: {
             target: "ES2024",
+            lib: ["ES2024", "ESNext.Disposable", "DOM"],
             module: cfg.module,
             moduleResolution: cfg.moduleResolution,
             strict: true,

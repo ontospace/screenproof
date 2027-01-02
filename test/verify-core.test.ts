@@ -302,7 +302,7 @@ describe("verify-core end-to-end", () => {
 
     const ac = new AbortController()
     const pool = createWorkerPool({ concurrency: 1, signal: ac.signal })
-    const p1 = pool.run((sig) => new Promise<void>((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted"))))).catch((e: unknown) => e)
+    const p1 = pool.run(async (sig) => new Promise<void>((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted"))))).catch((e: unknown) => e)
     const p2 = pool.run(async () => 42).catch((e: unknown) => e)
     ac.abort(new Error("cancelled"))
     expect(await p1).toBeInstanceOf(Error)

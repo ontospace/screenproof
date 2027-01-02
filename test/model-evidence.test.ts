@@ -20,7 +20,7 @@ const chart = {
 }
 const wrong = { ...chart, properties: [{ kind: "always", id: "neverTrue", tag: "notVisible" }] }
 
-const verify = (entries: Readonly<Record<string, unknown>>, maxStates = 100, covered: string[] = []) =>
+const verify = async (entries: Readonly<Record<string, unknown>>, maxStates = 100, covered: string[] = []) =>
   runRules({
     project: {
       rootDir: ".",
@@ -154,7 +154,7 @@ describe("explicit model evidence", () => {
       ["valid.ts", source('type:"final"')],
       ["broken.ts", source("")],
     ])
-    const check = (maxStates: number) =>
+    const check = async (maxStates: number) =>
       runAutoExtractAudit({ project: { rootDir: ".", files: [...inputs.keys()], readFile: (path) => inputs.get(path) }, enabledRuleIds: new Set(["core/statechart"]), maxStates })
     const full = await check(10)
     expect(full.findings).toContainEqual(expect.objectContaining({ code: "core/statechart", location: "broken.ts:1", severity: "error" }))

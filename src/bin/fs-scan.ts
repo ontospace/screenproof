@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { dirname, join, relative, resolve } from "node:path"
 import { collectAncestorMatchers, parseGitignoreFile, parseLocalMatchers, isIgnored, type IgnoreMatcher } from "./scan-ignore"
 import { emptyExclusions, indexedPaths, type ScanExclusions } from "./scan-coverage"
+import { extensionOf } from "../lang/registry"
 import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"
 
 export const ALWAYS_SKIP_DIRS = new Set([
@@ -23,10 +24,10 @@ export const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|svg|contract|prisma)$/i
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|s[ac]ss|html?|svg|prisma)$/i
 export const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
-const SKIP_NON_CONTRACT_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
-const SKIP_NON_CONTRACT_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
+const SKIP_TEST_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
+const SKIP_TEST_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
 const PUBLIC_JS_RE = /(?:^|\/)public\/.+\.(?:js|mjs|cjs)$/i
 const EMSCRIPTEN_RE = /EMSCRIPTEN_START_FUNCS|["'](?:almost|use) asm["']/
 /** Return true for vendored/minified or Emscripten/WASM-wrapper JS assets under `public/`. */
@@ -45,15 +46,16 @@ export const isMinifiedOrEmscriptenPublicAsset = (absPath: string, rel: string):
     if (fd !== undefined) closeSync(fd)
   }
 }
-const isSkippedNonContractDir = (name: string): boolean => SKIP_NON_CONTRACT_DIRS.has(name)
-const isSkippedNonContractFile = (name: string): boolean => !name.endsWith(".contract") && SKIP_NON_CONTRACT_FILE_RE.test(name)
+const isSkippedTestDir = (name: string): boolean => SKIP_TEST_DIRS.has(name)
+const isSkippedTestFile = (name: string): boolean => SKIP_TEST_FILE_RE.test(name)
 const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/(?:.+\/)?[^/]+\.json$/i
 const NON_UI_LOCALE_DIR_RE = /(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i
 const UI_ROOT_PREFIX_RE = /^(?:src|app|mobile|web)\//i
 const isLocaleJsonFile = (rel: string): boolean => LOCALE_JSON_RE.test(rel) && (!NON_UI_LOCALE_DIR_RE.test(rel) || UI_ROOT_PREFIX_RE.test(rel))
 const SPEC_JSON_RE =
   /(?:^|[./-])(?:statechart|layout|view|view-ir|focus|focus-obscured|contrast|reading-flow|aria-live|motion|rtl|algebra|protocol|routes|i18n|timing|plasticity|agent-trace|compliance|critical-fields|postmessage|sanitizer|signals|stream|stream-frames|lenses|cls|clickjacking|headers)\.json$/i
-const isScannableFile = (rel: string, name: string): boolean => !SKIP_FILE_RE.test(name) && (SOURCE_EXT_RE.test(name) || isLocaleJsonFile(rel) || SPEC_JSON_RE.test(name))
+const isScannableFile = (rel: string, name: string, extra: ReadonlySet<string> | undefined): boolean =>
+  !SKIP_FILE_RE.test(name) && (SOURCE_EXT_RE.test(name) || extra?.has(extensionOf(name)) === true || isLocaleJsonFile(rel) || SPEC_JSON_RE.test(name))
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 export interface ScanResult {
@@ -73,6 +75,8 @@ export const scanProjectFiles = (
     readonly signal?: AbortSignal
     readonly ignore?: (file: string) => boolean
     readonly includeTests?: boolean
+    /** More lowercase extensions to include, from `requestedExtensions` of the active plugins. */
+    readonly extensions?: ReadonlySet<string>
   } = {}
 ): ScanResult => {
   const abs = resolve(targetPath)
@@ -123,7 +127,7 @@ export const scanProjectFiles = (
       const rel = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`
       if (entry.isDirectory()) {
         const internal = ALWAYS_SKIP_DIRS.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".github")
-        const test = !options.includeTests && isSkippedNonContractDir(entry.name)
+        const test = !options.includeTests && isSkippedTestDir(entry.name)
         const ignored = !internal && !test && (trackedOnly || isIgnored(rel, true, localMatchers))
         if (internal || test || (ignored && !tracked(rel))) {
           exclusions.directories.push({ path: rel, reason: internal ? "internal" : test ? "test" : "gitignore" })
@@ -137,8 +141,8 @@ export const scanProjectFiles = (
         exclusions.files.generated++
         continue
       }
-      if (!isScannableFile(rel, entry.name)) continue
-      if (!options.includeTests && isSkippedNonContractFile(entry.name)) {
+      if (!isScannableFile(rel, entry.name, options.extensions)) continue
+      if (!options.includeTests && isSkippedTestFile(entry.name)) {
         exclusions.files.test++
         continue
       }
@@ -351,7 +355,6 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
     [hasSolid, "solid"],
     [hasAngular, "angular"],
     ["effect" in deps, "effect"],
-    [hasAnyDep(deps, ["exact", "@ontoapp/exact"]), "exact"],
     [hasAnyDep(deps, HTTP_SERVER_DEPS), "http"],
     [hasAnyDep(deps, DB_DEPS), "db"],
     [hasPrisma, "prisma"],

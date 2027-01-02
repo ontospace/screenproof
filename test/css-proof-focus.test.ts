@@ -12,8 +12,8 @@ const project = (source: string) => ({
   files: ["focus.css"],
   readFile: (file: string) => (file === "focus.css" ? source : undefined),
 })
-const check = (css: string) => runAutoExtractAudit({ project: project(css), enabledRuleIds: new Set([rule]) })
-const pluginCheck = (css: string) =>
+const check = async (css: string) => runAutoExtractAudit({ project: project(css), enabledRuleIds: new Set([rule]) })
+const pluginCheck = async (css: string) =>
   runRules({
     target: "focus fixture",
     project: project(css),

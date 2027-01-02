@@ -6,7 +6,7 @@ import { reflowAnalysis } from "../src/plugins/reflow-analysis"
 const wrap = (css: string, body: string): string =>
   `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>html{font:16px/20px monospace} body{margin:0} ${css}</style></head><body>${body}</body></html>`
 
-const check = (source: string, code: string) =>
+const check = async (source: string, code: string) =>
   reflowAnalysis.run({
     project: { rootDir: "/reflow-native-fixture", files: ["fixture.html"], readFile: () => source },
     enabledRuleIds: new Set([code]),

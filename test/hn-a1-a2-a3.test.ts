@@ -257,7 +257,7 @@ describe("HN A2: runRules per-rule obligation accounting", () => {
           trustBoundary: "interval",
           needs: ["interval"],
           appliesTo: () => true,
-          run: (ctx) => {
+          run: async (ctx) => {
             for (const max of [1, 2]) {
               ctx.check.linear({
                 name: "range",
@@ -280,7 +280,7 @@ describe("HN A2: runRules per-rule obligation accounting", () => {
           trustBoundary: "mc",
           needs: ["model-checker"],
           appliesTo: () => true,
-          run: (ctx) => {
+          run: async (ctx) => {
             for (const end of [1, 3]) ctx.check.explore({ initial: 0, next: (s: number) => [{ event: "next", state: Math.min(s + 1, end) }], invariant: (s: number) => s <= 3 })
             return []
           },

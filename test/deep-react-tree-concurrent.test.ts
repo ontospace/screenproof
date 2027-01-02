@@ -1,4 +1,5 @@
 // Inter-component React tree deep verification: identity-leak, concurrent rendering, and umbrella API.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { loadTypeScript } from "../src/verify/hir"
 import { verifyConcurrent, verifyIdentityLeak, verifyReactTreeDeep } from "../src/verify/deep/react-tree/index"
@@ -432,7 +433,7 @@ export const Profile = ({ userPromise }: {userPromise: Promise<{name: string}>})
   return <div>{data.name}</div>
 }
 `
-    const sf = ts!.createSourceFile("App.tsx", code, ts!.ScriptTarget.ES2024, true, ts!.ScriptKind.TSX)
+    const sf = await parseSource("App.tsx", code)
     const report = await verifyReactTreeDeep([{ path: "App.tsx", code, sourceFile: sf }])
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)

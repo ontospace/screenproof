@@ -4,8 +4,8 @@ import { replayBranchInputs } from "../src/verify/auto-proof/float-replay"
 
 const path = "src/parser.ts"
 const ruleId = "ts/unreachable-or-assertion-fail"
-const inspect = (code: string) => runAutoProofs([{ path, code }], { enabledRuleIds: new Set([ruleId]), explainBranches: new Set([path + ":4"]) })
-const replay = (code: string) => replayBranchInputs([{ path, code }], [{ file: path, exportName: "read", args: ["!"] }])
+const inspect = async (code: string) => runAutoProofs([{ path, code }], { enabledRuleIds: new Set([ruleId]), explainBranches: new Set([path + ":4"]) })
+const replay = async (code: string) => replayBranchInputs([{ path, code }], [{ file: path, exportName: "read", args: ["!"] }])
 
 test("an exported arrow replays its real argument after a fresh decoder was allocated", async () => {
   const source = [

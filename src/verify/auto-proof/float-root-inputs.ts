@@ -1,3 +1,4 @@
+import { flatMapAsync, forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
 import { parameterValues } from "./float-arguments"
 import { parameters } from "./float-functions"
@@ -6,30 +7,33 @@ import { liveBuiltin } from "./float-primitives"
 import { cloneFlow, symbolCell, value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { constOf } from "./float-terms"
 import { symbolReceiver } from "./float-symbols"
+import { allKinds, inJavaScript, isUntyped, numberOrOther } from "./float-untyped"
 import { constantTable } from "./float-constant-table"
 
-export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: readonly Value[] = []): { state: FlowState; args: Value[] }[] => {
+export const rootArguments = async (m: FloatModel, fn: Fn, entry: FlowState, head: readonly Value[] = []): Promise<{ state: FlowState; args: Value[] }[]> => {
   let entries: { state: FlowState; args: Value[] }[] = [{ state: entry, args: [] }]
-  const alternatives: { index: number; label: string; choices: NonNullable<ReturnType<typeof primitiveChoices>> }[] = []
+  const alternatives: { index: number; label: string; choices: NonNullable<Awaited<ReturnType<typeof primitiveChoices>>> }[] = []
+  const untyped: { index: number; label: string }[] = []
   for (const [i, p] of parameters(m.ts, fn).entries()) {
     if (i < head.length && !p.dotDotDotToken) {
       for (const row of entries) row.args.push(head[i]!)
       continue
     }
-    const t = m.prog.checker.getTypeAtLocation(p)
+    const t = await m.prog.checker.getTypeAtLocation(p)
     const own = m.ts.isClassLike(fn.parent) ? (fn.parent.name?.text ?? "class") : undefined
     const method = m.ts.isConstructorDeclaration(fn) ? "constructor" : (fn.name?.getText() ?? "method")
     const label = own === undefined ? p.name.getText() : `${own}.${method}.${p.name.getText()}`
-    const choices = !p.dotDotDotToken && primitiveChoices(m, t, !!p.initializer || !!p.questionToken)
+    const choices = !p.dotDotDotToken && (await primitiveChoices(m, t, !!p.initializer || !!p.questionToken))
     if (choices) alternatives.push({ index: i, label, choices })
-    entries = entries.flatMap(({ state, args }) => {
+    else if (isUntyped(m, p, t)) untyped.push({ index: i, label })
+    entries = await flatMapAsync(entries, async ({ state, args }) => {
       const distinct = cloneFlow(state)
-      let next = m.fromAnnotation(distinct, t, p.type, label, true, p.questionToken !== undefined)
+      let next = await m.fromAnnotation(distinct, t, p.type, label, true, p.questionToken !== undefined)
       if (p.initializer !== undefined && constOf(next.undef) === false) {
         next = value(next, next.nil, m.fresh(`${label} was omitted or undefined`, "Bool", true))
       }
       if (p.dotDotDotToken && i < head.length) {
-        const packed = parameterValues(m, distinct, fn, [...args, ...head.slice(i)], next)
+        const packed = await parameterValues(m, distinct, fn, [...args, ...head.slice(i)], next)
         if (packed) return [{ state: distinct, args: packed }]
         distinct.gaps.add("bound rest argument is not an array")
       }
@@ -71,57 +75,78 @@ export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: rea
   // does not fit, retain the original conservative union abstraction.
   for (const { index, label, choices } of alternatives) {
     if (entries.length * choices.count > m.pathLimit) continue
-    entries = entries.flatMap(({ state, args }) => choices.split(state, label).map(({ state: next, item }) => ({ state: next, args: args.with(index, item) })))
+    entries = await flatMapAsync(entries, async ({ state, args }) =>
+      (await choices.split(state, label)).map(({ state: next, item }) => ({ state: next, args: args.with(index, item) }))
+    )
+  }
+  // Use all kinds when one input is untyped. More inputs use the two-way split.
+  // An input past the limit stays opaque, and each rule on it gives a reason.
+  for (const { index, label } of untyped) {
+    const partitions = untyped.length === 1 && entries.length === 1 ? allKinds(m) : numberOrOther(m)
+    if (entries.length * partitions.length > Math.min(8, m.pathLimit)) break
+    entries = await flatMapAsync(entries, async ({ state, args }) =>
+      mapAsync(partitions, async (partition) => {
+        const next = cloneFlow(state)
+        return { state: next, args: args.with(index, await partition(next, label)) }
+      })
+    )
   }
   return entries
 }
 
-export const externallyMutableBindings = (m: FloatModel, functions: readonly Fn[], snapshot: FlowState): Set<number> => {
+const usesReceiver = (ts: FloatModel["ts"], fn: Fn): boolean => {
+  const visit = (n: TsNode): boolean => n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || ts.forEachChild(n, visit) === true
+  return visit(fn)
+}
+
+export const externallyMutableBindings = async (m: FloatModel, functions: readonly Fn[], snapshot: FlowState): Promise<Set<number>> => {
   const { ts } = m
   const out = new Set<number>()
   const reads = new Map<number, boolean>()
-  const refOf = (expr: TsExpression, seen = new Set<TsNode>()): number | undefined => {
+  const refOf = async (expr: TsExpression, seen = new Set<TsNode>()): Promise<number | undefined> => {
     const n = unwrapExpr(ts, expr)
     if (seen.has(n) || !ts.isIdentifier(n)) return undefined
     seen.add(n)
-    const id = symbolCell(m, n)
+    const id = await symbolCell(m, n)
     const v = id !== undefined ? snapshot.cells.get(id) : undefined
     if (v?.kind === "ref") return v.id
-    const decl = m.prog.symbolOf(n)?.valueDeclaration
-    return decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined ? refOf(decl.initializer, seen) : undefined
+    const decl = (await m.prog.symbolOf(n))?.valueDeclaration
+    return decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined ? await refOf(decl.initializer, seen) : undefined
   }
-  const note = (e: TsExpression): void => {
-    const id = refOf(e)
+  const note = async (e: TsExpression): Promise<void> => {
+    const id = await refOf(e)
     if (id !== undefined && snapshot.heap.get(id)?.frozen !== true) out.add(id)
   }
-  const visit = (n: TsNode): void => {
+  const visit = async (n: TsNode): Promise<void> => {
     if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
       const callee = unwrapExpr(ts, n.expression)
       const isConsole = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "console"
       const readKeys =
         ts.isPropertyAccessExpression(callee) &&
-        ((liveBuiltin(m, callee.expression, "Object") && ["keys", "getOwnPropertyNames", "getOwnPropertySymbols"].includes(callee.name.text)) ||
-          (liveBuiltin(m, callee.expression, "Reflect") && callee.name.text === "ownKeys"))
+        (((await liveBuiltin(m, callee.expression, "Object")) && ["keys", "getOwnPropertyNames", "getOwnPropertySymbols"].includes(callee.name.text)) ||
+          ((await liveBuiltin(m, callee.expression, "Reflect")) && callee.name.text === "ownKeys"))
       if (!isConsole && !readKeys) {
         for (const arg of n.arguments ?? []) {
-          const id = refOf(arg)
+          const id = await refOf(arg)
           if (id === undefined || snapshot.heap.get(id)?.frozen) continue
-          const stable = reads.get(id) ?? constantTable(m, snapshot, arg, id)
+          const stable = reads.get(id) ?? (await constantTable(m, snapshot, arg, id))
           reads.set(id, stable)
           if (!stable) out.add(id)
         }
         if (ts.isPropertyAccessExpression(callee) && !/^(?:slice|at|indexOf|lastIndexOf|has|get|join|includes|keys|values|entries)$/.test(callee.name.text)) {
-          const id = refOf(callee.expression)
+          const id = await refOf(callee.expression)
           const method = id !== undefined && symbolReceiver(snapshot, id) ? snapshot.heap.get(id)?.fields.get(callee.name.text) : undefined
-          if (!(method?.kind === "known-object" && method.symbolMethod)) note(callee.expression)
+          // A known function that never uses `this` cannot write its receiver.
+          const own = id !== undefined && inJavaScript(callee) ? snapshot.heap.get(id)?.fields.get(callee.name.text) : undefined
+          if (!(method?.kind === "known-object" && method.symbolMethod) && !(own?.kind === "fn" && !usesReceiver(ts, own.fn))) await note(callee.expression)
         }
       }
     } else if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
       const lhs = unwrapExpr(ts, n.left)
-      if (ts.isElementAccessExpression(lhs) || ts.isPropertyAccessExpression(lhs)) note(lhs.expression)
-    } else if (ts.isReturnStatement(n) && n.expression !== undefined) note(n.expression)
-    ts.forEachChild(n, visit)
+      if (ts.isElementAccessExpression(lhs) || ts.isPropertyAccessExpression(lhs)) await note(lhs.expression)
+    } else if (ts.isReturnStatement(n) && n.expression !== undefined) await note(n.expression)
+    await forEachChildAsync(n, visit)
   }
-  for (const fn of functions) if (fn.body !== undefined) visit(fn.body)
+  for (const fn of functions) if (fn.body !== undefined) await visit(fn.body)
   return out
 }

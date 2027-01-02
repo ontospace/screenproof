@@ -1,10 +1,10 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { lineOf } from "../../../verify/ast-utils"
 import { evaluate } from "../../../verify/hydration/terms"
 import type { Element, State, Value } from "../../../verify/jsx-audit/model"
 import type { CssDocument, DocumentElement, DocumentText } from "../document"
 import { resolveCssPath } from "../paths"
-import { isSymbol, tokenizeCss, topLevelIndex, type CssSite, type CssSource } from "../syntax"
+import { componentValues, isSymbol, type CssSite, type CssSource } from "../syntax"
 import { JsxLayoutGap, type RenderAssignment, type Rendered } from "./jsx-render"
 
 const unitless = new Set([
@@ -98,13 +98,14 @@ const cssStyle = (value: Value, state: State, input: RenderAssignment, at: Node)
     const name = hostName(key)
     if (!key.startsWith("--") && key.includes("-")) throw new JsxLayoutGap(field.node, `The React style key '${key}' needs CSSOM property assignment semantics.`)
     const rendered = typeof raw === "number" && raw !== 0 && !unitless.has(key) && !key.startsWith("--") ? `${raw}px` : String(raw)
-    const nameTokens = tokenizeCss(name)
-    const valueTokens = tokenizeCss(rendered)
+    const nameTokens = componentValues(name)
+    const valueTokens = componentValues(rendered)
     if (
-      nameTokens.length !== 1 ||
+      nameTokens?.length !== 1 ||
       nameTokens[0]?.kind !== "ident" ||
       nameTokens[0].value !== name ||
-      topLevelIndex(valueTokens, 0, (token) => [";", "!", "}", "{"].some((ch) => isSymbol(token, ch))) >= 0
+      valueTokens === undefined ||
+      valueTokens.some((token) => isSymbol(token, "{"))
     ) {
       throw new JsxLayoutGap(field.node, `The JSX style value of '${key}' needs CSSOM declaration assignment.`)
     }

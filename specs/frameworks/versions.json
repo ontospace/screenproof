@@ -39,16 +39,6 @@
       "modules": ["CommandConcurrency.dfy", "StreamAndQuery.dfy"],
       "conformanceTestCommand": "bun test test/framework-specs-multi.test.ts"
     },
-    "exact": {
-      "packages": ["@ontoapp/exact"],
-      "verifiedVersions": {
-        "@ontoapp/exact": "latest"
-      },
-      "peerRanges": {},
-      "specDir": "specs/frameworks/exact",
-      "modules": ["UiMachineKernel.dfy"],
-      "conformanceTestCommand": "bun test test/framework-specs-multi.test.ts"
-    },
     "vue": {
       "packages": ["vue", "pinia"],
       "verifiedVersions": {

@@ -8,6 +8,7 @@ import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt
 import { canUseBayleafNodeForSmt, getBayleafNodeZ3VersionTag, isBayleafNodeReadySync, prepareBayleafNode, runNodeSmt2 } from "./bayleaf-node"
 import { computeVcCacheKey, type VcCache } from "./cache"
 import { parseSmtScript } from "./smt-forms"
+import { isSmtError } from "./smt-output"
 import { clampSeed, executeZ3Pooled, getActiveSmtChildCount as activeCount, shutdownSmtPool as shutdown } from "./smt-pool"
 import { DEFAULT_SOLVER_TIMEOUT_MS } from "./timeouts"
 import { checkSmtPreconditionsSatisfiable, checkSmtVacuity } from "./vacuity"
@@ -182,7 +183,7 @@ const extractModelBlock = (stdout: string): string | undefined => {
           .trim()
       : ""
   if (after.length === 0) return undefined
-  if (/\(error\b/.test(after) && !/\(model\b|\(define-fun\b/.test(after)) return undefined
+  if (isSmtError(after)) return undefined
   return after
 }
 

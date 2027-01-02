@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks"
-import type { BindingName, Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile, Statement } from "typescript"
+import type { BindingName, Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile, Statement } from "../../../lang/ts"
+import { isStylePath } from "../../../extract/css/paths"
 import type { CssSite } from "../../../extract/css/syntax"
 import type { MediaEnvironment } from "../../../extract/css/media"
 import { unwrapExpr } from "../../../verify/ast-utils"
@@ -36,7 +37,7 @@ export interface AwaitRequest {
   readonly promise: PendingPromise
   readonly site: CssSite
 }
-export type Eval<T = Value> = Generator<AwaitRequest, T, Value>
+export type Eval<T = Value> = AsyncGenerator<AwaitRequest, T, Value>
 
 const ambientNames = new Set([
   "document",
@@ -128,15 +129,15 @@ export class DomVm implements Context {
     if (this.options.deadline !== undefined && performance.now() > this.options.deadline) throw new Unsupported(this.site(node), "DOM source execution timed out.")
   }
 
-  key(node: Identifier): string {
-    return this.model.program.symbolId(node) ?? "unresolved:" + node.text
+  async key(node: Identifier): Promise<string> {
+    return (await this.model.program.symbolId(node)) ?? "unresolved:" + node.text
   }
 
-  private variable(node: Identifier, scope: Scope): Value {
-    const key = this.key(node)
+  private async variable(node: Identifier, scope: Scope): Promise<Value> {
+    const key = await this.key(node)
     const owner = scope.owner(key)
     if (owner !== undefined) return owner.slots.get(key)
-    const declaration = this.model.program.symbolOf(node)?.valueDeclaration ?? this.model.program.symbolOf(node)?.declarations?.[0]
+    const declaration = (await this.model.program.symbolOf(node))?.valueDeclaration ?? (await this.model.program.symbolOf(node))?.declarations?.[0]
     if (declaration === undefined || declaration.getSourceFile().fileName.includes("/__sp_dataflow_lib/")) {
       if (node.text === "undefined") return undefined
       if (node.text === "NaN") return NaN
@@ -156,18 +157,18 @@ export class DomVm implements Context {
     return value
   }
 
-  installFunctions(statements: readonly Statement[], scope: Scope): void {
+  async installFunctions(statements: readonly Statement[], scope: Scope): Promise<void> {
     for (const node of statements) {
       if (this.ts.isFunctionDeclaration(node) && node.name !== undefined && node.body !== undefined) {
-        scope.slots.set(this.key(node.name), new Closure(node, scope))
+        scope.slots.set(await this.key(node.name), new Closure(node, scope))
       }
     }
   }
 
-  *bind(name: BindingName, value: Value, scope: Scope): Eval<void> {
+  async *bind(name: BindingName, value: Value, scope: Scope): Eval<void> {
     const { ts } = this
     if (ts.isIdentifier(name)) {
-      scope.slots.set(this.key(name), value)
+      scope.slots.set(await this.key(name), value)
       return
     }
     for (const [index, binding] of name.elements.entries()) {
@@ -177,14 +178,14 @@ export class DomVm implements Context {
         if (!ts.isArrayBindingPattern(name)) throw new Unsupported(this.site(binding), "Object rest destructuring requires rest-key enumeration.")
         member = this.iterable(value, this.site(binding)).slice(index)
       } else {
-        const key = ts.isArrayBindingPattern(name) ? String(index) : yield* this.propertyName(binding.propertyName ?? binding.name, scope)
+        const key = ts.isArrayBindingPattern(name) ? String(index) : yield* this.propertyName(binding.propertyName ?? binding.name!, scope)
         member = this.read(value, key, binding)
       }
-      yield* this.bind(binding.name, member === undefined && binding.initializer !== undefined ? yield* this.evaluate(binding.initializer, scope) : member, scope)
+      yield* this.bind(binding.name!, member === undefined && binding.initializer !== undefined ? yield* this.evaluate(binding.initializer, scope) : member, scope)
     }
   }
 
-  *propertyName(node: Node, scope: Scope): Eval<string> {
+  async *propertyName(node: Node, scope: Scope): Eval<string> {
     const { ts } = this
     if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text
     if (ts.isComputedPropertyName(node)) return String(expectPrimitive(yield* this.evaluate(node.expression, scope), this.site(node)))
@@ -207,14 +208,14 @@ export class DomVm implements Context {
     throw new Unsupported(site, `Write to member '${key}' is outside this DOM projection.`)
   }
 
-  *reference(target: Expression, scope: Scope): Eval<Reference> {
+  async *reference(target: Expression, scope: Scope): Eval<Reference> {
     const { ts } = this
     const expression = unwrapExpr(ts, target)
     if (ts.isIdentifier(expression)) {
-      const key = this.key(expression)
+      const key = await this.key(expression)
       const owner = scope.owner(key)
       if (owner === undefined) throw new Unsupported(this.site(target), `Write to unresolved binding '${expression.text}'.`)
-      const declaration = this.model.program.symbolOf(expression)?.valueDeclaration
+      const declaration = (await this.model.program.symbolOf(expression))?.valueDeclaration
       if (
         declaration !== undefined &&
         ts.isVariableDeclaration(declaration) &&
@@ -241,7 +242,7 @@ export class DomVm implements Context {
     throw new Unsupported(site, value instanceof UnknownValue ? value.reason : "Cannot resolve DOM iterable.")
   }
 
-  *list(items: readonly Expression[], scope: Scope): Eval<Value[]> {
+  async *list(items: readonly Expression[], scope: Scope): Eval<Value[]> {
     const result: Value[] = []
     for (const item of items) {
       if (this.ts.isSpreadElement(item)) result.push(...this.iterable(yield* this.evaluate(item.expression, scope), this.site(item)))
@@ -250,7 +251,7 @@ export class DomVm implements Context {
     return result
   }
 
-  *evaluate(original: Expression, scope: Scope): Eval {
+  async *evaluate(original: Expression, scope: Scope): Eval {
     const { ts } = this
     this.step(original)
     this.shortCircuit.delete(original)
@@ -266,7 +267,7 @@ export class DomVm implements Context {
     if (ts.isStringLiteralLike(expression)) return expression.text
     if (ts.isNumericLiteral(expression)) return Number(expression.text)
     if (ts.isBigIntLiteral(expression)) return BigInt(expression.text.slice(0, -1))
-    if (ts.isIdentifier(expression)) return this.variable(expression, scope)
+    if (ts.isIdentifier(expression)) return await this.variable(expression, scope)
     if (ts.isFunctionExpression(expression) || ts.isArrowFunction(expression)) return new Closure(expression, scope)
     if (ts.isArrayLiteralExpression(expression)) {
       const list = yield* this.list(expression.elements, scope)
@@ -292,9 +293,9 @@ export class DomVm implements Context {
           if (name === "__proto__") throw new Unsupported(site, "An explicit object prototype is outside this DOM projection.")
           if (ts.isPropertyAssignment(field)) object.fields.set(name, yield* this.evaluate(field.initializer, scope))
           else if (ts.isShorthandPropertyAssignment(field)) {
-            const declaration = this.model.program.checker.getShorthandAssignmentValueSymbol(field)?.valueDeclaration
+            const declaration = (await this.model.program.checker.getShorthandAssignmentValueSymbol(field))?.valueDeclaration
             const target = declaration !== undefined && "name" in declaration && ts.isIdentifier(declaration.name as Node) ? (declaration.name as Identifier) : field.name
-            object.fields.set(name, this.variable(target, scope))
+            object.fields.set(name, await this.variable(target, scope))
           } else if (ts.isMethodDeclaration(field)) object.fields.set(name, new Closure(field, scope))
           else throw new Unsupported(site, "Object getter or setter behavior is outside this DOM projection.")
         }
@@ -323,13 +324,13 @@ export class DomVm implements Context {
         return undefined
       }
       const args = yield* this.list(expression.arguments ?? [], scope)
-      const result = ts.isNewExpression(expression) ? standardNew(this, callee, args, site) : this.invoke(callee, args, site, this.receivers.get(expression.expression))
+      const result = ts.isNewExpression(expression) ? await standardNew(this, callee, args, site) : await this.invoke(callee, args, site, this.receivers.get(expression.expression))
       if (result instanceof Collection) this.live.origins.set(original, result)
       return result
     }
     if (ts.isAwaitExpression(expression)) {
       const result = yield* this.evaluate(expression.expression, scope)
-      const promise = this.asPromise(result, site)
+      const promise = await this.asPromise(result, site)
       this.schedule.observe(promise, site)
       return yield { promise, site }
     }
@@ -361,21 +362,21 @@ export class DomVm implements Context {
     throw new Unsupported(site, `Expression '${K[expression.kind]}' is outside the DOM model.`)
   }
 
-  asPromise(value: Value, site: CssSite): PendingPromise {
+  async asPromise(value: Value, site: CssSite): Promise<PendingPromise> {
     if (value instanceof PendingPromise) return value
     if (value instanceof UnknownValue || (value instanceof RecordValue && value.fields.has("then"))) {
       throw new Unsupported(site, value instanceof UnknownValue ? value.reason : "Custom thenable execution is outside this DOM projection.")
     }
     const promise = new PendingPromise(site)
-    this.schedule.resolve(promise, value)
+    await this.schedule.resolve(promise, value)
     return promise
   }
 
-  invoke(callable: Value, args: readonly Value[], site: CssSite, receiver?: Value): Value {
+  async invoke(callable: Value, args: readonly Value[], site: CssSite, receiver?: Value): Promise<Value> {
     if (callable instanceof Native) {
-      if (callable.invoke !== undefined) return callable.invoke(args, site)
-      const dom = this.host.call(callable, args, site, receiver)
-      return dom !== undefined ? dom.value : standardCall(this, callable, args, site)
+      if (callable.invoke !== undefined) return await callable.invoke(args, site)
+      const dom = await this.host.call(callable, args, site, receiver)
+      return dom !== undefined ? dom.value : await standardCall(this, callable, args, site)
     }
     if (!(callable instanceof Closure)) {
       if (callable == null || isPrimitive(callable)) throw new JsError("TypeError: value is not callable.")
@@ -387,16 +388,16 @@ export class DomVm implements Context {
       const run = this.callBody(callable, args, receiver)
       if (this.ts.getCombinedModifierFlags(callable.node) & this.ts.ModifierFlags.Async) {
         const result = new PendingPromise(site)
-        this.start(run, result)
+        await this.start(run, result)
         return result
       }
-      return this.sync(run, site)
+      return await this.sync(run, site)
     } finally {
       this.depth -= 1
     }
   }
 
-  private *callBody(callable: Closure, args: readonly Value[], receiver?: Value): Eval {
+  private async *callBody(callable: Closure, args: readonly Value[], receiver?: Value): Eval {
     const { node, scope: parent } = callable
     const scope = new Scope(parent, this.ts.isArrowFunction(node) ? parent.thisValue() : receiver)
     for (const [index, parameter] of node.parameters.entries()) {
@@ -409,30 +410,30 @@ export class DomVm implements Context {
     return result.kind === "return" ? result.value : undefined
   }
 
-  sync<T>(run: Eval<T>, site: CssSite): T {
-    const first = run.next()
+  async sync<T>(run: Eval<T>, site: CssSite): Promise<T> {
+    const first = await run.next()
     if (first.done !== true) throw new Unsupported(site, "An asynchronous source operation escaped its task scope.")
     return first.value
   }
 
-  private start(run: Eval, result: PendingPromise): void {
-    const resume = (settled?: PendingPromise): void => {
+  private async start(run: Eval, result: PendingPromise): Promise<void> {
+    const resume = async (settled?: PendingPromise): Promise<void> => {
       try {
-        const next = settled?.status === "rejected" ? run.throw(new JsError(settled.value)) : run.next(settled?.value)
+        const next = settled?.status === "rejected" ? await run.throw(new JsError(settled.value)) : await run.next(settled?.value)
         if (next.done === true) {
-          this.schedule.resolve(result, next.value)
+          await this.schedule.resolve(result, next.value)
           return
         }
         result.dependencies.add(next.value.promise)
-        this.schedule.notify(next.value.promise, resume)
+        await this.schedule.notify(next.value.promise, resume)
       } catch (error) {
-        this.schedule.catchPromise(result, error)
+        await this.schedule.catchPromise(result, error)
       }
     }
-    resume()
+    await resume()
   }
 
-  load(path: string, top: boolean = false): void {
+  async load(path: string, top: boolean = false): Promise<void> {
     if (this.started.has(path)) return
     const file = this.model.program.getSourceFile(path)
     if (file === undefined) throw new Unsupported({ file: path, line: 1 }, "The module source is unavailable.")
@@ -441,25 +442,25 @@ export class DomVm implements Context {
     try {
       for (const reference of moduleImports(this.model.program, file)) {
         const local = localModule(this.model, file, reference)
-        if (local !== undefined) this.load(local)
-        else if (!reference.endsWith(".css") && reference !== "react" && reference !== "react/jsx-runtime") {
+        if (local !== undefined) await this.load(local)
+        else if (!isStylePath(reference) && reference !== "react" && reference !== "react/jsx-runtime") {
           throw new Unsupported(this.site(file), `External module '${reference}' has unresolved side effects.`)
         }
       }
-      this.installFunctions(file.statements, this.root)
+      await this.installFunctions(file.statements, this.root)
       const run = this.entry(file)
       if (top) {
         const promise = new PendingPromise(this.site(file))
         this.entryPromises.push(promise)
-        this.start(run, promise)
-      } else this.sync(run, this.site(file))
+        await this.start(run, promise)
+      } else await this.sync(run, this.site(file))
       this.started.add(path)
     } finally {
       this.running.delete(path)
     }
   }
 
-  private *entry(file: SourceFile): Eval {
+  private async *entry(file: SourceFile): Eval {
     const { ts } = this
     for (const node of file.statements) {
       if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isExportAssignment(node)) continue
@@ -468,9 +469,9 @@ export class DomVm implements Context {
     return undefined
   }
 
-  closure(node: FunctionLikeDeclaration): Closure {
+  async closure(node: FunctionLikeDeclaration): Promise<Closure> {
     if (node.name !== undefined && this.ts.isIdentifier(node.name)) {
-      const value = this.variable(node.name, this.root)
+      const value = await this.variable(node.name, this.root)
       if (value instanceof Closure) return value
     }
     return new Closure(node, this.root)

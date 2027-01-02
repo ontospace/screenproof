@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { Node } from "../../lang/ts"
 import {
   branch,
   isCollection,
@@ -19,14 +20,14 @@ import { equal, FALSE, floatIsNaN, jsNumberToString, literal, not, op, or, repre
 
 const MAX_ARRAY_LENGTH = 0xffffffff
 
-export const materialize = (ctx: RenderContext, state: RenderState, value: Value, at: Node): Branch<Value>[] => {
+export const materialize = async (ctx: RenderContext, state: RenderState, value: Value, at: Node): Promise<Branch<Value>[]> => {
   if (value.tag !== "input") return [branch(state, value)]
   const { ts, checker } = ctx.program
   const { path, type } = value
   const flags = type.flags
-  if (flags & ts.TypeFlags.StringLiteral) return [branch(state, scalar(literal((type as import("typescript").StringLiteralType).value)))]
-  if (flags & ts.TypeFlags.NumberLiteral) return [branch(state, scalar(literal((type as import("typescript").NumberLiteralType).value)))]
-  if (flags & ts.TypeFlags.BooleanLiteral) return [branch(state, scalar(literal(checker.typeToString(type) === "true")))]
+  if (flags & ts.TypeFlags.StringLiteral) return [branch(state, scalar(literal(type.value as string)))]
+  if (flags & ts.TypeFlags.NumberLiteral) return [branch(state, scalar(literal(type.value as number)))]
+  if (flags & ts.TypeFlags.BooleanLiteral) return [branch(state, scalar(literal((await checker.typeToString(type)) === "true")))]
   if (flags & ts.TypeFlags.Boolean) return [branch(state, scalar(ctx.terms.variable("Bool", path)))]
   if (flags & ts.TypeFlags.String) return [branch(state, scalar(ctx.terms.variable("String", path)))]
   if (flags & ts.TypeFlags.Number) return [branch(state, scalar(ctx.terms.variable("Float64", path)))]
@@ -36,17 +37,19 @@ export const materialize = (ctx: RenderContext, state: RenderState, value: Value
     const alternatives = type.types
     if (alternatives.length > 12) return [branch(state, opaque(at, `Input ${path} has too many type alternatives.`))]
     const discriminator = ctx.terms.variable("Int", `${path}:type`, { range: [0, alternatives.length - 1] })
-    return alternatives.flatMap((member, i) =>
-      select(
-        state,
-        equal(discriminator, literal(BigInt(i))),
-        (chosen) => materialize(ctx, chosen, { tag: "input", path: `${path}|${i}`, type: member }, at),
-        () => []
-      )
+    return await flatMapAsync(
+      alternatives,
+      async (member, i) =>
+        await select(
+          state,
+          equal(discriminator, literal(BigInt(i))),
+          async (chosen) => await materialize(ctx, chosen, { tag: "input", path: `${path}|${i}`, type: member }, at),
+          async () => []
+        )
     )
   }
-  if (checker.isArrayType(type)) {
-    const elementType = checker.getIndexTypeOfType(type, ts.IndexKind.Number)
+  if (await checker.isArrayType(type)) {
+    const elementType = await checker.getIndexTypeOfType(type, ts.IndexKind.Number)
     if (elementType) {
       return [
         branch(state, {
@@ -62,10 +65,10 @@ export const materialize = (ctx: RenderContext, state: RenderState, value: Value
       ]
     }
   }
-  if (checker.isTupleType(type)) {
-    const tuple = type as import("typescript").TupleTypeReference
-    const elements = checker.getTypeArguments(tuple)
-    const flags = tuple.target.elementFlags
+  if (await checker.isTupleType(type)) {
+    const tuple = type
+    const elements = await checker.getTypeArguments(tuple)
+    const flags = tuple.tuple!.elementFlags
     if (flags.every((flag) => flag === ts.ElementFlags.Required)) {
       return [branch(state, { tag: "array", ref: `input:${path}`, items: elements.map((element, i) => ({ tag: "input", type: element, path: `${path}[${i}]` })) })]
     }
@@ -74,18 +77,18 @@ export const materialize = (ctx: RenderContext, state: RenderState, value: Value
   if (flags & ts.TypeFlags.Object || (type.isIntersection() && type.types.every((item) => Boolean(item.flags & ts.TypeFlags.Object)))) {
     return [branch(state, { tag: "object", ref: `input:${path}`, input: { path, type }, fields: new Map() })]
   }
-  return [branch(state, opaque(at, `Input ${path} has no supported runtime domain (${checker.typeToString(type)}).`))]
+  return [branch(state, opaque(at, `Input ${path} has no supported runtime domain (${await checker.typeToString(type)}).`))]
 }
 
-export const getInputProperty = (ctx: RenderContext, object: Extract<Value, { tag: "object" }>, name: string, at: Node): Value => {
+export const getInputProperty = async (ctx: RenderContext, object: Extract<Value, { tag: "object" }>, name: string, at: Node): Promise<Value> => {
   if (!object.input) return UNDEFINED
   const { ts, checker } = ctx.program
-  const property = checker.getPropertyOfType(object.input.type, name)
+  const property = await checker.getPropertyOfType(object.input.type, name)
   if (property?.declarations?.some((decl) => ts.isGetAccessorDeclaration(decl) || ts.isSetAccessorDeclaration(decl)))
     return opaque(at, `Accessor ${name} can execute unmodeled code.`)
   const type = property
-    ? checker.getTypeOfSymbolAtLocation(property, property.valueDeclaration ?? property.declarations?.[0] ?? at)
-    : checker.getIndexTypeOfType(object.input.type, ts.IndexKind.String)
+    ? await checker.getTypeOfSymbolAtLocation(property, property.valueDeclaration ?? property.declarations?.[0] ?? at)
+    : await checker.getIndexTypeOfType(object.input.type, ts.IndexKind.String)
   if (type === undefined) return opaque(at, `No runtime input model for ${object.input.path}.${name}.`)
   return { tag: "input", type, path: /^[A-Za-z_$][\w$]*$/.test(name) ? `${object.input.path}.${name}` : `${object.input.path}[${JSON.stringify(name)}]` }
 }

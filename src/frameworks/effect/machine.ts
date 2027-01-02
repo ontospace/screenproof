@@ -1,10 +1,21 @@
-import { table } from "./machine-types"
+import {
+  table,
+  copyMachine,
+  INTERRUPTED,
+  rootEnvironment,
+  SUCCESS,
+  type EffectCheck,
+  type MachineState,
+  type Problem,
+  type Task,
+  type Transition,
+  type Work,
+} from "./machine-types"
 import { computeDigest } from "../../receipt"
 import { isRunPath } from "./extract-helpers"
 import { visitEffectSteps, type EffectGuard, type EffectPipeline, type EffectStep } from "./ir"
 import { evaluateFrame } from "./machine-frames"
 import { evaluateStep } from "./machine-steps"
-import { copyMachine, INTERRUPTED, rootEnvironment, SUCCESS, type EffectCheck, type MachineState, type Problem, type Task, type Transition, type Work } from "./machine-types"
 import { modeledEntry } from "./stream-model"
 
 const MAX_STATES = 12_000

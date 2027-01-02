@@ -1,4 +1,5 @@
-import type { BindingName, CallExpression, Expression, Identifier, Statement, Symbol, TryStatement, Type } from "typescript"
+import { mapAsync } from "../../lang/ts/async"
+import type { BindingName, CallExpression, Expression, Identifier, Statement, Symbol, TryStatement, Type } from "../../lang/ts"
 import type { DataflowProgram } from "../ts-dataflow"
 import { Fault, scalar, Unsupported } from "./domain"
 import { intrinsic, type Entry } from "./entries"
@@ -27,7 +28,7 @@ export class Execution extends Heap {
     this.ts = program.ts
   }
 
-  private input(name: string, type: Type): Value {
+  private async input(name: string, type: Type): Promise<Value> {
     const { TypeFlags: f } = this.ts
     if (type.isUnion()) {
       const which = Number(
@@ -36,16 +37,16 @@ export class Execution extends Heap {
           type.types.map((_, i) => String(i))
         )
       )
-      return this.input(name, type.types[which]!)
+      return await this.input(name, type.types[which]!)
     }
     if (type.flags & f.String) return this.text(name)
     if (type.isStringLiteral()) return this.fixed(name, type.value)
-    if (type.flags & f.BooleanLiteral) return this.fixed(name, this.program.checker.typeToString(type) === "true")
+    if (type.flags & f.BooleanLiteral) return this.fixed(name, (await this.program.checker.typeToString(type)) === "true")
     if (type.flags & f.Boolean) return this.fixed(name, this.choose(name, ["false", "true"]) === "true")
     if (type.flags & f.Undefined) return this.fixed(name, undefined)
     if (type.flags & f.Null) return this.fixed(name, null)
-    const signatures = type.getCallSignatures()
-    if (signatures.length) return { kind: "external", name, stringResult: signatures.length === 1 && !!(signatures[0]!.getReturnType().flags & f.String) }
+    const signatures = await type.getCallSignatures()
+    if (signatures.length) return { kind: "external", name, stringResult: signatures.length === 1 && !!((await signatures[0]!.getReturnType()).flags & f.String) }
     if (type.flags & (f.Any | f.Unknown)) {
       this.gaps.add("Only the string subset of " + name + " was explored.")
       return this.text(name)
@@ -53,22 +54,22 @@ export class Execution extends Heap {
     throw new Unsupported("Unsupported entry domain for " + name + ".")
   }
 
-  run(entry: Entry) {
+  async run(entry: Entry) {
     const file = entry.site.getSourceFile()
     this.entered = !entry.fn
-    this.statements(file.statements)
+    await this.statements(file.statements)
     if (entry.fn) {
       // The module has its own root. Its setup can seed the heap, but
       // cannot discharge a dead obligation in an exported function.
       this.parses = this.conversions = this.projections = 0
       this.entered = true
-      const args = entry.fn.parameters.map((p) => this.input(p.name.getText(), this.program.checker.getTypeAtLocation(p)))
-      this.invoke(entry.fn, args)
+      const args = await mapAsync(entry.fn.parameters, async (p) => await this.input(p.name.getText(), await this.program.checker.getTypeAtLocation(p)))
+      await this.invoke(entry.fn, args)
     }
   }
 
-  private identifier(n: Identifier): Value {
-    const sym = this.program.symbolOf(n)
+  private async identifier(n: Identifier): Promise<Value> {
+    const sym = await this.program.symbolOf(n)
     if (sym) {
       for (let i = this.frames.length - 1; i >= 0; i--) {
         const value = this.frames[i]!.get(sym)
@@ -76,7 +77,7 @@ export class Execution extends Heap {
       }
     }
     const { ts } = this
-    if (intrinsic(this.program, n)) {
+    if (await intrinsic(this.program, n)) {
       if (n.text === "undefined") return undefinedValue
       if (["String", "Boolean", "JSON", "Array", "Object", "console", "globalThis", "Error", "TypeError", "SyntaxError"].includes(n.text)) return native(n.text)
       if (!sym && ((ts.isCallExpression(n.parent) && n.parent.expression === n) || this.hosts.stringPrinters.includes(n.text) || this.hosts.stringSources.includes(n.text))) {
@@ -91,12 +92,12 @@ export class Execution extends Heap {
     }
     const decl = sym?.valueDeclaration
     if (decl && (ts.isFunctionDeclaration(decl) || (ts.isVariableDeclaration(decl) && ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient))) {
-      const signatures = this.program.checker.getTypeAtLocation(n).getCallSignatures()
+      const signatures = await (await this.program.checker.getTypeAtLocation(n)).getCallSignatures()
       if (signatures.length > 0) {
-        const stringResult = signatures.length === 1 && !!(signatures[0]!.getReturnType().flags & ts.TypeFlags.String)
+        const stringResult = signatures.length === 1 && !!((await signatures[0]!.getReturnType()).flags & ts.TypeFlags.String)
         return { kind: "external", name: n.text, stringResult }
       }
-      if (this.program.checker.getTypeAtLocation(n).flags & ts.TypeFlags.String) {
+      if ((await this.program.checker.getTypeAtLocation(n)).flags & ts.TypeFlags.String) {
         const input = this.text(n.text)
         this.frames[0]!.set(sym!, input)
         return input
@@ -105,23 +106,23 @@ export class Execution extends Heap {
     throw new Unsupported("Unresolved binding " + n.text + ".")
   }
 
-  private bind(name: BindingName, value: Value) {
+  private async bind(name: BindingName, value: Value) {
     const { ts } = this
     if (ts.isIdentifier(name)) {
-      const symbol = this.program.symbolOf(name)
+      const symbol = await this.program.symbolOf(name)
       if (!symbol) throw new Unsupported("Missing lexical binding.")
       this.frames.at(-1)!.set(symbol, value)
       return
     }
     if (!ts.isObjectBindingPattern(name)) throw new Unsupported("Iterator binding.")
     for (const item of name.elements) {
-      const key = item.propertyName ?? item.name
+      const key = item.propertyName ?? item.name!
       if (item.dotDotDotToken || item.initializer || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) throw new Unsupported("Computed, rest or default binding.")
-      this.bind(item.name, this.read(value, key.text, item))
+      await this.bind(item.name!, this.read(value, key.text, item))
     }
   }
 
-  private invoke(fn: Local, args: readonly Value[]): Value {
+  private async invoke(fn: Local, args: readonly Value[]): Promise<Value> {
     if (!fn.body || fn.asteriskToken || this.ts.getCombinedModifierFlags(fn) & this.ts.ModifierFlags.Async) throw new Unsupported("Async, generator or missing function body.")
     if (this.active.has(fn) || this.active.size >= 32) throw new Unsupported("Recursive or deep call.")
     this.active.add(fn)
@@ -129,10 +130,10 @@ export class Execution extends Heap {
     try {
       for (const [i, p] of fn.parameters.entries()) {
         if (p.dotDotDotToken || p.initializer) throw new Unsupported("Rest or default parameter.")
-        this.bind(p.name, args[i] ?? undefinedValue)
+        await this.bind(p.name, args[i] ?? undefinedValue)
       }
-      if (!this.ts.isBlock(fn.body)) return this.value(fn.body)
-      this.statements(fn.body.statements)
+      if (!this.ts.isBlock(fn.body)) return await this.value(fn.body)
+      await this.statements(fn.body.statements)
       return undefinedValue
     } catch (e) {
       if (e instanceof Return) return e.value
@@ -143,9 +144,9 @@ export class Execution extends Heap {
     }
   }
 
-  private call(callee: Value, args: Value[], site: CallExpression): Value {
+  private async call(callee: Value, args: Value[], site: CallExpression): Promise<Value> {
     const first = args[0] ?? undefinedValue
-    if (callee.kind === "local") return this.invoke(callee.fn, args)
+    if (callee.kind === "local") return await this.invoke(callee.fn, args)
     if (callee.kind === "external") {
       const { name } = callee
       if (this.hosts.stringPrinters.includes(name)) {
@@ -198,60 +199,60 @@ export class Execution extends Heap {
     throw new Unsupported("Unsupported invocation at " + site.getStart() + ".")
   }
 
-  private statements(nodes: readonly Statement[]) {
-    for (const n of nodes) this.statement(n)
+  private async statements(nodes: readonly Statement[]) {
+    for (const n of nodes) await this.statement(n)
   }
 
-  private attempt(n: TryStatement) {
+  private async attempt(n: TryStatement) {
     // Only runtime completions pass through catch/finally. Model splits
     // and unsupported operations must never be swallowed by user code.
     let pending: Fault | Return | undefined
     try {
       try {
-        this.statement(n.tryBlock)
+        await this.statement(n.tryBlock)
       } catch (e) {
         if (!(e instanceof Fault) || !n.catchClause) throw e
         this.trace.push("caught " + e.exception)
         const binding = n.catchClause.variableDeclaration
-        if (binding) this.bind(binding.name, { kind: "caught", fault: e })
-        this.statement(n.catchClause.block)
+        if (binding) await this.bind(binding.name, { kind: "caught", fault: e })
+        await this.statement(n.catchClause.block)
       }
     } catch (e) {
       if (!(e instanceof Fault || e instanceof Return)) throw e
       pending = e
     }
-    if (n.finallyBlock) this.statement(n.finallyBlock)
+    if (n.finallyBlock) await this.statement(n.finallyBlock)
     if (pending) throw pending
   }
 
-  private statement(n: Statement): void {
+  private async statement(n: Statement): Promise<void> {
     const { ts } = this
-    if (ts.isBlock(n)) return this.statements(n.statements)
-    if (ts.isTryStatement(n)) return this.attempt(n)
-    if (ts.isReturnStatement(n)) throw new Return(n.expression ? this.value(n.expression) : undefinedValue)
+    if (ts.isBlock(n)) return await this.statements(n.statements)
+    if (ts.isTryStatement(n)) return await this.attempt(n)
+    if (ts.isReturnStatement(n)) throw new Return(n.expression ? await this.value(n.expression) : undefinedValue)
     if (ts.isThrowStatement(n)) {
-      const arg = this.value(n.expression)
+      const arg = await this.value(n.expression)
       if (arg.kind === "caught") throw arg.fault
       throw new Unsupported("Explicit non-JSON throw.")
     }
     if (ts.isIfStatement(n)) {
-      const taken = this.test(n.expression) ? n.thenStatement : n.elseStatement
-      if (taken) this.statement(taken)
+      const taken = (await this.test(n.expression)) ? n.thenStatement : n.elseStatement
+      if (taken) await this.statement(taken)
       return
     }
     if (ts.isVariableStatement(n)) {
       if (n.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return
       if (!(n.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) || n.declarationList.flags & ts.NodeFlags.Using)
         throw new Unsupported("Hoisted var or using binding.")
-      for (const d of n.declarationList.declarations) this.bind(d.name, d.initializer ? this.value(d.initializer) : undefinedValue)
+      for (const d of n.declarationList.declarations) await this.bind(d.name, d.initializer ? await this.value(d.initializer) : undefinedValue)
       return
     }
     if (ts.isExpressionStatement(n)) {
-      this.value(n.expression)
+      await this.value(n.expression)
       return
     }
     if (ts.isExportAssignment(n)) {
-      this.value(n.expression)
+      await this.value(n.expression)
       return
     }
     if (
@@ -271,23 +272,23 @@ export class Execution extends Heap {
     throw new Unsupported("Nonconstant property key.")
   }
 
-  private test(n: Expression): boolean {
-    const condition = this.truth(this.value(n))
+  private async test(n: Expression): Promise<boolean> {
+    const condition = this.truth(await this.value(n))
     this.trace.push("branch@" + n.getStart() + "=" + String(condition))
     return condition
   }
 
-  private value(n: Expression): Value {
-    return unskip(this.evaluate(n))
+  private async value(n: Expression): Promise<Value> {
+    return unskip(await this.evaluate(n))
   }
 
-  private evaluate(n: Expression): Value {
+  private async evaluate(n: Expression): Promise<Value> {
     const { ts } = this
     const k = ts.SyntaxKind
     if (++this.steps > 2048) throw new Unsupported("Expression budget exhausted.")
-    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n)) return this.value(n.expression)
-    if (ts.isNonNullExpression(n)) return this.evaluate(n.expression)
-    if (ts.isIdentifier(n)) return this.identifier(n)
+    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n)) return await this.value(n.expression)
+    if (ts.isNonNullExpression(n)) return await this.evaluate(n.expression)
+    if (ts.isIdentifier(n)) return await this.identifier(n)
     if (ts.isStringLiteralLike(n)) return scalar(n.text)
     if (ts.isNumericLiteral(n)) return scalar(Number(n.text))
     if (n.kind === k.NullKeyword) return scalar(null)
@@ -297,40 +298,35 @@ export class Execution extends Heap {
       const result = ref(false)
       for (const item of n.properties) {
         if (!ts.isPropertyAssignment(item) || !(ts.isIdentifier(item.name) || ts.isStringLiteralLike(item.name))) throw new Unsupported("Object method, spread or computed key.")
-        this.write(result, item.name.text, this.value(item.initializer))
+        this.write(result, item.name.text, await this.value(item.initializer))
       }
       return result
     }
     if (ts.isArrayLiteralExpression(n)) {
       const result = ref(true)
-      for (const item of n.elements) result.fields.set(String(result.fields.size), this.value(item))
+      for (const item of n.elements) result.fields.set(String(result.fields.size), await this.value(item))
       return result
     }
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || ts.isCallExpression(n)) {
-      const base = this.evaluate(n.expression)
+      const base = await this.evaluate(n.expression)
       if (base.kind === "skip") return base
       if (n.questionDotToken && nullish(base)) return { kind: "skip", json: base.kind === "scalar" && base.json }
-      if (ts.isCallExpression(n))
-        return this.call(
-          base,
-          n.arguments.map((a) => this.value(a)),
-          n
-        )
-      const member = this.read(base, ts.isPropertyAccessExpression(n) ? n.name.text : this.key(this.value(n.argumentExpression)), n)
+      if (ts.isCallExpression(n)) return await this.call(base, await mapAsync(n.arguments, async (a) => await this.value(a)), n)
+      const member = this.read(base, ts.isPropertyAccessExpression(n) ? n.name.text : this.key(await this.value(n.argumentExpression)), n)
       return member.kind === "native" ? { ...member, receiver: base, member: n } : member
     }
-    if (ts.isTypeOfExpression(n)) return scalar(typeOf(this.value(n.expression)))
+    if (ts.isTypeOfExpression(n)) return scalar(typeOf(await this.value(n.expression)))
     if (ts.isVoidExpression(n)) {
-      this.value(n.expression)
+      await this.value(n.expression)
       return undefinedValue
     }
-    if (ts.isPrefixUnaryExpression(n) && n.operator === k.ExclamationToken) return scalar(!this.test(n.operand))
-    if (ts.isConditionalExpression(n)) return this.value(this.test(n.condition) ? n.whenTrue : n.whenFalse)
+    if (ts.isPrefixUnaryExpression(n) && n.operator === k.ExclamationToken) return scalar(!(await this.test(n.operand)))
+    if (ts.isConditionalExpression(n)) return await this.value((await this.test(n.condition)) ? n.whenTrue : n.whenFalse)
     if (ts.isTemplateExpression(n)) {
       let result = n.head.text,
         unknown = false
       for (const span of n.templateSpans) {
-        const part = this.stringify(this.value(span.expression), span.expression)
+        const part = this.stringify(await this.value(span.expression), span.expression)
         if (part.kind === "scalar" && !part.variation) result += String(part.value) + span.literal.text
         else unknown = true
       }
@@ -341,8 +337,8 @@ export class Execution extends Heap {
       if (op === k.EqualsToken) {
         const target = n.left
         if (ts.isIdentifier(target)) {
-          const symbol = this.program.symbolOf(target)
-          const value = this.value(n.right)
+          const symbol = await this.program.symbolOf(target)
+          const value = await this.value(n.right)
           const decl = symbol?.valueDeclaration
           if (decl && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && decl.parent.flags & ts.NodeFlags.Const)
             throw new Unsupported("Assignment to const.")
@@ -355,19 +351,19 @@ export class Execution extends Heap {
               }
             }
         } else if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-          const receiver = this.value(target.expression)
-          const key = ts.isPropertyAccessExpression(target) ? target.name.text : this.key(this.value(target.argumentExpression))
-          const value = this.value(n.right)
+          const receiver = await this.value(target.expression)
+          const key = ts.isPropertyAccessExpression(target) ? target.name.text : this.key(await this.value(target.argumentExpression))
+          const value = await this.value(n.right)
           this.write(receiver, key, value)
           return value
         }
         throw new Unsupported("Unknown assignment target.")
       }
-      const left = this.value(n.left)
-      if (op === k.AmpersandAmpersandToken) return this.truth(left) ? this.value(n.right) : left
-      if (op === k.BarBarToken) return this.truth(left) ? left : this.value(n.right)
-      if (op === k.QuestionQuestionToken) return nullish(left) ? this.value(n.right) : left
-      const right = this.value(n.right)
+      const left = await this.value(n.left)
+      if (op === k.AmpersandAmpersandToken) return this.truth(left) ? await this.value(n.right) : left
+      if (op === k.BarBarToken) return this.truth(left) ? left : await this.value(n.right)
+      if (op === k.QuestionQuestionToken) return nullish(left) ? await this.value(n.right) : left
+      const right = await this.value(n.right)
       if (op === k.CommaToken) return right
       if (op === k.InstanceOfKeyword && left.kind === "caught" && right.kind === "native" && ["Error", "TypeError", "SyntaxError"].includes(right.name))
         return scalar(right.name === "Error" || right.name === left.fault.exception)

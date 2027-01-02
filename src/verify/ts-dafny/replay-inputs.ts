@@ -1,3 +1,4 @@
+import { flatMapAsync, mapAsync } from "../../lang/ts/async"
 import { childrenOf } from "./ir-children"
 import { collectExprsFromStmts } from "./lower-soundness"
 import { instDecl } from "./lower-type-shapes"
@@ -60,7 +61,7 @@ const products = function* (sets: readonly Value[][], limit: number, finite: Rea
   }
 }
 
-export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Iterable<Value[]> => {
+export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string): Promise<Iterable<Value[]>> => {
   const env = createTypeEnv()
   for (const d of mod.sourceTypes ?? mod.types) env.decls.set(d.name, d)
   const literals = new Set<Value>(modelScalars(raw))
@@ -109,10 +110,10 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
   strings.add("a")
   for (const n of lengths) for (const size of [n, n + 1, Math.max(n - 1, 0)]) strings.add("a".repeat(size))
   for (const str of ["x", "0", " ", "ß", "😀", "\u0000"]) strings.add(str)
-  const fieldRows = (fields: readonly IrField[], depth: number): Value[] => {
+  const fieldRows = async (fields: readonly IrField[], depth: number): Promise<Value[]> => {
     const absentProperty = Object.freeze({})
     const source = logicalFields(fields)
-    const fieldsByType = source.map((f) => (f.optional ? [absentProperty, ...samples(f.type, depth)] : samples(f.type, depth)))
+    const fieldsByType = await mapAsync(source, async (f) => (f.optional ? [absentProperty, ...(await samples(f.type, depth))] : await samples(f.type, depth)))
     return Array.from(products(fieldsByType, 32), (values) => Object.fromEntries(source.flatMap((f, i) => (values[i] === absentProperty ? [] : [[f.name, values[i]]]))))
   }
   const requiredConstructors = new Map<string, string>()
@@ -126,7 +127,7 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
   }
   fn.requires.forEach(collectConstructor)
   const memo = new Map<string, Value[]>()
-  const samples = (t: IrType, depth: number): Value[] => {
+  const samples = async (t: IrType, depth: number): Promise<Value[]> => {
     if (depth > 7) return []
     const element = t.kind === "seq" ? resolveTypeAlias(t.elem, env.decls) : undefined
     const holes = element?.kind === "option" && element.holeOnly
@@ -134,10 +135,10 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
     const key = JSON.stringify(t)
     const cached = memo.get(key)
     if (cached) return cached
-    const finite = finiteTypeValues(t, env)
+    const finite = await finiteTypeValues(t, env)
     if (finite !== undefined) return [...finite]
     const type = resolveTypeAlias(t, env.decls)
-    const down = (v: IrType) => samples(v, depth + 1)
+    const down = async (v: IrType) => await samples(v, depth + 1)
     memo.set(key, [])
     let values: Value[] = []
     switch (type.kind) {
@@ -151,21 +152,19 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
       case "option":
         if (type.absence !== "null") values.push(undefined)
         if (type.absence === "both" || type.absence === "null") values.push(null)
-        if (!type.absentOnly) values.push(...down(type.inner))
+        if (!type.absentOnly) values.push(...(await down(type.inner)))
         break
       case "literal":
         values = [type.value]
         break
       case "tuple":
-        values = [...products(type.elems.map(down), 32)]
+        values = [...products(await mapAsync(type.elems, down), 32)]
         break
       case "seq": {
         // A lifted slot's None stands for an absent own property.
         // Replaying it as a present undefined would change every/some/map.
         const payload = holes ? element.inner : type.elem
-        const domain = down(payload)
-          .filter((item) => !holes || !element.inputDefined || item !== undefined)
-          .slice(0, 16)
+        const domain = (await down(payload)).filter((item) => !holes || !element.inputDefined || item !== undefined).slice(0, 16)
         values = [[], ...domain.map((v) => [v]), ...products([domain, domain], 128)]
         const sizes = new Set([1, 3, 4, ...lengths])
         for (const n of sizes) {
@@ -188,23 +187,18 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
         break
       }
       case "set":
-        values = [
-          new Set<Value>(),
-          ...down(type.elem)
-            .slice(0, 8)
-            .map((v) => new Set([v])),
-        ]
+        values = [new Set<Value>(), ...(await down(type.elem)).slice(0, 8).map((v) => new Set([v]))]
         break
       case "map": {
         if (type.objectProperties) {
-          const keys = down(type.key).filter((key): key is string => typeof key === "string")
-          const items = down(type.value)
+          const keys = (await down(type.key)).filter((key): key is string => typeof key === "string")
+          const items = await down(type.value)
           values = [{}, ...Array.from(products([keys, items], 32), ([k, v]) => Object.fromEntries([[k, v]]))]
           if (items.length && keys.length > 1) values.push(Object.fromEntries(keys.map((k) => [k, items[0]])))
           break
         }
-        const keys = down(type.key).slice(0, 16)
-        const items = down(type.value).slice(0, 12)
+        const keys = (await down(type.key)).slice(0, 16)
+        const items = (await down(type.value)).slice(0, 12)
         const pairs = products([keys, items], 32)
         values = [new Map<Value, Value>(), ...Array.from(pairs, ([k, v]) => new Map([[k, v]]))]
         // A delete can preserve another key and two entries can own the
@@ -235,12 +229,12 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
         if (type.name === "SpTextOrObject") values = ["", "a"]
         if (type.name === "SpJsPayload") values = [Number.NaN, 0, -0, false, "", 0n, "ok", 1, {}, [], {}]
         const decl = instDecl(type, env.decls)
-        if (decl?.kind === "record") values = fieldRows(decl.fields, depth + 1)
+        if (decl?.kind === "record") values = await fieldRows(decl.fields, depth + 1)
         if (decl?.kind === "datatype" && decl.tagField) {
           const tag = decl.tagField
           for (const variant of decl.variants) {
             if (variant.tag === undefined) continue
-            for (const v of fieldRows(variant.fields, depth + 1)) values.push({ ...(v as object), [tag]: variant.tag })
+            for (const v of await fieldRows(variant.fields, depth + 1)) values.push({ ...(v as object), [tag]: variant.tag })
           }
         }
         break
@@ -250,8 +244,8 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
     return values
   }
   return products(
-    fn.params.map((param) => {
-      const values = samples(param.type, 0)
+    await mapAsync(fn.params, async (param) => {
+      const values = await samples(param.type, 0)
       const required = requiredConstructors.get(param.name)
       const decl = required && instDecl(param.type, env.decls)
       if (!decl || decl.kind !== "datatype" || !decl.tagField) return values
@@ -268,6 +262,6 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
       return [...preferred, ...others]
     }),
     2048,
-    new Set(fn.params.flatMap((p, i) => (finiteTypeValues(p.type, env) !== undefined ? [i] : [])))
+    new Set(await flatMapAsync(fn.params, async (p, i) => ((await finiteTypeValues(p.type, env)) !== undefined ? [i] : [])))
   )
 }

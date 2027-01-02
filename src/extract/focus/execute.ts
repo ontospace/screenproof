@@ -1,8 +1,8 @@
-import type { Node, Statement } from "typescript"
-import { bind, identifier } from "./bindings"
+import { filterAsync, findAsync, findIndexAsync, forEachAsync, mapAsync, someAsync } from "../../lang/ts/async"
+import type { Node, Statement } from "../../lang/ts"
+import { bind, identifier, moduleMember } from "./bindings"
 import { evaluateValue, intIndex, missingMember } from "./expressions"
 import { readDomMember, readGlobal } from "./dom"
-import { moduleMember } from "./bindings"
 import {
   checked,
   equal,
@@ -43,37 +43,37 @@ interface EnvironmentOptions {
   readonly memos: Map<string, Memo>
   readonly pending: Map<string, Value>
   readonly globals: Runtime["globals"]
-  readonly scheduleState?: () => void
+  readonly scheduleState?: () => Promise<unknown>
   readonly queueMicrotask?: Runtime["queueMicrotask"]
-  readonly focus?: (id: string) => void
+  readonly focus?: (id: string) => Promise<unknown>
   readonly blur?: Runtime["blur"]
-  readonly open?: (id: string, mode: DialogState["mode"], at: Node) => void
-  readonly close?: (id: string, request: boolean, at: Node) => void
-  readonly listen?: (listener: Listener, add: boolean, at: Node) => void
+  readonly open?: (id: string, mode: DialogState["mode"], at: Node) => Promise<unknown>
+  readonly close?: (id: string, request: boolean, at: Node) => Promise<unknown>
+  readonly listen?: (listener: Listener, add: boolean, at: Node) => Promise<unknown>
 }
 
-const noAction = (): never => {
+const noAction = async (): Promise<never> => {
   throw new FocusUnsupported(undefined, "Cannot change focus or dialog state during render.")
 }
 export const makeRuntime = (opts: EnvironmentOptions): Runtime => {
   const rt: Runtime = {
     ...opts,
-    evaluate: (expr, env) => evaluateValue(rt, expr, env),
-    moduleBinding: (node, env) => identifier(rt, node, env),
-    member: (receiver, key, at) => member(rt, receiver, key, at),
-    call: (value, args, at, instance, method) => call(rt, opts, value, args, at, instance, method),
+    evaluate: async (expr, env) => await evaluateValue(rt, expr, env),
+    moduleBinding: async (node, env) => await identifier(rt, node, env),
+    member: async (receiver, key, at) => await member(rt, receiver, key, at),
+    call: async (value, args, at, instance, method) => await call(rt, opts, value, args, at, instance, method),
     initializing: new Set(),
-    queueState: (id, update, at) => {
+    queueState: async (id, update, at) => {
       if (rt.phase === "render") throw new FocusUnsupported(at, "A render-phase state update can change this dialog flow.")
       const value =
         is(update, "closure") || is(update, "call")
-          ? makeRuntime({ ...opts, phase: "render", focus: undefined, open: undefined, close: undefined, listen: undefined }).call(
+          ? await makeRuntime({ ...opts, phase: "render", focus: undefined, open: undefined, close: undefined, listen: undefined }).call(
               update,
               [opts.pending.has(id) ? opts.pending.get(id) : opts.state.hooks.get(id)],
               at
             )
           : update
-      if (opts.pending.size === 0) opts.scheduleState?.()
+      if (opts.pending.size === 0) await opts.scheduleState?.()
       opts.pending.set(id, scalar(value, at))
     },
     queueMicrotask: opts.phase === "render" ? noAction : (opts.queueMicrotask ?? noAction),
@@ -86,45 +86,45 @@ export const makeRuntime = (opts: EnvironmentOptions): Runtime => {
   return rt
 }
 
-export const executeStatements = (rt: Runtime, list: readonly Statement[], env: Environment): Completion | undefined => {
+export const executeStatements = async (rt: Runtime, list: readonly Statement[], env: Environment): Promise<Completion | undefined> => {
   for (const stmt of list) {
-    const result = statement(rt, stmt, env)
+    const result = await statement(rt, stmt, env)
     if (result) return result
   }
   return undefined
 }
 
-const statement = (rt: Runtime, stmt: Statement, env: Environment): Completion | undefined => {
+const statement = async (rt: Runtime, stmt: Statement, env: Environment): Promise<Completion | undefined> => {
   rt.budget.tick()
   const { ts } = rt.program
-  if (ts.isBlock(stmt)) return executeStatements(rt, stmt.statements, env.block())
-  if (ts.isReturnStatement(stmt)) return { kind: "return", value: stmt.expression && rt.evaluate(stmt.expression, env) }
+  if (ts.isBlock(stmt)) return await executeStatements(rt, stmt.statements, env.block())
+  if (ts.isReturnStatement(stmt)) return { kind: "return", value: stmt.expression && (await rt.evaluate(stmt.expression, env)) }
   if (ts.isExpressionStatement(stmt)) {
-    rt.evaluate(stmt.expression, env)
+    await rt.evaluate(stmt.expression, env)
     return
   }
   if (ts.isIfStatement(stmt)) {
-    const block = truth(rt.evaluate(stmt.expression, env), stmt.expression) ? stmt.thenStatement : stmt.elseStatement
-    return block && statement(rt, block, env)
+    const block = truth(await rt.evaluate(stmt.expression, env), stmt.expression) ? stmt.thenStatement : stmt.elseStatement
+    return block && (await statement(rt, block, env))
   }
   if (ts.isVariableStatement(stmt)) {
     if ((stmt.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) === 0)
       throw new FocusUnsupported(stmt, "Function-scoped var bindings are outside this focus lowering.")
-    for (const decl of stmt.declarationList.declarations) bind(rt, decl.name, decl.initializer && rt.evaluate(decl.initializer, env), env)
+    for (const decl of stmt.declarationList.declarations) await bind(rt, decl.name, decl.initializer && (await rt.evaluate(decl.initializer, env)), env)
     return
   }
   if (ts.isFunctionDeclaration(stmt) || ts.isEmptyStatement(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) return
   if (ts.isBreakStatement(stmt) && !stmt.label) return { kind: "break" }
   if (ts.isContinueStatement(stmt) && !stmt.label) return { kind: "continue" }
   if (ts.isSwitchStatement(stmt)) {
-    const value = rt.evaluate(stmt.expression, env)
+    const value = await rt.evaluate(stmt.expression, env)
     const clauses = stmt.caseBlock.clauses
-    const matching = clauses.findIndex((clause) => ts.isCaseClause(clause) && equal(value, rt.evaluate(clause.expression, env), clause))
+    const matching = await findIndexAsync(clauses, async (clause) => ts.isCaseClause(clause) && equal(value, await rt.evaluate(clause.expression, env), clause))
     const start = matching === -1 ? clauses.findIndex(ts.isDefaultClause) : matching
     if (start === -1) return
     const block = env.block()
     for (const clause of clauses.slice(start)) {
-      const result = executeStatements(rt, clause.statements, block)
+      const result = await executeStatements(rt, clause.statements, block)
       if (result) return result.kind === "break" ? undefined : result
     }
     return
@@ -136,12 +136,12 @@ const statement = (rt: Runtime, stmt: Statement, env: Environment): Completion |
     stmt.initializer.declarations.length === 1 &&
     (stmt.initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0
   ) {
-    const values = rt.evaluate(stmt.expression, env)
+    const values = await rt.evaluate(stmt.expression, env)
     if (!isArray(values)) throw new FocusUnsupported(stmt.expression, "Cannot enumerate a loop on a focus path.")
     for (const value of values) {
       const scope = env.block()
-      bind(rt, stmt.initializer.declarations[0]!.name, value, scope)
-      const result = statement(rt, stmt.statement, scope)
+      await bind(rt, stmt.initializer.declarations[0]!.name, value, scope)
+      const result = await statement(rt, stmt.statement, scope)
       if (result?.kind === "return") return result
       if (result?.kind === "break") break
     }
@@ -150,20 +150,20 @@ const statement = (rt: Runtime, stmt: Statement, env: Environment): Completion |
   throw new FocusUnsupported(stmt, `Cannot execute ${ts.SyntaxKind[stmt.kind]} on a focus path.`)
 }
 
-const invoke = (rt: Runtime, closure: Closure, args: readonly Value[], at: Node, instance?: string): Value => {
+const invoke = async (rt: Runtime, closure: Closure, args: readonly Value[], at: Node, instance?: string): Promise<Value> => {
   const { ts } = rt.program
   const { fn } = closure
   if (!fn.body || fn.asteriskToken || (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async) !== 0) {
     throw new FocusUnsupported(at, "The focus callback is opaque, asynchronous, or a generator.")
   }
   const env = new Environment(closure.env, instance ?? closure.env.instance)
-  if (fn.name && ts.isIdentifier(fn.name)) bind(rt, fn.name, closure, env)
-  fn.parameters.forEach((parameter, index) => {
+  if (fn.name && ts.isIdentifier(fn.name)) await bind(rt, fn.name, closure, env)
+  await forEachAsync(fn.parameters, async (parameter, index) => {
     const arg = parameter.dotDotDotToken ? args.slice(index) : args[index]
-    bind(rt, parameter.name, arg === undefined && parameter.initializer ? rt.evaluate(parameter.initializer, env) : arg, env)
+    await bind(rt, parameter.name, arg === undefined && parameter.initializer ? await rt.evaluate(parameter.initializer, env) : arg, env)
   })
-  if (!ts.isBlock(fn.body)) return rt.evaluate(fn.body, env)
-  const next = executeStatements(rt, fn.body.statements, env)
+  if (!ts.isBlock(fn.body)) return await rt.evaluate(fn.body, env)
+  const next = await executeStatements(rt, fn.body.statements, env)
   if (!next || next.kind === "return") return next?.value
   throw new FocusUnsupported(at, "An unhandled loop exit occurred on a focus path.")
 }
@@ -178,7 +178,7 @@ export const sameValue = (left: Value, right: Value): boolean => {
 export const sameDeps = (old: readonly Value[] | undefined, deps: readonly Value[] | undefined): boolean =>
   old !== undefined && deps !== undefined && old.length === deps.length && deps.every((value, index) => sameValue(value, old[index]))
 
-const hook = (rt: Runtime, opts: EnvironmentOptions, name: string, args: readonly Value[], at: Node, instance: string | undefined): Value => {
+const hook = async (rt: Runtime, opts: EnvironmentOptions, name: string, args: readonly Value[], at: Node, instance: string | undefined): Promise<Value> => {
   if (name === "memo") return args[0]
   if (name === "forwardRef" && is(args[0], "closure")) return { ...args[0], forwardRef: true }
   if (rt.phase !== "render" || instance === undefined) throw new FocusUnsupported(at, "A React hook ran outside a supported render path.")
@@ -190,11 +190,11 @@ const hook = (rt: Runtime, opts: EnvironmentOptions, name: string, args: readonl
   const first = args[0]
   switch (name) {
     case "useState": {
-      if (!rt.state.hooks.has(id)) rt.state.hooks.set(id, scalar(is(first, "closure") ? rt.call(first, [], at, instance) : first, at))
+      if (!rt.state.hooks.has(id)) rt.state.hooks.set(id, scalar(is(first, "closure") ? await rt.call(first, [], at, instance) : first, at))
       return [
         rt.state.hooks.get(id),
-        native((next, callAt, caller) => {
-          caller.queueState(id, next[0], callAt)
+        native(async (next, callAt, caller) => {
+          await caller.queueState(id, next[0], callAt)
           return undefined
         }, `setter:${id}`),
       ]
@@ -217,7 +217,7 @@ const hook = (rt: Runtime, opts: EnvironmentOptions, name: string, args: readonl
       if (!isArray(deps)) throw new FocusUnsupported(at, "Cannot determine dependencies of this memoized focus value.")
       const previous = opts.memos.get(id)
       if (previous && sameDeps(previous.deps, deps)) return previous.value
-      const value = name === "useMemo" ? rt.call(first, [], at, instance) : first
+      const value = name === "useMemo" ? await rt.call(first, [], at, instance) : first
       opts.memos.set(id, { deps, value })
       return value
     }
@@ -226,9 +226,9 @@ const hook = (rt: Runtime, opts: EnvironmentOptions, name: string, args: readonl
   }
 }
 
-const callPackage = (rt: Runtime, opts: EnvironmentOptions, fn: PackageValue, args: readonly Value[], at: Node, instance: string | undefined): Value => {
+const callPackage = async (rt: Runtime, opts: EnvironmentOptions, fn: PackageValue, args: readonly Value[], at: Node, instance: string | undefined): Promise<Value> => {
   const names = fn.names.filter((name) => name !== "default")
-  if (fn.from === "react" && names.length === 1) return hook(rt, opts, names[0]!, args, at, instance)
+  if (fn.from === "react" && names.length === 1) return await hook(rt, opts, names[0]!, args, at, instance)
   if (fn.from === "react-dom/client" && names.join(".") === "createRoot" && rt.phase === "module") {
     return record(new Map([["$focusRoot", true]]))
   }
@@ -247,10 +247,10 @@ const callPackage = (rt: Runtime, opts: EnvironmentOptions, fn: PackageValue, ar
       const source = checked(args[0], at)
       const array = typeof source === "string" ? Array.from(source) : isArray(source) ? [...source] : undefined
       if (!array) throw new FocusUnsupported(at, "Cannot determine the iterable passed to Array.from.")
-      return args[1] === undefined ? array : array.map((value, index) => rt.call(args[1], [value, index], at))
+      return args[1] === undefined ? array : await mapAsync(array, async (value, index) => await rt.call(args[1], [value, index], at))
     }
     if (key === "queueMicrotask" || key === "window.queueMicrotask") {
-      rt.queueMicrotask(args[0], at)
+      await rt.queueMicrotask(args[0], at)
       return undefined
     }
     if (key === "Boolean") return truth(args[0], at)
@@ -267,30 +267,30 @@ const callPackage = (rt: Runtime, opts: EnvironmentOptions, fn: PackageValue, ar
   throw new FocusUnsupported(at, `The call to ${fn.from}/${fn.names.join(".")} can change focus behavior outside the model.`)
 }
 
-const call = (rt: Runtime, opts: EnvironmentOptions, value: Value, args: readonly Value[], at: Node, instance?: string, method = false): Value => {
+const call = async (rt: Runtime, opts: EnvironmentOptions, value: Value, args: readonly Value[], at: Node, instance?: string, method = false): Promise<Value> => {
   rt.budget.tick()
   checked(value, at)
-  if (is(value, "closure")) return invoke(rt, value, args, at, instance)
+  if (is(value, "closure")) return await invoke(rt, value, args, at, instance)
   if (is(value, "call")) {
     if (value.requiresReceiver && !method) throw new FocusUnsupported(at, "A detached host or event method has no required receiver.")
-    return value.invoke(args, at, rt)
+    return await value.invoke(args, at, rt)
   }
-  if (is(value, "package")) return callPackage(rt, opts, value, args, at, instance)
+  if (is(value, "package")) return await callPackage(rt, opts, value, args, at, instance)
   throw new FocusUnsupported(at, "The invoked focus callback cannot be resolved.")
 }
 
 const arrayMember = (rt: Runtime, array: readonly Value[], key: string): Value => {
   if (key === "length") return array.length
-  if (key === "at") return native(([index], at) => array[intIndex(scalar(index, at), array.length)])
-  if (key === "indexOf") return native(([item], at) => array.findIndex((value) => equal(value, item, at)))
-  if (key === "includes") return native(([item], at) => array.some((value) => sameValue(checked(value, at), checked(item, at)) || value === item))
-  if (key === "map") return native(([fn], at) => array.map((value, index) => rt.call(fn, [value, index, array], at)))
-  if (key === "filter") return native(([fn], at) => array.filter((value, index) => truth(rt.call(fn, [value, index, array], at), at)))
-  if (key === "find") return native(([fn], at) => array.find((value, index) => truth(rt.call(fn, [value, index, array], at), at)))
-  if (key === "some") return native(([fn], at) => array.some((value, index) => truth(rt.call(fn, [value, index, array], at), at)))
+  if (key === "at") return native(async ([index], at) => array[intIndex(scalar(index, at), array.length)])
+  if (key === "indexOf") return native(async ([item], at) => array.findIndex((value) => equal(value, item, at)))
+  if (key === "includes") return native(async ([item], at) => array.some((value) => sameValue(checked(value, at), checked(item, at)) || value === item))
+  if (key === "map") return native(async ([fn], at) => await mapAsync(array, async (value, index) => await rt.call(fn, [value, index, array], at)))
+  if (key === "filter") return native(async ([fn], at) => await filterAsync(array, async (value, index) => truth(await rt.call(fn, [value, index, array], at), at)))
+  if (key === "find") return native(async ([fn], at) => await findAsync(array, async (value, index) => truth(await rt.call(fn, [value, index, array], at), at)))
+  if (key === "some") return native(async ([fn], at) => await someAsync(array, async (value, index) => truth(await rt.call(fn, [value, index, array], at), at)))
   if (key === "forEach")
-    return native(([fn], at) => {
-      array.forEach((value, index) => rt.call(fn, [value, index, array], at))
+    return native(async ([fn], at) => {
+      await forEachAsync(array, async (value, index) => await rt.call(fn, [value, index, array], at))
       return undefined
     })
   const index = Number(key)
@@ -299,7 +299,7 @@ const arrayMember = (rt: Runtime, array: readonly Value[], key: string): Value =
 
 const withReceiver = (value: Value): Value => (is(value, "call") ? { ...value, requiresReceiver: true } : value)
 
-const member = (rt: Runtime, receiver: Value, key: string, at: Node): Value => {
+const member = async (rt: Runtime, receiver: Value, key: string, at: Node): Promise<Value> => {
   if (is(receiver, "unknown")) return receiver
   if (is(receiver, "record")) return receiver.fields.get(key)
   if (is(receiver, "ref")) return key === "current" ? rt.state.refs.get(receiver.id) : undefined
@@ -333,21 +333,21 @@ const member = (rt: Runtime, receiver: Value, key: string, at: Node): Value => {
         return receiver.prevented
       case "preventDefault":
         return withReceiver(
-          native(() => {
+          native(async () => {
             receiver.prevented = true
             return undefined
           })
         )
       case "stopPropagation":
         return withReceiver(
-          native(() => {
+          native(async () => {
             receiver.stopped = true
             return undefined
           })
         )
       case "stopImmediatePropagation":
         return withReceiver(
-          native(() => {
+          native(async () => {
             receiver.stopped = receiver.immediate = true
             return undefined
           })
@@ -358,12 +358,12 @@ const member = (rt: Runtime, receiver: Value, key: string, at: Node): Value => {
   }
   if (is(receiver, "host")) return withReceiver(readDomMember(rt, receiver.id, key, at))
   if (isArray(receiver)) return withReceiver(arrayMember(rt, receiver, key))
-  if (is(receiver, "package")) return receiver.from === "global" ? withReceiver(readGlobal(rt, receiver, key, at)) : moduleMember(rt, receiver, key, at)
+  if (is(receiver, "package")) return receiver.from === "global" ? withReceiver(readGlobal(rt, receiver, key, at)) : await moduleMember(rt, receiver, key, at)
   if (typeof receiver === "string") {
     if (key === "length") return receiver.length
-    if (key === "toLowerCase") return native(() => receiver.toLowerCase())
-    if (key === "toUpperCase") return native(() => receiver.toUpperCase())
-    if (key === "trim") return native(() => receiver.trim())
+    if (key === "toLowerCase") return native(async () => receiver.toLowerCase())
+    if (key === "toUpperCase") return native(async () => receiver.toUpperCase())
+    if (key === "trim") return native(async () => receiver.trim())
   }
   if (receiver == null) return unknown(`The '${key}' access has no receiver on this focus path.`)
   return missingMember(key)

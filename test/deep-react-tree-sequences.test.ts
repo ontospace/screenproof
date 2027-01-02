@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { verifyBailoutContracts } from "../src/verify/deep/react-tree/bailout-contracts"
 const bailout = "react-reducer-inplace-mutation-bailout"
-const reduce = (program: string) =>
+const reduce = async (program: string) =>
   verifyBailoutContracts([
     {
       path: "flow.tsx",
@@ -35,7 +35,7 @@ test("the action value must reach both a same-reference result and an observable
 import { verifySyncStore } from "../src/verify/deep/react-tree/store-runtime"
 const silent = "react-sync-store-silent-mutation"
 const leak = "react-sync-store-subscribe-leak"
-const store = (change: string, subscribe = "listeners.add(cb); return ()=>listeners.delete(cb)", read = "()=>count") =>
+const store = async (change: string, subscribe = "listeners.add(cb); return ()=>listeners.delete(cb)", read = "()=>count") =>
   verifySyncStore([
     {
       path: "store.tsx",

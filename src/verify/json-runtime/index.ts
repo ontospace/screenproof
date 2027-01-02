@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 import { computeDigest, mintEngineReceipt, type ReceiptClaim, type ReceiptFinding } from "../../receipt"
 import type { DataflowProgram } from "../ts-dataflow"
 import { Fault, Split, Unsupported } from "./domain"
@@ -23,7 +23,7 @@ type Escape = { fault: Fault; examples: Witness[]; conditional: string[] }
 // reconstructs the exact store, control stack and input tree without merging
 // mutations across branches. A split supplies all successor classes. Only
 // terminal states decide the escape property, after unwinding handlers.
-const checkEntry = (program: DataflowProgram, path: string, digest: string, entry: Entry, options: Options, report: Report) => {
+const checkEntry = async (program: DataflowProgram, path: string, digest: string, entry: Entry, options: Options, report: Report) => {
   const start = location(entry.site, path)
   const subject = start.location + " " + entry.name
   const budget = options.maxStates ?? 4096
@@ -46,7 +46,7 @@ const checkEntry = (program: DataflowProgram, path: string, digest: string, entr
     const machine = new Execution(program, options, prefix)
     let fault: Fault | undefined
     try {
-      machine.run(entry)
+      await machine.run(entry)
     } catch (e) {
       if (e instanceof Split) {
         graph.push([prefix, e.label, e.alternatives])
@@ -126,16 +126,16 @@ const checkEntry = (program: DataflowProgram, path: string, digest: string, entr
     })
 }
 
-export const checkJsonFile = (program: DataflowProgram, path: string, options: Options): Report => {
+export const checkJsonFile = async (program: DataflowProgram, path: string, options: Options): Promise<Report> => {
   const result: Report = { findings: [], proved: [] }
   const file = program.getSourceFile(path)!
-  const roots = entries(program, file)
+  const roots = await entries(program, file)
   if (!roots.length) return result
   const digest = computeDigest(JSON.stringify([path, file.text, options.stringSources, options.stringPrinters]))
   if (program.program.getSyntacticDiagnostics(file).length) {
     result.findings.push({ code: JSON_RUNTIME, location: path, message: "Syntax errors prevent JSON lowering.", severity: "inconclusive", level: "unverified" })
     return result
   }
-  for (const entry of roots) checkEntry(program, path, digest, entry, options, result)
+  for (const entry of roots) await checkEntry(program, path, digest, entry, options, result)
   return result
 }

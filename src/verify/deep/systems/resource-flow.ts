@@ -7,7 +7,7 @@ export type Node =
   | {
       readonly kind: "iterate"
       readonly expr: TsExpression
-      readonly binding: import("typescript").BindingName
+      readonly binding: import("../../../lang/ts").BindingName
       readonly loop: number
       readonly done: number
       readonly line: number
@@ -19,7 +19,7 @@ export type Node =
       readonly rejected?: number
       readonly expr: TsExpression
       readonly mode: "exec" | "return" | "throw" | "assign"
-      readonly binding?: import("typescript").BindingName
+      readonly binding?: import("../../../lang/ts").BindingName
       readonly line: number
     }
   | { readonly kind: "opaque"; readonly next: number; readonly syntax: string; readonly line: number }
@@ -37,7 +37,7 @@ interface Targets {
 }
 
 /** Compile normal and abrupt exits separately, including through each finally block. */
-export const lowerResourceFlow = (prog: DataflowProgram, fn: import("typescript").FunctionLikeDeclaration): Graph | undefined => {
+export const lowerResourceFlow = (prog: DataflowProgram, fn: import("../../../lang/ts").FunctionLikeDeclaration): Graph | undefined => {
   const { ts } = prog
   if (!fn.body) return undefined
   const nodes: Node[] = []
@@ -47,7 +47,7 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: import("typescript"
   const normalExit = add({ kind: "exit", mode: "normal", line: line(fn) })
   const opaque = (syntax: TsNode, next: number): number => add({ kind: "opaque", syntax: ts.SyntaxKind[syntax.kind], line: line(syntax), next })
   const sequence = (stmts: readonly TsStatement[], next: number, env: Targets): number => stmts.reduceRight((out, stmt) => lower(stmt, out, env), next)
-  const step = (expr: TsExpression, mode: "exec" | "return" | "throw" | "assign", next: number, env: Targets, binding?: import("typescript").BindingName): number => {
+  const step = (expr: TsExpression, mode: "exec" | "return" | "throw" | "assign", next: number, env: Targets, binding?: import("../../../lang/ts").BindingName): number => {
     const raw = unwrapExpr(ts, expr)
     const awaited = ts.isAwaitExpression(raw)
     return add({
@@ -89,7 +89,7 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: import("typescript"
       const update = ts.isForStatement(stmt) && stmt.incrementor ? step(stmt.incrementor, "exec", idx, env) : idx
       const body = lower(stmt.statement, update, { ...env, break: next, continue: update })
       const check = ts.isForStatement(stmt) ? stmt.condition : stmt.expression
-      const expr = check ?? ts.factory.createTrue()
+      const expr = check ?? ts.factory.createKeywordExpression(ts.SyntaxKind.TrueKeyword)
       nodes[idx] = { kind: "branch", expr, yes: body, no: next, line: line(stmt) }
       if (ts.isDoStatement(stmt)) return body
       if (!ts.isForStatement(stmt) || !stmt.initializer) return idx

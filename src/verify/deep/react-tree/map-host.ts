@@ -66,8 +66,8 @@ export const constructMap = (s: RunState, n: TsNode, arg: Value) => {
   return done<Value>(s, { ...heapAlloc(s, "object", [[MAP_DATA, pack(s, pairs)]]), intrinsic: "Map" })
 }
 
-export const mapOperation = (rt: Runtime, s: RunState, n: TsNode, h: Heap, method: string, args: readonly Value[]) => {
-  const pairs = unpack(s, readMember(rt, s, h, MAP_DATA, n))
+export const mapOperation = async (rt: Runtime, s: RunState, n: TsNode, h: Heap, method: string, args: readonly Value[]) => {
+  const pairs = unpack(s, await readMember(rt, s, h, MAP_DATA, n))
   const key = normalize(args[0] ?? UNDEFINED)
   const index = method === "clear" ? -1 : pairs && locate(pairs, key)
   if (!pairs || index === undefined) {

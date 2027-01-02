@@ -4,7 +4,7 @@ import { computeVcCacheKey } from "../src/verify/cache"
 import { createHash } from "node:crypto"
 
 const dead = "ts/unreachable-or-assertion-fail"
-const inspect = (code: string, explainBranches: true | ReadonlySet<string> = true) =>
+const inspect = async (code: string, explainBranches: true | ReadonlySet<string> = true) =>
   runAutoProofs([{ path: "trace.ts", code }], { explainBranches, enabledRuleIds: new Set([dead]) })
 
 test("branch evidence is site-specific and checks both outcomes, even without an else", async () => {

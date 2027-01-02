@@ -3,12 +3,14 @@ import { applyAutofixes } from "../verify/autofix"
 import type { ParsedCli } from "./cli-args"
 
 /** Resolve the whole file plan, even when a formatter only displays its first few findings. */
-export const plannedKeys = (findings: readonly ReceiptFinding[], baseDir: string | undefined): ReadonlySet<string> =>
+export const plannedKeys = async (findings: readonly ReceiptFinding[], baseDir: string | undefined): Promise<ReadonlySet<string>> =>
   baseDir === undefined
     ? new Set()
-    : applyAutofixes(
-        findings.filter((f) => f.severity !== "inconclusive"),
-        { baseDir, dryRun: true }
+    : (
+        await applyAutofixes(
+          findings.filter((f) => f.severity !== "inconclusive"),
+          { baseDir, dryRun: true }
+        )
       ).fixableKeys
 
 // Output is a POSIX shell command. Repository paths and glob patterns may

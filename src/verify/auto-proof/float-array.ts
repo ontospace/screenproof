@@ -1,6 +1,7 @@
 // Functional array stores. A slice sees the version of its source at copy
 // time. A mutable alias sees the new version. No element data is lost when
 // an array changes length, and a hole does not poison adjacent elements.
+import { flatMapAsync } from "../../lang/ts/async"
 import { enumeratedSlot, effectiveLength } from "./float-enumeration"
 import { slotCases } from "./float-slots"
 import type { StoredObject } from "./float-heap-store"
@@ -82,23 +83,23 @@ const select = (m: FloatModel, c: Term, a: Value, b: Value): Value => {
   return value(m.unknown("heterogeneous elements"), choose(c, a.nil, b.nil), choose(c, a.undef, b.undef))
 }
 
-const viewAt = (m: FloatModel, s: FlowState, view: View, index: Term, depth: number): Value => {
-  const original = (i: Term) => readIndexed(m, s, view.source, i, depth + 1)
+const viewAt = async (m: FloatModel, s: FlowState, view: View, index: Term, depth: number): Promise<Value> => {
+  const original = async (i: Term) => await readIndexed(m, s, view.source, i, depth + 1)
   if (view.kind === "insert") {
     const offset = term("minus", index, view.start)
     const before = term("lt", index, view.start)
-    if (constOf(before) === true) return original(index)
+    if (constOf(before) === true) return await original(index)
     const match = validIndex(offset, view.count)
     const after = choose(before, index, term("plus", term("minus", index, view.count), view.removed))
-    if (constOf(match) === false) return original(after)
-    const inserted = readIndexed(m, s, view.sequence, offset, depth + 1)
-    return constOf(match) === true ? inserted : select(m, match, inserted, original(after))
+    if (constOf(match) === false) return await original(after)
+    const inserted = await readIndexed(m, s, view.sequence, offset, depth + 1)
+    return constOf(match) === true ? inserted : select(m, match, inserted, await original(after))
   }
   if (view.kind === "concat") {
     const first = term("lt", index, view.cut)
-    if (constOf(first) === true) return original(index)
-    const right = readIndexed(m, s, view.right, term("minus", index, view.cut), depth + 1)
-    return constOf(first) === false ? right : select(m, first, original(index), right)
+    if (constOf(first) === true) return await original(index)
+    const right = await readIndexed(m, s, view.right, term("minus", index, view.cut), depth + 1)
+    return constOf(first) === false ? right : select(m, first, await original(index), right)
   }
   if (view.kind === "typed-copy") {
     // The copy covers its complete numeric range. Select only actual
@@ -122,33 +123,33 @@ const viewAt = (m: FloatModel, s: FlowState, view: View, index: Term, depth: num
       for (let i = 0; i < size; i++) {
         const source = table.fields.get(String(i))
         if (!source || source.kind !== "number" || typeof constOf(source.scalar) !== "number" || constOf(nullish(source)) !== false)
-          return convertElement(m, view.target, original(index))
+          return convertElement(m, view.target, await original(index))
         const n = convertElement(m, view.target, source)
         datum = datum ? select(m, term("eq", index, literal(i)), n, datum) : n
       }
       if (datum) return datum
     }
-    return convertElement(m, view.target, original(index))
+    return convertElement(m, view.target, await original(index))
   }
-  if (view.kind === "slice" || view.kind === "subarray") return original(term("plus", view.start, index))
+  if (view.kind === "slice" || view.kind === "subarray") return await original(term("plus", view.start, index))
   if (view.kind === "reverse") {
     const offset = view.start ? term("minus", index, view.start) : index
     const reversed = term("minus", term("minus", view.size, ONE), offset)
-    return original(view.start ? choose(validIndex(offset, view.size), term("plus", view.start, reversed), index) : reversed)
+    return await original(view.start ? choose(validIndex(offset, view.size), term("plus", view.start, reversed), index) : reversed)
   }
   if (view.kind === "write") {
     const hit = all([view.accepted, term("eq", view.index, index)])
-    return constOf(hit) === true ? view.item : select(m, hit, view.item, original(index))
+    return constOf(hit) === true ? view.item : select(m, hit, view.item, await original(index))
   }
   if (view.kind === "fill") {
     const hit = all([term("ge", index, view.start), term("lt", index, view.end)])
-    return constOf(hit) === true ? view.item : select(m, hit, view.item, original(index))
+    return constOf(hit) === true ? view.item : select(m, hit, view.item, await original(index))
   }
   const relative = term("minus", index, view.start)
   const at = constOf(relative)
   if (typeof at === "number" && view.items[at] !== undefined) return view.items[at]!
   const translated = choose(term("lt", index, view.start), index, term("plus", term("minus", index, literal(view.items.length)), view.removed))
-  let item = original(translated)
+  let item = await original(translated)
   for (const [i, v] of view.items.entries()) item = select(m, term("eq", relative, literal(i)), v, item)
   return item
 }
@@ -183,8 +184,8 @@ const integerElements: Record<string, readonly [number, number]> = {
   Uint32Array: [0, 4294967295],
   Int32Array: [-2147483648, 2147483647],
 }
-const elementAt = (m: FloatModel, s: FlowState, id: number, o: StoredObject, index: Term): Value => {
-  if (o.enumeration) return enumeratedSlot(m, s, o.enumeration, index)
+const elementAt = async (m: FloatModel, s: FlowState, id: number, o: StoredObject, index: Term): Promise<Value> => {
+  if (o.enumeration) return await enumeratedSlot(m, s, o.enumeration, index)
   const exact = constOf(index)
   const key = typeof exact === "number" ? String(exact) : undefined
   if (key !== undefined && o.fields.has(key)) return o.fields.get(key)!
@@ -229,7 +230,9 @@ const elementAt = (m: FloatModel, s: FlowState, id: number, o: StoredObject, ind
       o.input && o.epoch === 0 && (o.typedArrayKind === undefined || o.typedArrayKind === "Float64Array" || o.typedArrayKind === "Float32Array" || domain !== undefined)
     const label = o.label + "[" + (key ?? "index") + "]"
     const item =
-      domain || o.typedArrayKind === "Float32Array" || o.typedArrayKind === "Float64Array" ? num(m.fresh(label, "Float64", canReplay)) : m.fromType(s, declared, label, canReplay)
+      domain || o.typedArrayKind === "Float32Array" || o.typedArrayKind === "Float64Array"
+        ? num(m.fresh(label, "Float64", canReplay))
+        : await m.fromType(s, declared, label, canReplay)
     if (domain && item.kind === "number") {
       const n = item.scalar
       s.domains.push(all([term("integer", n), term("ge", n, literal(domain[0])), term("le", n, literal(domain[1])), not(term("same", n, literal(-0)))]))
@@ -253,7 +256,7 @@ const elementAt = (m: FloatModel, s: FlowState, id: number, o: StoredObject, ind
   return item
 }
 
-export const readIndexed = (m: FloatModel, s: FlowState, recv: Value, index: Term, depth = 0): Value => {
+export const readIndexed = async (m: FloatModel, s: FlowState, recv: Value, index: Term, depth = 0): Promise<Value> => {
   const len = effectiveLength(s, recv)
   if (len === undefined || depth > 128) return m.unknown(depth > 128 ? "array version budget" : "collection length")
   const valid = validIndex(index, len)
@@ -267,7 +270,7 @@ export const readIndexed = (m: FloatModel, s: FlowState, recv: Value, index: Ter
   if (recv.kind !== "ref") return m.unknown("indexed receiver")
   const o = s.heap.get(recv.id)
   if (!o) return m.unknown("indexed receiver")
-  const result = o.view ? viewAt(m, s, o.view, index, depth) : elementAt(m, s, recv.id, o, index)
+  const result = o.view ? await viewAt(m, s, o.view, index, depth) : await elementAt(m, s, recv.id, o, index)
   // Entries of an array literal already include UNDEF for elisions.
   // A widened store can be sparse without specifying which slots are holes.
   // A standard typed array has an element for every valid index. Use the
@@ -308,7 +311,7 @@ export const hasIndex = (m: FloatModel, s: FlowState, recv: Value, index: Term, 
   return all([valid, any([validIndex(i, literal(v.items.length)), prev(selected)])])
 }
 
-export const arraySearch = (m: FloatModel, s: FlowState, recv: Value, method: string, len: Term, args: readonly Value[], label: string): ExprFlow[] | undefined => {
+export const arraySearch = async (m: FloatModel, s: FlowState, recv: Value, method: string, len: Term, args: readonly Value[], label: string): Promise<ExprFlow[] | undefined> => {
   const reverse = method === "lastIndexOf",
     includes = method === "includes"
   const needle = args[0] ?? UNDEF
@@ -340,8 +343,8 @@ export const arraySearch = (m: FloatModel, s: FlowState, recv: Value, method: st
   let choices = [{ state: s, result: choose(stillValid, unobserved, literal(-1)) }]
   for (let k = limit - 1; k >= 0; k--) {
     const i = at(k)
-    choices = choices.flatMap(({ state, result }) =>
-      slotCases(m, state, () => readIndexed(m, state, recv, i)).map(({ state: next, value: item }) => {
+    choices = await flatMapAsync(choices, async ({ state, result }) =>
+      (await slotCases(m, state, async () => await readIndexed(m, state, recv, i))).map(({ state: next, value: item }) => {
         const match = equalValues(needle, item, includes ? "map" : "strict") ?? m.fresh(label + " equality", "Bool", false)
         const hit = all([includes ? validIndex(i, len) : hasIndex(m, next, recv, i), match])
         return { state: next, result: choose(hit, i, result) }

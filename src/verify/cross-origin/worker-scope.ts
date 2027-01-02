@@ -4,15 +4,15 @@ import type { TsModule } from "./extract"
 const WORKER_GLOBAL_TYPES_RE = /\b(?:DedicatedWorkerGlobalScope|SharedWorkerGlobalScope|ServiceWorkerGlobalScope|importScripts)\b/
 export const WORKER_SELF_IDS = new Set(["self", "globalThis"])
 
-const isOnMessageTarget = (ts: TsModule, lhs: import("typescript").Expression): boolean =>
+const isOnMessageTarget = (ts: TsModule, lhs: import("../../lang/ts").Expression): boolean =>
   (ts.isIdentifier(lhs) && lhs.text === "onmessage") ||
   (ts.isPropertyAccessExpression(lhs) && lhs.name.text === "onmessage" && ts.isIdentifier(lhs.expression) && WORKER_SELF_IDS.has(lhs.expression.text))
 
 /** Return true when a module uses Worker global scope APIs or message handlers without DOM/JSX access. */
-export const isWorkerGlobalScopeModule = (ts: TsModule, sf: import("typescript").SourceFile): boolean => {
+export const isWorkerGlobalScopeModule = (ts: TsModule, sf: import("../../lang/ts").SourceFile): boolean => {
   if (WORKER_GLOBAL_TYPES_RE.test(sf.text)) return true
   let [hasDom, hasHandler] = [false, false]
-  const walk = (n: import("typescript").Node): void => {
+  const walk = (n: import("../../lang/ts").Node): void => {
     if (hasDom) return
     if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
       hasDom = true

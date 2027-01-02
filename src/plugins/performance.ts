@@ -20,9 +20,9 @@ const clsZeroRule = defineRule({
   analysis: visualOrderAnalysis,
   explicitModels: true,
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /cls\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly pairs: readonly ClsBoxPair[] }>(ctx, /cls\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly pairs: readonly ClsBoxPair[] }>(ctx, /cls\.json$/i, out)) {
       if (!Array.isArray(data.pairs)) continue
       const { result: res, receipt } = ctx.check.cls(data.pairs)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
@@ -41,9 +41,9 @@ const streamingMonotonicityRule = defineRule({
   trustBoundary: "declared streaming frame traces in stream-frames.json",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /stream-frames\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly frames: readonly StreamRenderFrame[] }>(ctx, /stream-frames\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly frames: readonly StreamRenderFrame[] }>(ctx, /stream-frames\.json$/i, out)) {
       if (!Array.isArray(data.frames)) continue
       const { result: report, receipt } = ctx.check.frames(data.frames)
       for (const f of report.findings) {

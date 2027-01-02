@@ -1,10 +1,11 @@
+import type { GridLine as TypedLine } from "lightningcss"
+import { typedValue } from "../../../lang/css/declaration"
 import { cssWide, invalid, unset, unknown, valueOf, type Reading } from "../cascade"
 import type { DocumentElement } from "../document"
 import type { BoxStyle } from "../reflow/box-model"
 import type { FlowLayout } from "../reflow/flow"
 import { LayoutUnsupported } from "../reflow/geometry"
-import { cssExactNumber } from "../scalar"
-import { isIdent, isSymbol, splitCss, type CssToken } from "../syntax"
+import { cssText, isIdent, isSymbol } from "../syntax"
 import { gridLimit, type Axis, type GridRange, type GridTemplate } from "./grid-values"
 import { orderProperty } from "./styles"
 
@@ -39,43 +40,33 @@ export interface GridPlacement {
   readonly column: GridRange
 }
 
-const gridLine = (tokens: readonly CssToken[]): Reading<GridLine> => {
-  const wide = cssWide(tokens)
-  if (wide === "initial" || wide === "unset" || wide === "revert") return unset
-  if (wide !== undefined) return unknown(`Grid line '${wide}' needs the parent placement cascade.`)
-  const terms = tokens.filter((token) => token.kind !== "space")
-  if (terms.length === 1 && isIdent(terms[0], "auto")) return valueOf(automatic)
-  const span = terms.some((token) => isIdent(token, "span"))
-  const n = terms.find((token) => token.kind === "number")
-  const index = n === undefined ? undefined : cssExactNumber(n.value, 0, 1000)
-  if (n !== undefined && (index === undefined || index === 0 || !Number.isInteger(index))) return unknown(`Grid line index '${n.text}' needs a nonzero bounded CSS integer.`)
-  const names = terms.filter((token) => token.kind === "ident" && !isIdent(token, "span"))
-  if (names.length > 1 || terms.length !== names.length + Number(n !== undefined) + Number(span)) return invalid
-  const name = names[0]?.value
-  if (span) {
-    if (name !== undefined) return unknown(`Named grid span '${name}' needs named-line search across the implicit grid.`)
-    return index !== undefined && index < 0 ? invalid : valueOf({ kind: "span", count: index ?? 1 })
-  }
-  if (name !== undefined) return valueOf({ kind: "name", value: { name, ...(index === undefined ? {} : { index }) } })
-  return index === undefined ? invalid : valueOf({ kind: "line", index })
+const gridLine = (line: TypedLine): Reading<GridLine> => {
+  if (line.type === "auto") return valueOf(automatic)
+  if (line.type === "area") return valueOf({ kind: "name", value: { name: line.name } })
+  const { index } = line
+  const name = line.name ?? undefined
+  if (index === 0 || !Number.isInteger(index) || Math.abs(index) > 1000) return unknown(`Grid line index '${index}' needs a nonzero bounded CSS integer.`)
+  if (line.type === "line") return valueOf(name === undefined ? { kind: "line", index } : { kind: "name", value: { name, index } })
+  if (name !== undefined) return unknown(`Named grid span '${name}' needs named-line search across the implicit grid.`)
+  return index < 0 ? invalid : valueOf({ kind: "span", count: index })
 }
 
-const isDefaultName = (tokens: readonly CssToken[] | undefined): boolean => tokens?.length === 1 && tokens[0]?.kind === "ident" && !isIdent(tokens[0], "span")
-
 const readLine = (flow: FlowLayout, node: DocumentElement, axis: Axis, side: Side): GridLine => {
-  const property = `grid-${axis}-${side}`
-  const shorthand = `grid-${axis}`
-  const result = flow.styles.styles(node).read(property, [shorthand, "grid-area"], (tokens, declaration) => {
-    if (declaration.property === property || cssWide(tokens) !== undefined) return gridLine(tokens)
-    const parts = splitCss(tokens, (token) => isSymbol(token, "/"))
-    const area = declaration.property === "grid-area"
-    if (parts.length > (area ? 4 : 2) || parts.some((part) => part.length === 0)) return invalid
-    const start = area && axis === "column" ? 1 : 0
-    const end = area ? start + 2 : 1
-    const first = parts[start] ?? (start === 1 && isDefaultName(parts[0]) ? parts[0] : undefined)
-    const last = parts[end] ?? (isDefaultName(first) ? first : undefined)
-    const selected = side === "start" ? first : last
-    return selected === undefined ? valueOf(automatic) : gridLine(selected)
+  const property = `grid-${axis}-${side}` as const
+  const shorthand = `grid-${axis}` as const
+  const result = flow.styles.styles(node).read(property, [shorthand, "grid-area"], (tokens, declaration): Reading<GridLine> => {
+    const wide = cssWide(tokens)
+    if (wide === "initial" || wide === "unset" || wide === "revert") return unset
+    if (wide !== undefined) return unknown(`Grid line '${wide}' needs the parent placement cascade.`)
+    const text = cssText(tokens)
+    const line =
+      declaration.property === "grid-area"
+        ? typedValue("grid-area", text)?.[`${axis}${side === "start" ? "Start" : "End"}`]
+        : declaration.property === shorthand
+          ? typedValue(shorthand, text)?.[side]
+          : typedValue(property, text)
+    if (line !== undefined) return gridLine(line)
+    return tokens.some((token) => isSymbol(token, "(") || isIdent(token, "span")) ? unknown(`Grid line '${text}' needs CSS value resolution.`) : invalid
   })
   return flow.styles.get(node, result, automatic)
 }
@@ -112,19 +103,12 @@ const autoFlow = (flow: FlowLayout, node: DocumentElement): { readonly axis: Axi
     const wide = cssWide(tokens)
     if (wide === "initial" || wide === "unset" || wide === "revert") return unset
     if (wide !== undefined) return unknown(`Grid auto flow '${wide}' needs the parent cascade.`)
-    const words = tokens.filter((token) => token.kind !== "space").map((token) => token.value.toLowerCase())
-    if (declaration.property === "grid") {
-      if (words.includes("auto-flow")) return unknown("The grid auto-flow shorthand needs implicit track lowering.")
-      return unset
-    }
-    if (
-      words.length > 2 ||
-      new Set(words).size !== words.length ||
-      words.some((word) => !["column", "row", "dense"].includes(word)) ||
-      (words.includes("row") && words.includes("column"))
-    )
-      return invalid
-    return valueOf({ axis: words.includes("column") ? ("column" as const) : ("row" as const), dense: words.includes("dense") })
+    const text = cssText(tokens)
+    // lightningcss does not read a lone `dense`, which means `row dense`.
+    const flowText = tokens.length === 1 && isIdent(tokens[0], "dense") ? "row dense" : text
+    const typed = declaration.property === "grid" ? typedValue("grid", text)?.autoFlow : typedValue("grid-auto-flow", flowText)
+    if (typed === undefined) return declaration.property === "grid" ? unknown(`Grid shorthand '${text}' needs implicit track lowering.`) : invalid
+    return valueOf({ axis: typed.direction, dense: typed.dense })
   })
   return flow.styles.get(node, value, { axis: "row", dense: false })
 }

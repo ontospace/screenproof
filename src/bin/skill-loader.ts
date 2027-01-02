@@ -4,24 +4,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 /** Valid reference topics under `skill/references/`. */
-export const SKILL_TOPICS = [
-  "react",
-  "expo",
-  "vue",
-  "svelte",
-  "solid",
-  "angular",
-  "nextjs",
-  "http",
-  "db",
-  "prisma",
-  "effect",
-  "exact",
-  "pillars",
-  "browser",
-  "prove",
-  "ci",
-] as const
+export const SKILL_TOPICS = ["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "pillars", "browser", "prove", "ci"] as const
 export type SkillTopic = (typeof SKILL_TOPICS)[number]
 
 /** Locate the package `skill/` directory from either `src/bin/` or bundled `dist/bin/`. */

@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { EventTargetValue } from "./events"
 import { Future, RecordValue, undef, type Realm, type Value } from "./values"
 import type { Frame } from "./vm"

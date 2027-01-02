@@ -1,3 +1,4 @@
+import { forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { payloadType, textObjectUnion } from "./js-value-model"
 // Lowers TypeScript types, interfaces, unions, tuples, and collections to Dafny IR types.
 import type { TsModule, TsNode, TsSourceFile } from "../ast-utils"
@@ -15,9 +16,9 @@ export type { EnumMemberInfo } from "./lower-enums"
 export { allowUndefined, resolveTypeAlias } from "./lower-type-aliases"
 export { formatIrType } from "./lower-type-shapes"
 
-type TypeNode = import("typescript").TypeNode
-type TypeDeclaration = import("typescript").TypeAliasDeclaration | import("typescript").InterfaceDeclaration | import("typescript").EnumDeclaration
-type TypeReference = import("typescript").TypeReferenceNode | import("typescript").ExpressionWithTypeArguments
+type TypeNode = import("../../lang/ts").TypeNode
+type TypeDeclaration = import("../../lang/ts").TypeAliasDeclaration | import("../../lang/ts").InterfaceDeclaration | import("../../lang/ts").EnumDeclaration
+type TypeReference = import("../../lang/ts").TypeReferenceNode | import("../../lang/ts").ExpressionWithTypeArguments
 
 export interface TypeEnv {
   slotValues?: boolean
@@ -28,7 +29,7 @@ export interface TypeEnv {
   readonly realVars: Set<string>
   readonly stringLiteralUnions: Set<string>
   readonly enums: Map<string, Map<string, EnumMemberInfo>>
-  readonly declLoaders?: Map<string, () => IrTypeDecl>
+  readonly declLoaders?: Map<string, () => Promise<IrTypeDecl>>
   readonly loadingDecls?: Set<string>
   readonly recordShapes?: Map<string, string>
   readonly unionShapes?: Map<string, string>
@@ -38,13 +39,13 @@ export interface TypeEnv {
   readonly annotationNames?: WeakMap<TsSourceFile, ReadonlyMap<string, string>>
   readonly annotationTypeNames?: Set<string>
   readonly localTypeNames?: Set<string>
-  resolveName?: (node: TypeReference, rawName: string) => string | undefined
-  resolveExternalType?: (source: TsSourceFile, rawName: string, scope: TsNode) => string | undefined
-  opaqueBigInt?: (node: import("typescript").TypeAliasDeclaration) => boolean
+  resolveName?: (node: TypeReference, rawName: string) => Promise<string | undefined>
+  resolveExternalType?: (source: TsSourceFile, rawName: string, scope: TsNode) => Promise<string | undefined>
+  opaqueBigInt?: (node: import("../../lang/ts").TypeAliasDeclaration) => Promise<boolean>
   readonly opaqueBigInts?: Set<string>
-  resolveBrand?: (node: TsNode) => string | undefined
+  resolveBrand?: (node: TsNode) => Promise<string | undefined>
   declarationName?: (node: TypeDeclaration, rawName: string) => string
-  annotateFieldType?: (field: import("typescript").PropertySignature, declared: IrType) => IrType
+  annotateFieldType?: (field: import("../../lang/ts").PropertySignature, declared: IrType) => Promise<IrType>
 }
 
 export const createTypeEnv = (): TypeEnv => ({
@@ -84,14 +85,14 @@ export const UNKNOWN_TYPE: IrType = { kind: "unknown" }
 
 type FiniteLiteral = string | number | boolean
 
-export const lookupTypeDecl = (env: TypeEnv, name: string): IrTypeDecl | undefined => {
+export const lookupTypeDecl = async (env: TypeEnv, name: string): Promise<IrTypeDecl | undefined> => {
   const prior = env.decls.get(name)
   if (prior !== undefined || env.loadingDecls?.has(name)) return prior
   const loader = env.declLoaders?.get(name)
   if (loader === undefined) return undefined
   env.loadingDecls?.add(name)
   try {
-    const decl = loader()
+    const decl = await loader()
     env.decls.set(name, decl)
     return decl
   } finally {
@@ -99,12 +100,12 @@ export const lookupTypeDecl = (env: TypeEnv, name: string): IrTypeDecl | undefin
   }
 }
 
-export const finiteTypeValues = (type: IrType, env: TypeEnv): readonly FiniteLiteral[] | undefined => {
+export const finiteTypeValues = async (type: IrType, env: TypeEnv): Promise<readonly FiniteLiteral[] | undefined> => {
   let current = type
   const visited = new Set<string>()
   while (current.kind === "named" && !visited.has(current.name)) {
     visited.add(current.name)
-    const d = lookupTypeDecl(env, current.name)
+    const d = await lookupTypeDecl(env, current.name)
     if (d?.kind !== "alias") return undefined
     const bindings = typeBindings(d.typeParams, current.typeArgs)
     if (bindings === undefined) return undefined
@@ -114,7 +115,7 @@ export const finiteTypeValues = (type: IrType, env: TypeEnv): readonly FiniteLit
   return current.kind === "literal" ? [current.value] : undefined
 }
 
-const literalValue = (ts: TsModule, node: import("typescript").LiteralTypeNode): FiniteLiteral | undefined => {
+const literalValue = (ts: TsModule, node: import("../../lang/ts").LiteralTypeNode): FiniteLiteral | undefined => {
   const lit = node.literal
   if (ts.isStringLiteral(lit)) return lit.text
   if (ts.isNumericLiteral(lit)) return Number(lit.text)
@@ -159,34 +160,34 @@ const unionParts = (types: readonly IrType[], env: TypeEnv): { readonly payloads
   return { payloads, ...(absence === undefined ? {} : { absence }) }
 }
 
-const mergeUnion = (
+const mergeUnion = async (
   ts: TsModule,
   site: TypeNode,
   types: readonly IrType[],
   env: TypeEnv,
   preferReal: boolean,
   declared?: { readonly name: string; readonly typeParams: readonly string[] }
-): IrType => {
+): Promise<IrType> => {
   const { payloads, absence } = unionParts(types, env)
   const distinct = [...new Map(payloads.map((t) => [typeKey(t), t])).values()]
   if (distinct.length === 0) return absence === undefined ? UNKNOWN_TYPE : { kind: "option", inner: PRIM_BOOL, absence, absentOnly: true }
   const wrap = (inner: IrType): IrType => (absence === undefined || inner.kind === "unknown" ? inner : { kind: "option", inner, absence })
   if (distinct.length === 1) return wrap(distinct[0]!)
-  const values = distinct.map((t) => finiteTypeValues(t, env))
+  const values = await mapAsync(distinct, async (t) => await finiteTypeValues(t, env))
   if (values.every((v) => v !== undefined)) return wrap(lowerFinite(values.flat(), env, preferReal))
   const primitives = distinct.map((t) => resolveTypeAlias(t, env.decls))
   if (primitives[0]?.kind === "prim" && primitives.every((p) => typeKey(p) === typeKey(primitives[0]!))) return wrap(primitives[0])
   const textObject = textObjectUnion(primitives, env)
   if (textObject) return wrap(textObject)
-  const d = lowerDiscriminated(ts, site, distinct, env, absence === undefined ? declared : undefined)
+  const d = await lowerDiscriminated(ts, site, distinct, env, absence === undefined ? declared : undefined)
   if (d === undefined) return UNKNOWN_TYPE
   if (!env.decls.has(d.name)) env.decls.set(d.name, d)
   const args = d.typeParams.map((name): IrType => ({ kind: "named", name }))
   return wrap({ kind: "named", name: d.name, ...(args.length === 0 ? {} : { typeArgs: args }) })
 }
 
-const recordUtility = (ts: TsModule, site: TypeReference, mode: string, args: readonly IrType[], env: TypeEnv): IrType => {
-  const target = args[0] === undefined ? undefined : recordDecl(args[0], env)
+const recordUtility = async (ts: TsModule, site: TypeReference, mode: string, args: readonly IrType[], env: TypeEnv): Promise<IrType> => {
+  const target = args[0] === undefined ? undefined : await recordDecl(args[0], env)
   if (target === undefined) return UNKNOWN_TYPE
   let fields: readonly IrField[]
   if (mode === "Partial") {
@@ -196,7 +197,7 @@ const recordUtility = (ts: TsModule, site: TypeReference, mode: string, args: re
     // from the declared type, including through Partial and generic aliases.
     fields = target.fields.map(({ name, type, requiredType }) => ({ name, type: requiredType ?? type }))
   } else {
-    const keys = args[1] === undefined ? undefined : finiteTypeValues(args[1], env)
+    const keys = args[1] === undefined ? undefined : await finiteTypeValues(args[1], env)
     if (keys === undefined || keys.some((k) => typeof k !== "string")) return UNKNOWN_TYPE
     if (mode === "Pick" && keys.some((k) => !target.fields.some((f) => f.name === k))) return UNKNOWN_TYPE
     fields = target.fields.filter((f) => keys.includes(f.name) === (mode === "Pick"))
@@ -204,19 +205,19 @@ const recordUtility = (ts: TsModule, site: TypeReference, mode: string, args: re
   return internRecord(fields, env, typeParamNames(ts, typeReferenceScope(site, env)))
 }
 
-export const checkTypeRef = (ts: TsModule, node: TypeReference, name: TsNode, args: readonly TypeNode[], env: TypeEnv, preferReal: boolean): IrType => {
+export const checkTypeRef = async (ts: TsModule, node: TypeReference, name: TsNode, args: readonly TypeNode[], env: TypeEnv, preferReal: boolean): Promise<IrType> => {
   const rawName = ts.isIdentifier(name) ? name.text : name.getText()
   const typeParam = ts.isIdentifier(name) && typeParamNames(ts, typeReferenceScope(node, env)).includes(rawName)
   if (typeParam) return { kind: "named", name: rawName }
-  const lexicalName = env.resolveName?.(node, rawName)
+  const lexicalName = await env.resolveName?.(node, rawName)
   const source = typeReferenceSource(node, env)
   const annotatedName = env.annotationNames?.get(source)?.get(rawName)
   const lexicalExists = lexicalName !== undefined && (env.decls.has(lexicalName) || env.declLoaders?.has(lexicalName) === true)
   const canUseAnnotation = !lexicalExists || (source !== node.getSourceFile() && !env.localTypeNames?.has(lexicalName))
-  const resolvedName = canUseAnnotation ? (annotatedName ?? env.resolveExternalType?.(source, rawName, typeReferenceScope(node, env)) ?? lexicalName) : lexicalName
+  const resolvedName = canUseAnnotation ? (annotatedName ?? (await env.resolveExternalType?.(source, rawName, typeReferenceScope(node, env))) ?? lexicalName) : lexicalName
   const typeName = resolvedName ?? toDafnyIdent(rawName)
-  const found = lookupTypeDecl(env, typeName)
-  const lowered = args.map((a) => lowerTypeNode(ts, a, env, preferReal))
+  const found = await lookupTypeDecl(env, typeName)
+  const lowered = await mapAsync(args, async (a) => await lowerTypeNode(ts, a, env, preferReal))
   const named: IrType = { kind: "named", name: typeName, ...(lowered.length === 0 ? {} : { typeArgs: lowered }) }
   if (found !== undefined || env.loadingDecls?.has(typeName) || resolvedName !== undefined) return named
   if (typeReferenceSource(node, env) !== node.getSourceFile() && lowered.length === 0) {
@@ -246,7 +247,7 @@ export const checkTypeRef = (ts: TsModule, node: TypeReference, name: TsNode, ar
     case "ReadonlyMap":
       return { kind: "map", key: a, value: b }
     case "Record": {
-      const keys = finiteTypeValues(a, env)
+      const keys = await finiteTypeValues(a, env)
       if (keys !== undefined && keys.every((k): k is string => typeof k === "string" && supportedFieldName(k))) {
         const fields = [...new Set(keys)].map((name) => ({ name, type: b }))
         const safe = intersectFields([fields])
@@ -262,15 +263,15 @@ export const checkTypeRef = (ts: TsModule, node: TypeReference, name: TsNode, ar
     case "Required":
     case "Pick":
     case "Omit":
-      return recordUtility(ts, node, rawName, lowered, env)
+      return await recordUtility(ts, node, rawName, lowered, env)
     case "NonNullable": {
       const inner = resolveTypeAlias(a, env.decls, true)
       return inner.kind === "option" ? (inner.absentOnly ? UNKNOWN_TYPE : inner.inner) : a
     }
     case "Exclude":
     case "Extract": {
-      const values = finiteTypeValues(a, env)
-      const filter = finiteTypeValues(b, env)
+      const values = await finiteTypeValues(a, env)
+      const filter = await finiteTypeValues(b, env)
       return values !== undefined && filter !== undefined
         ? lowerFinite(
             values.filter((v) => filter.includes(v) === (rawName === "Extract")),
@@ -288,7 +289,7 @@ export const checkTypeRef = (ts: TsModule, node: TypeReference, name: TsNode, ar
   }
 }
 
-const indexedType = (ts: TsModule, node: import("typescript").IndexedAccessTypeNode, env: TypeEnv, preferReal: boolean): IrType => {
+const indexedType = async (ts: TsModule, node: import("../../lang/ts").IndexedAccessTypeNode, env: TypeEnv, preferReal: boolean): Promise<IrType> => {
   let query = node.objectType
   while (ts.isParenthesizedTypeNode(query)) query = query.type
   if (ts.isTypeQueryNode(query) && node.indexType.kind === ts.SyntaxKind.NumberKeyword) {
@@ -297,14 +298,14 @@ const indexedType = (ts: TsModule, node: import("typescript").IndexedAccessTypeN
     const values = value.elements.map((e) => constLiteral(ts, e))
     return values.every((v) => v !== undefined) ? lowerFinite(values, env, preferReal) : UNKNOWN_TYPE
   }
-  const base = lowerTypeNode(ts, node.objectType, env, preferReal)
+  const base = await lowerTypeNode(ts, node.objectType, env, preferReal)
   const obj = resolveTypeAlias(base, env.decls)
-  const index = lowerTypeNode(ts, node.indexType, env, preferReal)
-  const finite = finiteTypeValues(index, env)
+  const index = await lowerTypeNode(ts, node.indexType, env, preferReal)
+  const finite = await finiteTypeValues(index, env)
   const loweredIndex = resolveTypeAlias(index, env.decls)
   if (obj.kind === "seq" && loweredIndex.kind === "prim" && isIntLikeType(loweredIndex) && loweredIndex.runtime !== "bigint") return obj.elem
   if (obj.kind === "tuple" && finite?.every((i) => typeof i === "number" && Number.isInteger(i) && i >= 0 && i < obj.elems.length)) {
-    return mergeUnion(
+    return await mergeUnion(
       ts,
       node,
       finite.map((i) => obj.elems[Number(i)]!),
@@ -312,15 +313,15 @@ const indexedType = (ts: TsModule, node: import("typescript").IndexedAccessTypeN
       preferReal
     )
   }
-  const d = recordDecl(base, env)
+  const d = await recordDecl(base, env)
   if (d === undefined || finite === undefined) return UNKNOWN_TYPE
   const fields = finite.map((k) => d.fields.find((f) => f.name === k)?.type ?? UNKNOWN_TYPE)
   if (fields.some((t) => t.kind === "unknown")) return UNKNOWN_TYPE
-  return mergeUnion(ts, node, fields, env, preferReal)
+  return await mergeUnion(ts, node, fields, env, preferReal)
 }
 
 /** Lower a single TypeScript `TypeNode` into an `IrType`. */
-export const lowerTypeNode = (ts: TsModule, node: TypeNode | undefined, env: TypeEnv, preferReal = false): IrType => {
+export const lowerTypeNode = async (ts: TsModule, node: TypeNode | undefined, env: TypeEnv, preferReal = false): Promise<IrType> => {
   if (node === undefined) return UNKNOWN_TYPE
   switch (node.kind) {
     case ts.SyntaxKind.UnknownKeyword:
@@ -342,11 +343,12 @@ export const lowerTypeNode = (ts: TsModule, node: TypeNode | undefined, env: Typ
     case ts.SyntaxKind.NullKeyword:
       return nullType
   }
-  if (ts.isFunctionTypeNode(node)) return predicateType(ts, node, env)
-  if (ts.isParenthesizedTypeNode(node)) return lowerTypeNode(ts, node.type, env, preferReal)
-  if (ts.isIndexedAccessTypeNode(node)) return indexedType(ts, node, env, preferReal)
+  if (ts.isFunctionTypeNode(node)) return await predicateType(ts, node, env)
+  // JSDoc `number=` and `!number` add no value. The parameter itself records the optional part.
+  if (ts.isParenthesizedTypeNode(node) || ts.isJSDocOptionalType(node) || ts.isJSDocNonNullableType(node)) return await lowerTypeNode(ts, node.type, env, preferReal)
+  if (ts.isIndexedAccessTypeNode(node)) return await indexedType(ts, node, env, preferReal)
   if (ts.isArrayTypeNode(node)) {
-    const elem = lowerTypeNode(ts, node.elementType, env, preferReal)
+    const elem = await lowerTypeNode(ts, node.elementType, env, preferReal)
     return { kind: "seq", elem: env.slotValues ? arraySlotType(elem, env.decls, env.materializeSlots) : elem }
   }
   if (ts.isTypeOperatorNode(node)) {
@@ -356,9 +358,9 @@ export const lowerTypeNode = (ts: TsModule, node: TypeNode | undefined, env: Typ
       const keys = value.properties.map((p) => (p.name !== undefined ? propertyName(ts, p.name) : undefined))
       return keys.every((k) => k !== undefined) ? lowerFinite(keys, env, preferReal) : UNKNOWN_TYPE
     }
-    const type = lowerTypeNode(ts, node.type, env, preferReal)
+    const type = await lowerTypeNode(ts, node.type, env, preferReal)
     if (node.operator === ts.SyntaxKind.ReadonlyKeyword) return type
-    const decl = node.operator === ts.SyntaxKind.KeyOfKeyword ? recordDecl(type, env) : undefined
+    const decl = node.operator === ts.SyntaxKind.KeyOfKeyword ? await recordDecl(type, env) : undefined
     return decl === undefined
       ? UNKNOWN_TYPE
       : lowerFinite(
@@ -369,64 +371,50 @@ export const lowerTypeNode = (ts: TsModule, node: TypeNode | undefined, env: Typ
   }
   if (ts.isTupleTypeNode(node)) {
     if (node.elements.some((el) => ts.isNamedTupleMember(el) && (el.questionToken !== undefined || el.dotDotDotToken !== undefined))) return UNKNOWN_TYPE
-    return { kind: "tuple", elems: node.elements.map((el) => lowerTypeNode(ts, ts.isNamedTupleMember(el) ? el.type : el, env, preferReal)) }
+    return { kind: "tuple", elems: await mapAsync(node.elements, async (el) => await lowerTypeNode(ts, ts.isNamedTupleMember(el) ? el.type : el, env, preferReal)) }
   }
   if (ts.isLiteralTypeNode(node)) {
     if (node.literal.kind === ts.SyntaxKind.NullKeyword) return nullType
     const value = literalValue(ts, node)
     return value === undefined ? UNKNOWN_TYPE : lowerFinite([value], env, preferReal)
   }
-  if (ts.isTypeReferenceNode(node)) return checkTypeRef(ts, node, node.typeName, node.typeArguments ?? [], env, preferReal)
-  if (ts.isUnionTypeNode(node))
-    return mergeUnion(
-      ts,
-      node,
-      node.types.map((t) => lowerTypeNode(ts, t, env, preferReal)),
-      env,
-      preferReal
-    )
+  if (ts.isTypeReferenceNode(node)) return await checkTypeRef(ts, node, node.typeName, node.typeArguments ?? [], env, preferReal)
+  if (ts.isUnionTypeNode(node)) return await mergeUnion(ts, node, await mapAsync(node.types, async (t) => await lowerTypeNode(ts, t, env, preferReal)), env, preferReal)
   if (ts.isIntersectionTypeNode(node)) {
-    const brand = primitiveBrandCarrier(ts, node, env.resolveBrand)
-    if (brand !== undefined) return lowerTypeNode(ts, brand, env, preferReal)
+    const brand = await primitiveBrandCarrier(ts, node, env.resolveBrand)
+    if (brand !== undefined) return await lowerTypeNode(ts, brand, env, preferReal)
     if (node.types.length === 2 && node.types.some((t) => t.kind === ts.SyntaxKind.BigIntKeyword)) {
       const other = node.types.find(ts.isTypeReferenceNode)
-      const alias = other && lowerTypeNode(ts, other, env, preferReal)
+      const alias = other && (await lowerTypeNode(ts, other, env, preferReal))
       if (alias?.kind === "named" && env.opaqueBigInts?.has(alias.name)) return PRIM_BIGINT
     }
-    const groups = node.types.map((t) => recordDecl(lowerTypeNode(ts, t, env, preferReal), env)?.fields)
+    const groups = await mapAsync(node.types, async (t) => (await recordDecl(await lowerTypeNode(ts, t, env, preferReal), env))?.fields)
     if (!groups.every((g) => g !== undefined)) return UNKNOWN_TYPE
     const merged = intersectFields(groups)
     return merged === undefined ? UNKNOWN_TYPE : internRecord(merged, env, typeParamNames(ts, typeReferenceScope(node, env)))
   }
   if (ts.isTypeLiteralNode(node)) {
-    const fields = lowerMembers(ts, node.members, env, preferReal)
+    const fields = await lowerMembers(ts, node.members, env, preferReal)
     return fields === undefined ? UNKNOWN_TYPE : internRecord(fields, env, typeParamNames(ts, typeReferenceScope(node, env)))
   }
   return UNKNOWN_TYPE
 }
 
-export const lowerTypeDeclaration = (ts: TsModule, stmt: TypeDeclaration, env: TypeEnv, name: string): IrTypeDecl => {
+export const lowerTypeDeclaration = async (ts: TsModule, stmt: TypeDeclaration, env: TypeEnv, name: string): Promise<IrTypeDecl> => {
   if (ts.isEnumDeclaration(stmt)) return lowerEnum(ts, stmt, env, name)
   const typeParams = (stmt.typeParameters ?? []).map((tp) => tp.name.text)
   const record = (fields: readonly IrField[] | undefined): IrTypeDecl =>
     fields === undefined ? { kind: "alias", name, typeParams, target: UNKNOWN_TYPE } : { kind: "record", name, typeParams, fields: fieldLayouts([fields])[0]! }
-  if (ts.isInterfaceDeclaration(stmt)) return record(lowerInterfaceMembers(ts, stmt, env))
+  if (ts.isInterfaceDeclaration(stmt)) return record(await lowerInterfaceMembers(ts, stmt, env))
   const node = stmt.type
   if (env.opaqueBigInts?.has(name)) return { kind: "alias", name, typeParams, target: PRIM_BIGINT }
-  if (ts.isTypeLiteralNode(node)) return record(lowerMembers(ts, node.members, env, false))
+  if (ts.isTypeLiteralNode(node)) return record(await lowerMembers(ts, node.members, env, false))
   const target = ts.isUnionTypeNode(node)
-    ? mergeUnion(
-        ts,
-        node,
-        node.types.map((t) => lowerTypeNode(ts, t, env)),
-        env,
-        false,
-        { name, typeParams }
-      )
-    : lowerTypeNode(ts, node, env)
+    ? await mergeUnion(ts, node, await mapAsync(node.types, async (t) => await lowerTypeNode(ts, t, env)), env, false, { name, typeParams })
+    : await lowerTypeNode(ts, node, env)
   const resolved = env.decls.get(name)
   if (resolved?.kind === "datatype") return resolved
-  const values = finiteTypeValues(target, env)
+  const values = await finiteTypeValues(target, env)
   if (values !== undefined) {
     const base = resolveTypeAlias(target, env.decls)
     if (base.kind === "prim" && base.name === "string") env.stringLiteralUnions.add(name)
@@ -435,32 +423,32 @@ export const lowerTypeDeclaration = (ts: TsModule, stmt: TypeDeclaration, env: T
   return { kind: "alias", name, typeParams, target }
 }
 
-export const registerTypeDecls = (ts: TsModule, sf: TsSourceFile, env: TypeEnv): void => {
-  const visit = (stmt: TsNode): void => {
+export const registerTypeDecls = async (ts: TsModule, sf: TsSourceFile, env: TypeEnv): Promise<void> => {
+  const visit = async (stmt: TsNode): Promise<void> => {
     const modelEnum = ts.isEnumDeclaration(stmt) && stmt.parent === sf
     if (!ts.isInterfaceDeclaration(stmt) && !ts.isTypeAliasDeclaration(stmt) && !modelEnum) {
-      if (!ts.isTypeNode(stmt)) ts.forEachChild(stmt, visit)
+      if (!ts.isTypeNode(stmt)) await forEachChildAsync(stmt, visit)
       return
     }
     const name = env.declarationName?.(stmt, stmt.name.text) ?? toDafnyIdent(stmt.name.text)
     if (stmt.parent !== sf) env.localTypeNames?.add(name)
     const current = env.declLoaders?.get(name)
-    const loader = (): IrTypeDecl => lowerTypeDeclaration(ts, stmt, env, name)
-    if (env.declLoaders === undefined) env.decls.set(name, loader())
+    const loader = async (): Promise<IrTypeDecl> => await lowerTypeDeclaration(ts, stmt, env, name)
+    if (env.declLoaders === undefined) env.decls.set(name, await loader())
     else if (current === undefined) env.declLoaders.set(name, loader)
-    else env.declLoaders.set(name, () => ({ kind: "alias", name, typeParams: [], target: UNKNOWN_TYPE }))
+    else env.declLoaders.set(name, async () => ({ kind: "alias", name, typeParams: [], target: UNKNOWN_TYPE }))
   }
-  visit(sf)
+  await visit(sf)
 }
 
-export const resolveTypeDecls = (env: TypeEnv): void => {
-  for (const name of env.declLoaders?.keys() ?? []) lookupTypeDecl(env, name)
+export const resolveTypeDecls = async (env: TypeEnv): Promise<void> => {
+  for (const name of env.declLoaders?.keys() ?? []) await lookupTypeDecl(env, name)
 }
 
 /** Collect and lower all type, interface and enum declarations in a TypeScript source file. */
-export const collectTypeDecls = (ts: TsModule, sf: TsSourceFile, env: TypeEnv): void => {
-  registerTypeDecls(ts, sf, env)
-  resolveTypeDecls(env)
+export const collectTypeDecls = async (ts: TsModule, sf: TsSourceFile, env: TypeEnv): Promise<void> => {
+  await registerTypeDecls(ts, sf, env)
+  await resolveTypeDecls(env)
 }
 
 export const irTypeToClass = (t: IrType): "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown" =>

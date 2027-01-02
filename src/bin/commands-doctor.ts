@@ -206,12 +206,18 @@ const checkBayleaf = async (): Promise<DoctorCheck> => {
 }
 
 const checkTypeScript = async (): Promise<DoctorCheck> => {
+  const name = "TypeScript"
   try {
-    const tsMod = (await import("typescript")) as { version?: string; default?: { version?: string } }
-    const ver = tsMod.version ?? tsMod.default?.version ?? "unknown"
-    return { name: "TypeScript", status: "pass", detail: `v${ver}` }
-  } catch {
-    return { name: "TypeScript", status: "fail", detail: "Missing `typescript` dependency", hint: "Install typescript >= 5.4.0 for AST and deep verification." }
+    const { compilerVersion } = await import("../lang/ts")
+    return { name, status: "pass", detail: await compilerVersion() }
+  } catch (error: unknown) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return {
+      name,
+      status: "fail",
+      detail: `The native compiler did not start: ${reason}`,
+      hint: "Reinstall @ontoapp/screenproof without omitting optional dependencies. They contain the compiler binary for this platform.",
+    }
   }
 }
 

@@ -4,10 +4,10 @@ import { verifyReconcileHydration } from "../src/verify/deep/react-tree"
 
 const parity = "react-hydration-nondeterministic-render"
 const rule = "core/hydration-proof"
-const ui = (code: string) => verifyHydration(code, { fileName: "Panel.tsx" })
+const ui = async (code: string) => verifyHydration(code, { fileName: "Panel.tsx" })
 
 test("all successful return paths must resolve to the server renderer before excluding its JSX from hydration", async () => {
-  const route = (body: string, source = "next/og") =>
+  const route = async (body: string, source = "next/og") =>
     ui(`
    import * as images from "${source}"
    const Picture=images.ImageResponse
@@ -48,7 +48,7 @@ test("all successful return paths must resolve to the server renderer before exc
 })
 
 test("a nested component's clock ref has an independent payload proof only if no eager read or escape is reachable", async () => {
-  const check = (extra: string) =>
+  const check = async (extra: string) =>
     ui(`
    import {useRef as cell,useEffect as later} from "react"
    function Ticker(){
@@ -97,7 +97,7 @@ test("a nested component's clock ref has an independent payload proof only if no
 })
 
 test("fresh roots replace markup, while a hydration root compares its props to the paired server call", async () => {
-  const compare = (client: string, setup = 'const handle=document.getElementById("app"); const mount=handle') =>
+  const compare = async (client: string, setup = 'const handle=document.getElementById("app"); const mount=handle') =>
     verifyReconcileHydration([
       { path: "Badge.tsx", code: "export function Badge({text}:{text:string}){return <b>{text}</b>}" },
       { path: "server.tsx", code: 'import {renderToString} from "react-dom/server"; import {Badge} from "./Badge"; export const html=renderToString(<Badge text="server"/>)' },
@@ -126,7 +126,7 @@ test("fresh roots replace markup, while a hydration root compares its props to t
 })
 
 test("a closed indexed child compares literal JavaScript remainders including a negative dividend", async () => {
-  const app = (index: string) =>
+  const app = async (index: string) =>
     ui(`
    import {useRef} from "react"
    export function Panel(){

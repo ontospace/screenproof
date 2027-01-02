@@ -307,11 +307,11 @@ describe("React formal verifier false-positive regressions", () => {
     expect(res.findings.filter((f) => f.code === "react-error-boundary-async-or-event")).toHaveLength(0)
   })
 
-  test("expo offline sync cue ignores comments and string literals", () => {
+  test("expo offline sync cue ignores comments and string literals", async () => {
     const testScript = `
       // Across sleep, a sync retry waits out backoff
       module.later("registerSync", ["tag": "outbox"])
     `
-    expect(detectExpoOfflineSyncInput("packages/background/test/apple.mjs", testScript)).toBeUndefined()
+    expect(await detectExpoOfflineSyncInput("packages/background/test/apple.mjs", testScript)).toBeUndefined()
   })
 })

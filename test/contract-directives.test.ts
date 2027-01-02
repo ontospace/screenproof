@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { lowerTsModule, parseContractLines, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
@@ -5,11 +6,11 @@ import { parseContracts } from "../src/verify/ts-dafny/contracts"
 import { parseContractExpr } from "../src/verify/ts-dafny/contract-expr"
 
 const ts = (await loadTypeScript())!
-const compile = (source: string) => lowerTsModule(ts, ts.createSourceFile("sample.ts", source, ts.ScriptTarget.ESNext, true))
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { ts, filePath: "unit.ts", resolveImports: false, timeoutMs: 15_000 })
+const compile = async (source: string) => await lowerTsModule(ts, await parseSource("sample.ts", source))
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { ts, filePath: "unit.ts", resolveImports: false, timeoutMs: 15_000 })
 
 describe("complete contract expressions", () => {
-  it("consumes only comment trivia and preserves positions in CRLF files", () => {
+  it("consumes only comment trivia and preserves positions in CRLF files", async () => {
     const code = [
       "const template = " + String.fromCharCode(96) + "line",
       "//@ assume false",
@@ -24,7 +25,7 @@ describe("complete contract expressions", () => {
       "function twice(x: number) { return x * 2 }",
       "//@ verify",
     ].join("\r\n")
-    const { directives, findings } = parseContracts(ts, ts.createSourceFile("sample.tsx", code, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TSX))
+    const { directives, findings } = parseContracts(ts, await parseSource("sample.tsx", code))
     expect(directives.map((d) => [d.kind, d.expr, d.line])).toEqual([
       ["ensures", "\\result == x * 2", 10],
       ["verify", "", 12],
@@ -32,8 +33,8 @@ describe("complete contract expressions", () => {
     expect(findings).toHaveLength(0)
   })
 
-  it("reads spaced multiplication and a multiline condition up to the next tag", () => {
-    const parsed = parseContractLines(
+  it("reads spaced multiplication and a multiline condition up to the next tag", async () => {
+    const parsed = await parseContractLines(
       ts,
       [
         "/**",
@@ -48,15 +49,15 @@ describe("complete contract expressions", () => {
     expect(parsed.directives.map((d) => d.expr)).toEqual(["n > 0 && n < 10", "\\result == n * n"])
   })
 
-  it("rejects a missing operand, delimiter, or invalid number, even after a true prefix", () => {
+  it("rejects a missing operand, delimiter, or invalid number, even after a true prefix", async () => {
     for (const s of ["", "true &&", "(true", "old(x", "xs[4", "f(x", "true ? false", "forall(, true)", "exists i ::", "0.0.0", "'bad", "'\\u{1234567}'", "result."]) {
-      expect(parseContractExpr(s, { usePrelude() {} })).toMatchObject({ kind: "raw", code: expect.stringContaining("__Unlowerable__") })
+      expect(await parseContractExpr(s, { usePrelude() {} })).toMatchObject({ kind: "raw", code: expect.stringContaining("__Unlowerable__") })
     }
-    expect(parseContractExpr("9_007_199_254_740_993n", { usePrelude() {} })).toMatchObject({ kind: "int", raw: "9007199254740993" })
+    expect(await parseContractExpr("9_007_199_254_740_993n", { usePrelude() {} })).toMatchObject({ kind: "int", raw: "9007199254740993" })
   })
 
-  it("keeps numeric hints inside their own function", () => {
-    const mod = compile(String.raw`
+  it("keeps numeric hints inside their own function", async () => {
+    const mod = await compile(String.raw`
       export function measured(x: number): number {
         //@ type x real
         //@ type \result real

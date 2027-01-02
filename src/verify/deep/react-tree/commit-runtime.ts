@@ -1,3 +1,4 @@
+import { reduceAsync } from "../../../lang/ts/async"
 import { hostTarget } from "../../react/host-events"
 import { dispatchReactEvent } from "../../react/event-dispatch"
 import { heapKey, writeMember } from "../../react/bindings"
@@ -61,7 +62,7 @@ export const isCallable = (value: Value): boolean => {
   return v.kind === "function" || v.kind === "api" || v.kind === "resource" || v.kind === "setter"
 }
 
-const run = (
+const run = async (
   state: RunState,
   work: Work,
   fiber: Fiber,
@@ -71,11 +72,11 @@ const run = (
   callback: Value,
   args: readonly Value[],
   finish: (work: Work, state: RunState, out: Stage) => Work
-): readonly Outcome<Work>[] => {
+): Promise<readonly Outcome<Work>[]> => {
   const from = state.events?.length ?? 0
   state.phase = kind === "detach" || kind === "cleanup" ? "cleanup" : "setup"
   const priorGaps = new Set(state.gaps.keys())
-  const outputs = invoke(fiber.rt, state, frame, node, callback, args)
+  const outputs = await invoke(fiber.rt, state, frame, node, callback, args)
   return outputs.flatMap((out) => {
     const gap = [...out.state.gaps].find(([id]) => !priorGaps.has(id))?.[1]
     const stage: Stage = {
@@ -91,7 +92,7 @@ const run = (
   })
 }
 
-const attach = (state: RunState, work: Work, fiber: Fiber, node: TsNode, ref: Value, value: Value, host?: HostElement): readonly Outcome<Work>[] => {
+const attach = async (state: RunState, work: Work, fiber: Fiber, node: TsNode, ref: Value, value: Value, host?: HostElement): Promise<readonly Outcome<Work>[]> => {
   const binding = { fiber, node, value, order: work.stages.length, ...(host ? { host } : {}) }
   const target = concrete(ref)
   if (target.kind === "literal" && target.value == null) return done(state, work)
@@ -102,68 +103,68 @@ const attach = (state: RunState, work: Work, fiber: Fiber, node: TsNode, ref: Va
     const stage: Stage = { kind: "attach", node, fiber, events: state.events?.slice(from) ?? [], outcome: "done", returned: UNDEFINED }
     return done(state, { ...work, attached: [...work.attached, { ...binding, ref: target }], stages: [...work.stages, stage] })
   }
-  return run(state, work, fiber, node, fiber.rt.global, "attach", ref, [value], (next, _s, stage) => {
+  return await run(state, work, fiber, node, fiber.rt.global, "attach", ref, [value], (next, _s, stage) => {
     const cleanup = isCallable(stage.returned) ? stage.returned : undefined
     return { ...next, attached: [...next.attached, { ...binding, ref, ...(cleanup === undefined ? {} : { cleanup }) }] }
   })
 }
 
-const attachHost = (state: RunState, work: Work, host: HostElement): readonly Outcome<Work>[] => {
+const attachHost = async (state: RunState, work: Work, host: HostElement): Promise<readonly Outcome<Work>[]> => {
   const ref = host.node.props.get("ref")
   if (ref === undefined || host.hidden) return done(state, work)
   const target = hostTarget(state, host.eventPath.at(-1)!)
-  return attach(state, work, host.fiber, host.node.node, ref, target, host)
+  return await attach(state, work, host.fiber, host.node.node, ref, target, host)
 }
 
-const runSetup = (state: RunState, work: Work, fiber: Fiber, effect: HookEffect): readonly Outcome<Work>[] =>
-  run(state, work, fiber, effect.node, effect.frame, effect.timing ?? "passive", effect.callback, [], (next, _s, stage) =>
+const runSetup = async (state: RunState, work: Work, fiber: Fiber, effect: HookEffect): Promise<readonly Outcome<Work>[]> =>
+  await run(state, work, fiber, effect.node, effect.frame, effect.timing ?? "passive", effect.callback, [], (next, _s, stage) =>
     stage.outcome === "done" ? { ...next, setups: [...next.setups, { fiber, effect, order: work.stages.length, cleanup: stage.returned }] } : next
   )
 
-const runHandle = (state: RunState, work: Work, fiber: Fiber, hook: ReturnType<typeof calls>[number]): readonly Outcome<Work>[] => {
+const runHandle = async (state: RunState, work: Work, fiber: Fiber, hook: ReturnType<typeof calls>[number]): Promise<readonly Outcome<Work>[]> => {
   const [ref, compute] = hook.args
   if (ref === undefined || compute === undefined) return done(state, work)
   const target = concrete(ref)
   if (target.kind === "literal" && target.value == null) return done(state, work)
-  const created = run(state, work, fiber, hook.node, hook.frame, "layout", compute, [], (prior) => prior)
-  return chain(created, (s, next) => {
+  const created = await run(state, work, fiber, hook.node, hook.frame, "layout", compute, [], (prior) => prior)
+  return await chain(created, async (s, next) => {
     const stage = next.stages.at(-1)!
-    return stage.outcome === "done" ? attach(s, next, fiber, hook.node, ref, stage.returned) : done(s, next)
+    return stage.outcome === "done" ? await attach(s, next, fiber, hook.node, ref, stage.returned) : done(s, next)
   })
 }
 
-const runFiberPhase = (state: RunState, work: Work, fiber: Fiber, phase: "insertion" | "layout" | "passive"): readonly Outcome<Work>[] => {
+const runFiberPhase = async (state: RunState, work: Work, fiber: Fiber, phase: "insertion" | "layout" | "passive"): Promise<readonly Outcome<Work>[]> => {
   if (fiber.hidden) return done(state, work)
   const locals = fiber.hooks.filter((h) => h.role === "effect" && h.timing === phase)
   const handles = phase === "layout" ? calls(fiber.renderEvents).filter((c) => apiName(c.target) === "react:useImperativeHandle") : []
   const operations = [
-    ...locals.map((h) => ({ node: h.node, step: (s: RunState, w: Work) => runSetup(s, w, fiber, h) })),
-    ...handles.map((h) => ({ node: h.node, step: (s: RunState, w: Work) => runHandle(s, w, fiber, h) })),
+    ...locals.map((h) => ({ node: h.node, step: async (s: RunState, w: Work) => await runSetup(s, w, fiber, h) })),
+    ...handles.map((h) => ({ node: h.node, step: async (s: RunState, w: Work) => await runHandle(s, w, fiber, h) })),
   ]
   // The shared evaluator emits hooks in evaluation order, including local custom hooks.
   const eventIndex = (node: TsNode) => fiber.renderEvents.findIndex((event) => event.kind === "call" && event.node === node)
   operations.sort((a, b) => eventIndex(a.node) - eventIndex(b.node))
-  return operations.reduce<readonly Outcome<Work>[]>((paths, item) => limitPaths(chain(paths, item.step), item.node), done(state, work))
+  return await reduceAsync(operations, async (paths, item) => limitPaths(await chain(paths, item.step), item.node), done(state, work))
 }
 
-export const mountTree = (path: TreePath): readonly Outcome<CommitPath>[] => {
+export const mountTree = async (path: TreePath): Promise<readonly Outcome<CommitPath>[]> => {
   let work: readonly Outcome<Work>[] = done(fork(path.state), START)
   for (const phase of ["insertion", "layout", "passive"] as const) {
     for (const entry of path.postOrder) {
       const node = entry.kind === "host" ? entry.host.node.node : entry.fiber.rt.component.node
       work = limitPaths(
-        chain(work, (state, prior) => {
-          if (entry.kind === "fiber") return runFiberPhase(state, prior, entry.fiber, phase)
-          return phase === "layout" ? attachHost(state, prior, entry.host) : done(state, prior)
+        await chain(work, async (state, prior) => {
+          if (entry.kind === "fiber") return await runFiberPhase(state, prior, entry.fiber, phase)
+          return phase === "layout" ? await attachHost(state, prior, entry.host) : done(state, prior)
         }),
         node
       )
     }
   }
-  return chain(work, (state, current) => done(state, { state, ...current }))
+  return await chain(work, async (state, current) => done(state, { state, ...current }))
 }
 
-const detach = (state: RunState, work: Work, attached: Attached): readonly Outcome<Work>[] => {
+const detach = async (state: RunState, work: Work, attached: Attached): Promise<readonly Outcome<Work>[]> => {
   const target = concrete(attached.ref)
   if (target.kind === "heap") {
     const from = state.events?.length ?? 0
@@ -179,7 +180,7 @@ const detach = (state: RunState, work: Work, attached: Attached): readonly Outco
     }
     return done(state, { ...work, stages: [...work.stages, stage] })
   }
-  return run(
+  return await run(
     state,
     work,
     attached.fiber,
@@ -194,33 +195,30 @@ const detach = (state: RunState, work: Work, attached: Attached): readonly Outco
 
 // The update scheduler uses the very same object, callback and cleanup
 // semantics as a full mount. A change of ref does not replace a host node.
-export const connectHost = (state: RunState, host: HostElement): readonly Outcome<Attached | undefined>[] => {
+export const connectHost = async (state: RunState, host: HostElement): Promise<readonly Outcome<Attached | undefined>[]> => {
   state.effectOwner = undefined
-  return chain(attachHost(state, START, host), (next, work) => {
+  return await chain(await attachHost(state, START, host), async (next, work) => {
     const fault = work.stages.find((s) => s.outcome !== "done")
     return fault ? [{ kind: "throw", state: next, value: fault.returned }] : done(next, work.attached[0])
   })
 }
-export const disconnectHost = (state: RunState, record: Attached): readonly Outcome<void>[] => {
+export const disconnectHost = async (state: RunState, record: Attached): Promise<readonly Outcome<void>[]> => {
   state.effectOwner = undefined
-  return chain(detach(state, START, record), (next, work) => {
+  return await chain(await detach(state, START, record), async (next, work) => {
     const fault = work.stages.find((s) => s.outcome !== "done")
     return fault ? [{ kind: "throw", state: next, value: fault.returned }] : done(next, undefined)
   })
 }
 
-export const unmountTree = (path: TreePath, mounted: CommitPath): readonly Outcome<CommitPath>[] => {
+export const unmountTree = async (path: TreePath, mounted: CommitPath): Promise<readonly Outcome<CommitPath>[]> => {
   let work: readonly Outcome<Work>[] = done(fork(mounted.state), { ...mounted, stages: [] })
-  const release = (attached: Attached) => {
-    work = limitPaths(
-      chain(work, (s, current) => detach(s, current, attached)),
-      attached.node
-    )
+  const release = async (attached: Attached) => {
+    work = limitPaths(await chain(work, async (s, current) => await detach(s, current, attached)), attached.node)
   }
-  const cleanup = (row: Setup) => {
+  const cleanup = async (row: Setup) => {
     if (row.cleanup.kind === "literal" && row.cleanup.value === undefined) return
     work = limitPaths(
-      chain(work, (s, current) => run(s, current, row.fiber, row.effect.node, row.effect.frame, "cleanup", row.cleanup, [], (next) => next)),
+      await chain(work, async (s, current) => await run(s, current, row.fiber, row.effect.node, row.effect.frame, "cleanup", row.cleanup, [], (next) => next)),
       row.effect.node
     )
   }
@@ -229,27 +227,27 @@ export const unmountTree = (path: TreePath, mounted: CommitPath): readonly Outco
   // a nested child's layout cleanup. Imperative handles are layout hooks.
   for (const entry of path.preOrder) {
     if (entry.kind === "host") {
-      for (const item of mounted.attached) if (item.host === entry.host) release(item)
+      for (const item of mounted.attached) if (item.host === entry.host) await release(item)
       continue
     }
     const setups = mounted.setups.filter((row) => row.fiber === entry.fiber)
-    for (const row of setups) if (row.effect.timing === "insertion") cleanup(row)
+    for (const row of setups) if (row.effect.timing === "insertion") await cleanup(row)
     const layout = [...setups.filter((row) => row.effect.timing === "layout"), ...mounted.attached.filter((row) => row.host === undefined && row.fiber === entry.fiber)].sort(
       (a, b) => a.order - b.order
     )
     for (const item of layout) {
-      if ("effect" in item) cleanup(item)
-      else release(item)
+      if ("effect" in item) await cleanup(item)
+      else await release(item)
     }
   }
   for (const fiber of path.fibers) {
-    for (const row of mounted.setups) if (row.fiber === fiber && row.effect.timing === "passive") cleanup(row)
+    for (const row of mounted.setups) if (row.fiber === fiber && row.effect.timing === "passive") await cleanup(row)
   }
-  return chain(work, (state, current) => done(state, { state, ...current }))
+  return await chain(work, async (state, current) => done(state, { state, ...current }))
 }
 
-export const withHostEvent = (host: HostElement, key: string, handler: Value, state: RunState): readonly Outcome<Value>[] =>
-  host.hidden || !isCallable(handler) ? [] : dispatchReactEvent(state, host.eventPath, key, true)
+export const withHostEvent = async (host: HostElement, key: string, handler: Value, state: RunState): Promise<readonly Outcome<Value>[]> =>
+  host.hidden || !isCallable(handler) ? [] : await dispatchReactEvent(state, host.eventPath, key, true)
 
 export const refAddress = (id: string): string => heapKey(id, "current")
 export const refValue = (state: RunState, id: string): Value => state.heap.get(refAddress(id)) ?? UNDEFINED

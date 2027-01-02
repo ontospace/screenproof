@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { delay, exactBoundValue, intersectAll, reset, sampleZone, zeroZone, oneTimeUnit } from "../../../check/timing/exact-zone"
 import { Boundary } from "../nav/model"
 import type { Scheduler } from "../nav/schedule"

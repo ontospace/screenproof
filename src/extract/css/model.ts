@@ -1,5 +1,5 @@
 import { visitCascade, type Cascade, type StyleAnchor, type StyledRule } from "./cascade"
-import { describeMedia, type MediaModel } from "./media"
+import { describeMedia, type MediaEnvironment, type MediaModel } from "./media"
 import { describeFacts } from "./selectors"
 import type { CssSite, Stylesheets } from "./syntax"
 import { StyleValues } from "./values"
@@ -9,12 +9,15 @@ export interface CssCaseSite extends CssSite {
   readonly selector: string
   readonly environment: string
   readonly match: string
+  /** The scheme that the user prefers in this case. */
+  readonly colorScheme?: MediaEnvironment["colorScheme"]
 }
 
 export interface CssIncomplete extends CssSite {
   readonly rule: CssRuleKind
   readonly selector?: string
   readonly environment?: string
+  readonly colorScheme?: MediaEnvironment["colorScheme"]
   readonly message: string
 }
 
@@ -65,6 +68,7 @@ export const lowerCases = <T>(
     }
     for (const [environmentIndex, environment] of media.environments.entries()) {
       const display = describeMedia(environment)
+      const { colorScheme } = environment
       const result = visitCascade(
         { rules, sheet, media, environment, anchor: selector, knownFileOrder: options.knownFileOrder },
         (cascade): Modeled<T> | undefined => {
@@ -72,15 +76,15 @@ export const lowerCases = <T>(
           if (matched.value === false) return undefined
           if (matched.value === undefined) {
             cascade.request(matched)
-            return report({ file, line }, matched.reason ?? "Cannot determine the selector match.", { selector: selector.text, environment: display })
+            return report({ file, line }, matched.reason ?? "Cannot determine the selector match.", { selector: selector.text, environment: display, colorScheme })
           }
           const values = new StyleValues(cascade, options.sharedCustomProperties)
           const { facts, rootFacts } = cascade.input.cell
           const root = describeFacts(rootFacts)
           const match = [describeFacts(facts), root.length === 0 ? "" : `root {${root}}`].filter(Boolean).join(", ")
-          const site = { file, line, selector: selector.text, environment: display, match }
+          const site = { file, line, selector: selector.text, environment: display, match, colorScheme }
           const evaluated = evaluate(values, cascade, site)
-          if (typeof evaluated === "string") return report({ file, line }, evaluated, { selector: selector.text, environment: display })
+          if (typeof evaluated === "string") return report({ file, line }, evaluated, { selector: selector.text, environment: display, colorScheme })
           return evaluated === undefined ? undefined : { kind: "case", case: evaluated }
         },
         Math.min(512, Math.max(1, remaining))

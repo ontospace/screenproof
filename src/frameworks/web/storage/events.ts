@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "./model"
 import { Builtin, Closure, RecordValue, ScriptThrow, isScalar, prop, scalar, string, truth, undef, type Run, type Value } from "./values"
 import { unhandled, type Frame, type Unhandled, type Vm } from "./vm"
@@ -85,7 +85,7 @@ export interface EventResult {
   readonly errors: readonly ScriptThrow[]
 }
 
-export const dispatch = function* (
+export const dispatch = async function* (
   vm: Vm,
   target: EventTargetValue,
   type: string,

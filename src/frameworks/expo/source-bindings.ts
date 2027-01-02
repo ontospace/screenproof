@@ -1,21 +1,7 @@
-import { createRequire } from "node:module"
-import type TS from "typescript"
+import type * as TS from "../../lang/ts"
 import { unwrapExpr } from "../../verify/ast-utils"
 import { type DataflowProgram } from "../../verify/ts-dataflow"
 import { external, functionNode, type Datum, type FunctionNode } from "./source-values"
-
-let compiler: typeof TS | null | undefined
-
-export const loadSourceCompiler = (): typeof TS | undefined => {
-  if (compiler === undefined) {
-    try {
-      compiler = createRequire(import.meta.url)("typescript") as typeof TS
-    } catch {
-      compiler = null
-    }
-  }
-  return compiler ?? undefined
-}
 
 const moduleSpecifier = (ts: typeof TS, node: TS.Node): string | undefined => {
   let cursor: TS.Node | undefined = node
@@ -29,11 +15,11 @@ const moduleSpecifier = (ts: typeof TS, node: TS.Node): string | undefined => {
   return undefined
 }
 
-export const importBinding = (program: DataflowProgram, node: TS.Node): Extract<Datum, { kind: "api" }> | undefined => {
+export const importBinding = async (program: DataflowProgram, node: TS.Node): Promise<Extract<Datum, { kind: "api" }> | undefined> => {
   const { ts } = program
-  const raw = program.checker.getSymbolAtLocation(node)
+  const raw = await program.checker.getSymbolAtLocation(node)
   const visited = new Set<TS.Symbol>()
-  const visit = (symbol: TS.Symbol | undefined): Extract<Datum, { kind: "api" }> | undefined => {
+  const visit = async (symbol: TS.Symbol | undefined): Promise<Extract<Datum, { kind: "api" }> | undefined> => {
     if (symbol === undefined || visited.has(symbol)) return undefined
     visited.add(symbol)
     for (const decl of symbol.declarations ?? []) {
@@ -46,19 +32,19 @@ export const importBinding = (program: DataflowProgram, node: TS.Node): Extract<
       if (ts.isImportSpecifier(decl) || ts.isExportSpecifier(decl) || ts.isImportClause(decl)) {
         const declaration = ts.isImportClause(decl) ? decl.parent : decl.parent.parent.parent
         if ((ts.isImportDeclaration(declaration) || ts.isExportDeclaration(declaration)) && declaration.moduleSpecifier !== undefined) {
-          const parent = program.checker.getSymbolAtLocation(declaration.moduleSpecifier)
+          const parent = await program.checker.getSymbolAtLocation(declaration.moduleSpecifier)
           const original = ts.isImportClause(decl) ? "default" : (decl.propertyName ?? decl.name).text
           if (parent !== undefined) {
-            const found = visit(program.checker.getExportsOfModule(parent).find((item) => item.name === original))
+            const found = await visit((await program.checker.getExportsOfModule(parent)).find((item) => item.name === original))
             if (found !== undefined) return found
           }
         }
       }
     }
     if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return undefined
-    return visit(program.checker.getAliasedSymbol(symbol))
+    return await visit(await program.checker.getAliasedSymbol(symbol))
   }
-  return visit(raw)
+  return await visit(raw)
 }
 
 export const sourceImports = (ts: typeof TS, sf: TS.SourceFile): ReadonlySet<string> =>
@@ -69,11 +55,11 @@ export const sourceImports = (ts: typeof TS, sf: TS.SourceFile): ReadonlySet<str
     })
   )
 
-export const exported = (program: DataflowProgram, file: TS.SourceFile, name: string): TS.Declaration | undefined => {
-  const sym = program.checker.getSymbolAtLocation(file)
+export const exported = async (program: DataflowProgram, file: TS.SourceFile, name: string): Promise<TS.Declaration | undefined> => {
+  const sym = await program.checker.getSymbolAtLocation(file)
   if (sym === undefined) return undefined
-  let candidate = program.checker.getExportsOfModule(sym).find((value) => value.name === name)
-  if (candidate !== undefined && (candidate.flags & program.ts.SymbolFlags.Alias) !== 0) candidate = program.checker.getAliasedSymbol(candidate)
+  let candidate = (await program.checker.getExportsOfModule(sym)).find((value) => value.name === name)
+  if (candidate !== undefined && (candidate.flags & program.ts.SymbolFlags.Alias) !== 0) candidate = await program.checker.getAliasedSymbol(candidate)
   return candidate?.valueDeclaration ?? candidate?.declarations?.[0]
 }
 
@@ -86,15 +72,19 @@ export const declarationValue = (program: DataflowProgram, decl: TS.Declaration 
   return undefined
 }
 
-export const resolveFunction = (program: DataflowProgram, expression: TS.Expression | FunctionNode | undefined, seen = new Set<TS.Node>()): FunctionNode | undefined => {
+export const resolveFunction = async (
+  program: DataflowProgram,
+  expression: TS.Expression | FunctionNode | undefined,
+  seen = new Set<TS.Node>()
+): Promise<FunctionNode | undefined> => {
   if (expression === undefined || seen.has(expression)) return undefined
   seen.add(expression)
   const { ts } = program
   if (functionNode(ts, expression)) return expression
   const u = unwrapExpr(ts, expression)
   if (functionNode(ts, u)) return u
-  const sym = program.symbolOf(u)
-  return resolveFunction(program, declarationValue(program, sym?.valueDeclaration ?? sym?.declarations?.[0]), seen)
+  const sym = await program.symbolOf(u)
+  return await resolveFunction(program, declarationValue(program, sym?.valueDeclaration ?? sym?.declarations?.[0]), seen)
 }
 
 export const staticProperty = (ts: typeof TS, key: TS.PropertyName): string | undefined => {

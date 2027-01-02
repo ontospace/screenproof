@@ -7,7 +7,7 @@ import type { BoundParam } from "./sinks"
 export interface SourceInput {
   readonly path: string
   readonly code: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../lang/ts").SourceFile
 }
 
 export interface TaintAnalysisOptions {
@@ -58,8 +58,8 @@ export interface FnRecord {
   readonly file: string
   readonly params: readonly string[]
   readonly boundParams: readonly BoundParam[]
-  readonly node: import("typescript").FunctionLikeDeclarationBase
-  readonly sf: import("typescript").SourceFile
+  readonly node: import("../../lang/ts").FunctionLikeDeclarationBase
+  readonly sf: import("../../lang/ts").SourceFile
   readonly preSubmitContext: boolean
   returnTaint: TaintSet
   paramToReturn: Set<number>

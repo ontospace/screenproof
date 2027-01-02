@@ -30,7 +30,7 @@ const evaluateDeferred = async (fiber: Fiber, evidence: DeepEvidence, opts: Reac
   if (observations.length === 0) return
   const next = fork(fiber.state)
   next.updates = []
-  for (const out of render(fiber.rt, next, fiber.view.args, fiber.closure)) {
+  for (const out of await render(fiber.rt, next, fiber.view.args, fiber.closure)) {
     const gap = unresolved(fiber.state, out.state)
     const callsAgain = calls(out.state.events?.slice(fiber.state.events?.length ?? 0)).filter((event) => apiName(event.target) === "react:useDeferredValue")
     for (const [i, previous] of observations.entries()) {
@@ -181,13 +181,13 @@ const checkActionFailure = async (
 }
 
 const checkMountedActions = async (path: TreePath, evidence: DeepEvidence, opts: ReactTreeDeepOptions): Promise<void> => {
-  for (const mounted of mountTree(path)) {
+  for (const mounted of await mountTree(path)) {
     if (mounted.kind !== "done") continue
     const state = mounted.state
     const setupEntry = mounted.value.stages.find((stage) => calls(stage.events).some((call) => apiName(call.target) === "react:startTransition"))
     if (setupEntry !== undefined) {
       const result = done(state, literal(undefined))[0]!
-      const explored = exploreAsync(result, path.state, opts.signal)
+      const explored = await exploreAsync(result, path.state, opts.signal)
       for (const end of explored.outcomes) {
         await checkScope(setupEntry.fiber, path.state, end, evidence, opts, explored.incomplete)
         await checkActionFailure(path, setupEntry.fiber, path.state, end, evidence, opts, explored.incomplete)
@@ -201,12 +201,12 @@ const checkMountedActions = async (path: TreePath, evidence: DeepEvidence, opts:
         const form = attr === "action" || attr === "formAction"
         const dispatch = apiName(handler) === "host:action"
         const direct = form
-          ? invoke(host.fiber.rt, { ...fork(state), phase: "callback" }, host.fiber.rt.global, host.node.node, handler, [
+          ? await invoke(host.fiber.rt, { ...fork(state), phase: "callback" }, host.fiber.rt.global, host.node.node, handler, [
               atom(`form:${loc(host.node.node)}`, "submitted form", "input"),
             ])
-          : withHostEvent(host, attr, handler, state)
+          : await withHostEvent(host, attr, handler, state)
         for (const origin of direct) {
-          const explored = exploreAsync(origin, state, opts.signal)
+          const explored = await exploreAsync(origin, state, opts.signal)
           for (const end of explored.outcomes) {
             await checkScope(host.fiber, state, end, evidence, opts, explored.incomplete)
             await checkActionFailure(path, owner, state, end, evidence, opts, explored.incomplete)
@@ -231,7 +231,7 @@ const checkMountedActions = async (path: TreePath, evidence: DeepEvidence, opts:
   }
 }
 
-export const verifyTransitionsSuspense = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyTransitionsSuspense = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "concurrent", [DEFER, ACTION, SCOPE, BOUNDARY], async (source, evidence) => {
     for (const path of source.paths) {
       for (const fiber of path.fibers) await evaluateDeferred(fiber, evidence, opts)

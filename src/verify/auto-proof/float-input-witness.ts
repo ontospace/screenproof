@@ -30,19 +30,19 @@ export const checkedPair = (paths: readonly Obligation[], pair?: readonly Branch
 // A search starts only at a live, exported callable with a legal argument
 // list. In particular, calling an internal helper directly would circumvent
 // any validation done by its caller.
-const entries = (m: FloatModel, file: TsSourceFile) => {
+const entries = async (m: FloatModel, file: TsSourceFile) => {
   const { ts, prog } = m
   const { checker } = prog
-  const module = checker.getSymbolAtLocation(file)
+  const module = await checker.getSymbolAtLocation(file)
   const roots = new Map<Fn, { name: string; cell: string }>()
   if (!module) return roots
-  for (const exp of checker.getExportsOfModule(module)) {
-    const decl = (exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp).valueDeclaration
+  for (const exp of await checker.getExportsOfModule(module)) {
+    const decl = (exp.flags & ts.SymbolFlags.Alias ? await checker.getAliasedSymbol(exp) : exp).valueDeclaration
     if (!decl || (!ts.isFunctionDeclaration(decl) && !ts.isVariableDeclaration(decl)) || !decl.name || !ts.isIdentifier(decl.name)) continue
     const fn = ts.isFunctionDeclaration(decl) ? decl : decl.initializer
     if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || !fn.body) continue
     if (fn.asteriskToken || ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async) continue
-    const cell = symbolCell(m, decl.name)
+    const cell = await symbolCell(m, decl.name)
     if (cell) roots.set(fn, { name: exp.name, cell })
   }
   return roots
@@ -73,24 +73,24 @@ export const explainWithInputs = async (m: FloatModel, sources: readonly TsSourc
     owners.set(o.frame, nodes)
   }
   for (const file of files.keys())
-    for (const [fn, { name, cell }] of entries(m, file)) {
+    for (const [fn, { name, cell }] of await entries(m, file)) {
       const possible = new Set([...reachable(m, fn)].flatMap((f) => [...(owners.get(f) ?? [])]).filter((n) => missing.has(n)))
       const targets = new Set([...possible].map((n) => audit.get(n)![0]!.location))
       if (!targets.size) continue
       const opts = { ...m.opts, explainBranches: targets, enabledRuleIds: new Set([ruleId]) }
-      for (const trial of inputTrials(m, fn, name)) {
+      for await (const trial of inputTrials(m, fn, name)) {
         if (m.opts.signal?.aborted) return audit
         const { call } = trial
         let ready = false
-        const model = lowerReplay(m.prog, sources, opts, {
+        const model = await lowerReplay(m.prog, sources, opts, {
           fn,
-          prepare(replay, s) {
+          async prepare(replay, s) {
             const live = s.cells.get(cell)
             if (!directEntry(m.ts, live, fn) || s.gaps.size || !s.concrete || s.effects) {
               s.gaps.add("the selected export is unavailable at startup")
               return
             }
-            const args = trial.prepare(replay, s)
+            const args = await trial.prepare(replay, s)
             if (!args) {
               s.gaps.add("the trial does not bind the declared input")
               return

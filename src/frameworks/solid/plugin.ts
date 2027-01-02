@@ -1,4 +1,5 @@
 // Built-in SolidJS framework plugin wrapping reactive AST extraction and batched Bayleaf kernel verification.
+import { flatMapAsync } from "../../lang/ts/async"
 import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasSolidImportCue, type SolidObligation } from "./extract"
@@ -58,13 +59,13 @@ const SOLID_RULES: readonly FrameworkRuleSpec[] = [
   },
 ]
 
-const hasSolidCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isSolidFile(f, ctx.onlyFiles))
+const hasSolidCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => ctx.codeFiles.some((f) => isSolidFile(f, ctx.onlyFiles))
 
-const collectObligations = async (ctx: FrameworkVerifyContext, ts: typeof import("typescript")): Promise<readonly SolidObligation[]> => {
+const collectObligations = async (ctx: FrameworkVerifyContext, ts: typeof import("../../lang/ts")): Promise<readonly SolidObligation[]> => {
   const { getCachedAst } = await import("../../verify/ast-utils")
   const { extractSolidFromSourceFile } = await import("./extract")
   const files = ctx.codeFiles.filter((file) => isSolidFile(file, ctx.onlyFiles))
-  return files.flatMap((f) => extractSolidFromSourceFile(ts, f.path, f.sourceFile ?? getCachedAst(ts, ctx.astCache, f.path, f.code)).obligations)
+  return await flatMapAsync(files, async (f) => (await extractSolidFromSourceFile(ts, f.path, f.sourceFile ?? (await getCachedAst(ts, ctx.astCache, f.path, f.code)))).obligations)
 }
 
 const verifySolid = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {

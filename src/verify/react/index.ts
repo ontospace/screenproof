@@ -18,8 +18,8 @@ export type {
   ReactVerifyOptions,
 } from "./portable"
 
-export const verifyReactComponent = (source: string, opts: ReactComponentAnalysisOptions = {}) => portableComponent(source, opts, runZ3Smt2)
+export const verifyReactComponent = async (source: string, opts: ReactComponentAnalysisOptions = {}) => portableComponent(source, opts, runZ3Smt2)
 
-export const verifyReactTree = (opts: ReactTreeAnalysisOptions) => portableTree(opts, runZ3Smt2)
+export const verifyReactTree = async (opts: ReactTreeAnalysisOptions) => portableTree(opts, runZ3Smt2)
 export { ReactProvider, type ReactDelivery, type ReactInput, type ReactEffectScenario } from "./effect-environment"
 export { verifyReactEffectScenario, type EffectScenarioResult } from "./effect-scenario"

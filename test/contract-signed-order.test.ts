@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { createVcCache } from "../src/verify/cache"
@@ -7,11 +8,11 @@ import { createOrderCompiler } from "../src/verify/ts-dafny/order-module"
 
 const ts = (await loadTypeScript())!
 const opts = { ts, filePath: "cursor.ts", resolveImports: false, backend: "native" as const, cache: createVcCache() }
-const run = (source: string) => verifyTsModuleWithBayleaf(source, opts)
+const run = async (source: string) => verifyTsModuleWithBayleaf(source, opts)
 const signed = async (source: string) => {
-  const mod = lowerTsModule(ts, ts.createSourceFile(opts.filePath, source, ts.ScriptTarget.ESNext, true))
+  const mod = await lowerTsModule(ts, await parseSource(opts.filePath, source))
   const compiler = createOrderCompiler(mod, false, false, true)
-  const fn = compiler.lower(mod.functions[0]!)
+  const fn = await compiler.lower(mod.functions[0]!)
   expect(fn).toBeDefined()
   const [proof] = await verifyNativeBatches(compiler.compiledModule(), [fn!], opts)
   return proof!

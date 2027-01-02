@@ -3,13 +3,13 @@ import { parseRoute, verifyRouteTable } from "../src/check/routing"
 import { extractFileSystemRoutes, extractRoutes } from "../src/extract/routes"
 import { routes } from "../src/standard/extract"
 
-const extract = (files: Record<string, string>) =>
+const extract = async (files: Record<string, string>) =>
   extractRoutes({
     files: Object.entries(files).map(([filePath, source]) => ({ filePath, source })),
     filePaths: Object.keys(files),
   })
 
-const run = (files: Record<string, string>) =>
+const run = async (files: Record<string, string>) =>
   routes.rules[0]!.analysis!.run({
     project: { rootDir: ".", files: Object.keys(files), readFile: (file) => files[file] },
     enabledRuleIds: new Set(["core/routing"]),

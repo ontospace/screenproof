@@ -1,5 +1,6 @@
-import { cssExactNumber } from "./scalar"
-import { cssText, isIdent, isSymbol, matchingEnd, splitCss, trimCss, type CssToken } from "./syntax"
+import type { MediaCondition as TypedCondition, MediaFeatureComparison, MediaFeatureValue, MediaQuery, QueryFeatureFor_MediaFeatureId } from "lightningcss"
+import { shortestSingle, singlePrecisionSafe } from "../../lang/css/exact"
+import { isIdent, isSymbol, type CssToken, type Declaration, type MediaCondition } from "./syntax"
 
 export type Truth = true | false | undefined
 export const andTruth = (items: readonly Truth[]): Truth => (items.includes(false) ? false : items.includes(undefined) ? undefined : true)
@@ -42,18 +43,24 @@ const compareCell = ({ lo, hi }: AxisCell, operator: Operator, value: number): b
   return lo >= value
 }
 
-const axisOf = (token: CssToken | undefined): Axis | undefined => {
-  if (isIdent(token, "width")) return "width"
-  return isIdent(token, "height") ? "height" : undefined
+/** Media queries use the initial font size, which is 16px unless the user changes the browser setting. */
+const mediaUnits: Readonly<Record<string, number>> = { px: 1, em: 16, rem: 16 }
+
+const asLength = (value: MediaFeatureValue, precise: boolean): number | undefined => {
+  if (!precise) return undefined
+  const length = value.type === "length" ? value.value : undefined
+  const scale = length?.type === "value" ? mediaUnits[length.value.unit] : 1
+  const amount = length?.type === "value" ? length.value.value : (value.type === "number" || value.type === "integer") && value.value === 0 ? 0 : undefined
+  if (scale === undefined || amount === undefined || !Number.isFinite(amount) || Math.abs(amount) > 1e6) return undefined
+  return shortestSingle(amount) * scale
 }
 
-const asLength = (tokens: readonly CssToken[]): number | undefined => {
-  const [number, unit] = trimCss(tokens)
-  if (number?.kind !== "number") return undefined
-  const magnitude = cssExactNumber(number.value, 0, 1e9)
-  if (magnitude === undefined) return undefined
-  const px = unit === undefined ? magnitude === 0 : isIdent(unit, "px") && unit?.gap !== true && trimCss(tokens).length === 2
-  return px && Number.isFinite(magnitude) && Math.abs(magnitude) <= 1e9 ? magnitude : undefined
+const comparisons: Readonly<Record<MediaFeatureComparison, Operator>> = {
+  equal: "=",
+  "greater-than": ">",
+  "greater-than-equal": ">=",
+  "less-than": "<",
+  "less-than-equal": "<=",
 }
 
 const partitions = (bounds: ReadonlySet<number>): AxisCell[] => {
@@ -78,13 +85,26 @@ const partitions = (bounds: ReadonlySet<number>): AxisCell[] => {
 export interface MediaModel {
   readonly environments: readonly MediaEnvironment[]
   readonly exceeded: boolean
-  readonly applies: (queries: readonly (readonly CssToken[])[], environment: MediaEnvironment) => Truth
+  readonly applies: (queries: readonly MediaCondition[], environment: MediaEnvironment) => Truth
 }
 
-export const buildMediaModel = (contexts: readonly { readonly media: readonly (readonly CssToken[])[] }[], cap = 1024, includeReducedMotion = true): MediaModel => {
+export const isSchemeCall = (tokens: readonly CssToken[], index: number): boolean =>
+  isIdent(tokens[index], "light-dark") && tokens[index + 1]?.gap !== true && isSymbol(tokens[index + 1], "(")
+
+interface MediaContext {
+  readonly media: readonly MediaCondition[]
+  readonly declarations?: readonly Declaration[]
+  readonly frames?: readonly { readonly declarations: readonly Declaration[] }[]
+}
+
+/** light-dark() depends on the preferred scheme without a media query. */
+const choosesScheme = ({ declarations = [], frames = [] }: MediaContext): boolean =>
+  [declarations, ...frames.map((frame) => frame.declarations)].some((items) => items.some(({ value }) => value.some((_, index) => isSchemeCall(value, index))))
+
+export const buildMediaModel = (contexts: readonly MediaContext[], cap = 1024, includeReducedMotion = true): MediaModel => {
   const bounds: Record<Axis, Set<number>> = { width: new Set<number>(), height: new Set<number>() }
-  const cache = new Map<readonly CssToken[], Test>()
-  let schemes = false
+  const cache = new Map<MediaCondition, Test>()
+  let schemes = contexts.some(choosesScheme)
   let orientations = false
   let reduced = includeReducedMotion
 
@@ -93,107 +113,72 @@ export const buildMediaModel = (contexts: readonly { readonly media: readonly (r
     return (environment) => compareCell(environment[axis], operator, pixels)
   }
 
-  const parseFeature = (body: readonly CssToken[]): Test | undefined => {
-    const colon = splitCss(body, (t) => isSymbol(t, ":"))
-    if (colon.length === 2 && colon[0]?.length === 1 && colon[0][0]?.kind === "ident") {
-      const feature = colon[0][0].value.toLowerCase()
-      const raw = colon[1]!
-      if (feature === "prefers-reduced-motion" && raw.length === 1) {
-        if (!isIdent(raw[0], "reduce") && !isIdent(raw[0], "no-preference")) return undefined
-        reduced = true
-        return (environment) => isIdent(raw[0], environment.reducedMotion)
+  const unresolved: Test = () => undefined
+
+  const feature = (query: QueryFeatureFor_MediaFeatureId, precise: boolean): Test => {
+    const { name } = query
+    if (name === "width" || name === "height") {
+      if (query.type === "plain" || query.type === "range") {
+        const pixels = asLength(query.value, precise)
+        return pixels === undefined ? unresolved : comparison(name, query.type === "plain" ? "=" : comparisons[query.operator], pixels)
       }
-      if (feature === "orientation" && raw.length === 1) {
-        if (!isIdent(raw[0], "portrait") && !isIdent(raw[0], "landscape")) return undefined
-        orientations = true
-        return (environment) => (environment.orientation === undefined ? undefined : isIdent(raw[0], environment.orientation))
-      }
-      if (feature === "prefers-color-scheme" && raw.length === 1) {
-        if (!isIdent(raw[0], "dark") && !isIdent(raw[0], "light")) return undefined
-        schemes = true
-        return (environment) => isIdent(raw[0], environment.colorScheme)
-      }
-      const match = /^(?:(min|max)-)?(width|height)$/.exec(feature)
-      const px = asLength(raw)
-      if (match !== null && px !== undefined) return comparison(match[2] as Axis, match[1] === "min" ? ">=" : match[1] === "max" ? "<=" : "=", px)
+      if (query.type !== "interval") return unresolved
+      const [start, end] = [asLength(query.start, precise), asLength(query.end, precise)]
+      if (start === undefined || end === undefined) return unresolved
+      const terms = [comparison(name, invertOperator(comparisons[query.startOperator]), start), comparison(name, comparisons[query.endOperator], end)]
+      return (environment) => andTruth(terms.map((term) => term(environment)))
     }
-    if (body.length === 1 && isIdent(body[0], "prefers-reduced-motion")) {
+    if (name === "prefers-reduced-motion" && query.type === "boolean") {
       reduced = true
       return (environment) => environment.reducedMotion === "reduce"
     }
-    const ranges = splitCss(body, (t) => isSymbol(t, "<") || isSymbol(t, ">") || isSymbol(t, "=")).filter((part) => part.length > 0)
-    const operators: Operator[] = []
-    for (let i = 0; i < body.length; i += 1) {
-      const token = body[i]!
-      if (isSymbol(token, "=")) operators.push("=")
-      else if (isSymbol(token, "<") || isSymbol(token, ">")) {
-        const inclusive = isSymbol(body[i + 1], "=")
-        operators.push((token.value + (inclusive ? "=" : "")) as Operator)
-        if (inclusive) i += 1
-      }
+    const word = query.type === "plain" && query.value.type === "ident" ? query.value.value.toLowerCase() : undefined
+    if (name === "prefers-reduced-motion" && (word === "reduce" || word === "no-preference")) {
+      reduced = true
+      return (environment) => environment.reducedMotion === word
     }
-    if (
-      operators.length < 1 ||
-      operators.length > 2 ||
-      ranges.length !== operators.length + 1 ||
-      body[0] === undefined ||
-      body.at(-1) === undefined ||
-      [body[0]!.value, body.at(-1)!.value].some((value) => ["<", ">", "="].includes(value))
-    )
-      return undefined
-    const terms: Test[] = []
-    for (let i = 0; i < operators.length; i += 1) {
-      const lhs = ranges[i]!
-      const rhs = ranges[i + 1]!
-      const lhsAxis = lhs.length === 1 ? axisOf(lhs[0]) : undefined
-      const rhsAxis = rhs.length === 1 ? axisOf(rhs[0]) : undefined
-      if ((lhsAxis === undefined) === (rhsAxis === undefined)) return undefined
-      const pixels = asLength(lhsAxis === undefined ? lhs : rhs)
-      if (pixels === undefined) return undefined
-      if (operators.length === 2 && (operators[0]![0] !== operators[1]![0] || operators[0] === "=")) return undefined
-      terms.push(comparison((lhsAxis ?? rhsAxis)!, lhsAxis === undefined ? invertOperator(operators[i]!) : operators[i]!, pixels))
+    if (name === "orientation" && (word === "portrait" || word === "landscape")) {
+      orientations = true
+      return (environment) => (environment.orientation === undefined ? undefined : environment.orientation === word)
     }
-    return (environment) => andTruth(terms.map((term) => term(environment)))
+    if (name === "prefers-color-scheme" && (word === "dark" || word === "light")) {
+      schemes = true
+      return (environment) => environment.colorScheme === word
+    }
+    return unresolved
   }
 
-  const parse = (raw: readonly CssToken[], depth = 0): Test => {
-    const tokens = trimCss(raw)
-    if (depth > 16) return () => undefined
-    const lists = splitCss(tokens, (t) => isSymbol(t, ","))
-    if (lists.length > 1) {
-      const terms = lists.map((term) => parse(term, depth + 1))
-      return (environment) => orTruth(terms.map((term) => term(environment)))
-    }
-    const first = tokens[0]
-    const afterFirst = trimCss(tokens.slice(1))
-    if (isIdent(first, "not") && afterFirst[0]?.kind === "ident") {
-      const term = parse(afterFirst, depth + 1)
+  const condition = (query: TypedCondition, precise: boolean): Test => {
+    if (query.type === "feature") return feature(query.value, precise)
+    if (query.type === "not") {
+      const term = condition(query.value, precise)
       return (environment) => negateTruth(term(environment))
     }
-    for (const op of ["or", "and"] as const) {
-      const parts = splitCss(tokens, (t) => isIdent(t, op))
-      if (parts.length <= 1) continue
-      const terms = parts.map((part) => parse(part, depth + 1))
-      return (environment) => (op === "and" ? andTruth : orTruth)(terms.map((term) => term(environment)))
-    }
-    if (isIdent(first, "not") || isIdent(first, "only")) {
-      const term = parse(afterFirst, depth + 1)
-      return isIdent(first, "not") ? (environment) => negateTruth(term(environment)) : term
-    }
-    if (tokens.length === 1 && first?.kind === "ident") {
-      if (isIdent(first, "all") || isIdent(first, "screen")) return () => true
-      if (isIdent(first, "print") || isIdent(first, "speech")) return () => false
-    }
-    if (isSymbol(first, "(") && matchingEnd(tokens, 0) === tokens.length - 1) {
-      const body = trimCss(tokens.slice(1, -1))
-      const feature = parseFeature(body)
-      if (feature !== undefined) return feature
-      if (isSymbol(body[0], "(") || isIdent(body[0], "not")) return parse(body, depth + 1)
-    }
-    return () => undefined
+    if (query.type !== "operation") return unresolved
+    const terms = query.conditions.map((item) => condition(item, precise))
+    const combine = query.operator === "and" ? andTruth : orTruth
+    return (environment) => combine(terms.map((term) => term(environment)))
   }
 
-  for (const context of contexts) for (const query of context.media) if (!cache.has(query)) cache.set(query, parse(query))
+  const mediaQuery = (query: MediaQuery, precise: boolean): Test => {
+    const type = query.mediaType.toLowerCase()
+    const active = type === "all" || type === "screen" ? true : type === "print" || type === "speech" ? false : undefined
+    const term = query.condition === undefined || query.condition === null ? undefined : condition(query.condition, precise)
+    return (environment) => {
+      const value = andTruth([active, ...(term === undefined ? [] : [term(environment)])])
+      return query.qualifier === "not" ? negateTruth(value) : value
+    }
+  }
+
+  const compile = ({ text, queries, valid, precise: kept }: MediaCondition): Test => {
+    if (!valid) return unresolved
+    if (queries.length === 0) return () => true
+    const precise = kept !== false && singlePrecisionSafe(text)
+    const terms = queries.map((query) => mediaQuery(query, precise))
+    return (environment) => orTruth(terms.map((term) => term(environment)))
+  }
+
+  for (const context of contexts) for (const query of context.media) if (!cache.has(query)) cache.set(query, compile(query))
 
   const widths = bounds.width.size === 0 ? [{ lo: 0, hi: Infinity }] : partitions(bounds.width)
   const heights = bounds.height.size === 0 ? [{ lo: 0, hi: Infinity }] : partitions(bounds.height)
@@ -231,5 +216,5 @@ export const describeMedia = (env: MediaEnvironment): string => {
   ].join(", ")
 }
 
-export const describeConditions = (context: { readonly media: readonly (readonly CssToken[])[]; readonly opaque: readonly string[] }): string =>
-  [...context.opaque, ...context.media.map(cssText)].join(" and ") || "the stylesheet rule"
+export const describeConditions = (context: { readonly media: readonly MediaCondition[]; readonly opaque: readonly { readonly text: string }[] }): string =>
+  [...context.opaque, ...context.media].map(({ text }) => text).join(" and ") || "the stylesheet rule"

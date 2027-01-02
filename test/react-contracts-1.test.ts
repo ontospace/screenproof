@@ -343,9 +343,9 @@ describe("verifyBailoutContracts", () => {
   test("checks equivalence of safe integer record predicates with Z3 across three independent inputs", async () => {
     const ts = (await loadTypeScript())!
     const evalCmp = async (arrowSrc: string) => {
-      const sf = parseSourceFile(ts, "cmp.ts", `const cmp = ${arrowSrc}`)
-      const stmt = sf.statements[0]! as import("typescript").VariableStatement
-      const fn = stmt.declarationList.declarations[0]!.initializer! as import("typescript").ArrowFunction
+      const sf = await parseSourceFile(ts, "cmp.ts", `const cmp = ${arrowSrc}`)
+      const stmt = sf.statements[0]! as import("../src/lang/ts").VariableStatement
+      const fn = stmt.declarationList.declarations[0]!.initializer! as import("../src/lang/ts").ArrowFunction
       const laws = integerRecordEquivalence(ts, fn)
       if (!laws) throw new Error("Expected a supported integer relation")
       const result = compileObligation(laws)

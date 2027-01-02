@@ -1,12 +1,13 @@
-import type { Node } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import type { Node } from "../../../lang/ts"
 import { advanceTurn } from "./lifecycle"
 import { intrinsic, isKind, noProperties, num, step, unknown, widen, type Engine, type Frame, type Ref, type State, type Steps, type Value } from "./model"
 import { toNumber } from "./operators"
 
-export const newPromise = (e: Engine, s: State, f: Frame, executor: Value, site: Node): Steps => {
+export const newPromise = async (e: Engine, s: State, f: Frame, executor: Value, site: Node): Promise<Steps> => {
   if (!isKind(executor, "function") && !isKind(executor, "intrinsic")) return step(s, { kind: "exception", value: "TypeError: Promise executor is noncallable" })
   const ref = e.model.alloc(s, { kind: "promise", properties: noProperties, pending: true })
-  return e.invoke(executor, [intrinsic("settle.resolve", ref), intrinsic("settle.reject", ref)], undefined, s, { ...f, awaited: false }, site).map(({ state, value }) => {
+  return (await e.invoke(executor, [intrinsic("settle.resolve", ref), intrinsic("settle.reject", ref)], undefined, s, { ...f, awaited: false }, site)).map(({ state, value }) => {
     if (isKind(value, "exception")) settlePromise(e, state, ref, value.value, true)
     return { state, value: ref }
   })
@@ -53,7 +54,7 @@ export const enqueue = (e: Engine, s: State, name: string, args: readonly Value[
 }
 
 const microstep = (s: State): State => ({ ...s, trace: [...s.trace, "resume in microtask checkpoint"] })
-const runJobs = (e: Engine, s: State, f: Frame, ref: Ref | undefined, result: Value, barrier: number | undefined, count = 0): Steps => {
+const runJobs = async (e: Engine, s: State, f: Frame, ref: Ref | undefined, result: Value, barrier: number | undefined, count = 0): Promise<Steps> => {
   if (count >= 32) return step(widen(s, "Awaiting the value exceeded 32 local host jobs."), unknown("Job exploration incomplete."))
   const promise = ref === undefined ? undefined : s.heap.get(ref.id)
   // Already queued microtasks run before the await continuation. If the
@@ -69,18 +70,18 @@ const runJobs = (e: Engine, s: State, f: Frame, ref: Ref | undefined, result: Va
   const prepared = job.microtask ? { ...s, trace: [...s.trace, `run microtask ${job.order}`] } : { ...advanceTurn(s), clock: Math.max(s.clock, job.due) }
   const index = prepared.jobs.indexOf(job)
   if (index >= 0) prepared.jobs.splice(index, 1)
-  return e.invoke(job.callback, job.args, undefined, prepared, { ...f, awaited: false }, job.site).flatMap(({ state, value }) => {
+  return await flatMapAsync(await e.invoke(job.callback, job.args, undefined, prepared, { ...f, awaited: false }, job.site), async ({ state, value }) => {
     const next = isKind(value, "exception") ? widen(state, "A queued job threw through the host.") : state
-    return runJobs(e, next, f, ref, result, continuation, count + 1)
+    return await runJobs(e, next, f, ref, result, continuation, count + 1)
   })
 }
 
-export const awaitProjected = (e: Engine, v: Value, s: State, f: Frame): Steps => {
+export const awaitProjected = async (e: Engine, v: Value, s: State, f: Frame): Promise<Steps> => {
   if (isKind(v, "ref")) {
     const object = s.heap.get(v.id)
-    if (object?.kind === "promise") return runJobs(e, s, f, v, undefined, object.pending ? undefined : e.model.id())
+    if (object?.kind === "promise") return await runJobs(e, s, f, v, undefined, object.pending ? undefined : e.model.id())
     if (object?.properties.has("then")) return step(widen(s, "Awaiting a user-defined thenable can run unmodeled effects."), unknown("Thenable result is unresolved."))
   }
   if (isKind(v, "unknown")) return step(widen(s, "Awaiting an unresolved value can run external effects."), v)
-  return runJobs(e, s, f, undefined, v, e.model.id())
+  return await runJobs(e, s, f, undefined, v, e.model.id())
 }

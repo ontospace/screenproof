@@ -271,6 +271,7 @@ export interface IrFunction {
   /** Generated integer result, including recursive index searches. */
   readonly integerResult?: true
   readonly isMethod: boolean
+  readonly isLemma?: boolean
   /** The emitted function body is an exact scalar specification. Dafny must
    * independently verify the imperative implementation against that body. */
   readonly byMethod?: true
@@ -289,6 +290,8 @@ export interface IrFunction {
   readonly hasContracts: boolean
   readonly explicitReal?: boolean
   readonly hasReferenceModel?: boolean
+  /** An input or result of a JavaScript function that needs a JSDoc type. */
+  readonly missingType?: string
   /** Original calls replaced by their source frames. Contracts on these callees remain separate proof obligations. */
   readonly expandedCalls?: readonly string[]
   /** The source parameter list needs JavaScript binding semantics beyond positional assignment. */

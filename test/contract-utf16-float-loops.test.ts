@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
@@ -5,10 +6,10 @@ import { probeFloat64Contracts } from "../src/verify/ts-dafny/fp-probe"
 import { checkDafnyVacuity } from "../src/verify/vacuity-dafny"
 
 const ts = (await loadTypeScript())!
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath: "src/indices.ts", ts, resolveImports: false, backend: "native", timeoutMs: 18_000 })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath: "src/indices.ts", ts, resolveImports: false, backend: "native", timeoutMs: 18_000 })
 
 const probe = async (text: string) => {
-  const module = lowerTsModule(ts, ts.createSourceFile("position.ts", text, ts.ScriptTarget.ESNext, true))
+  const module = await lowerTsModule(ts, await parseSource("position.ts", text))
   const [result] = await probeFloat64Contracts(
     module.functions.filter((f) => f.hasContracts),
     { module, timeoutMs: 10_000 }

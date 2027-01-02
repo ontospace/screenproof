@@ -1,5 +1,7 @@
+import { mapAsync } from "../src/lang/ts/async"
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { rootId, verifyNativeBatches } from "../src/verify/ts-dafny/native-batch"
 import { createOrderCompiler } from "../src/verify/ts-dafny/order-module"
@@ -24,17 +26,17 @@ export function set(s:S):S {
   return t
 }`
 
-const model = () => {
-  const mod = lowerTsModule(ts, ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true))
+const model = async () => {
+  const mod = await lowerTsModule(ts, await parseSource(filePath, source))
   const compiler = createOrderCompiler(mod, false, false, true)
-  const roots = mod.functions.map((fn) => compiler.lower(fn)!)
+  const roots = await mapAsync(mod.functions, async (fn) => (await compiler.lower(fn))!)
   expect(roots.map((fn) => fn.name)).toEqual(["caller", "independent", "set"])
   expect(roots[0]!.expandedCalls).toContain(roots[2]!.dafnyName)
   return { mod: compiler.compiledModule(), roots }
 }
 
 it("certifies a forward dependency once and checks every expanded body at its actual arguments", async () => {
-  const { mod, roots } = model()
+  const { mod, roots } = await model()
   const checks = await verifyScheduled(mod, roots, opts, verifyNativeBatches)
   expect(checks.map((b) => b.status)).toEqual(["verified", "verified"])
   expect(checks[0]!.verifiedRootIds).toContain(rootId(roots[2]!))
@@ -57,7 +59,7 @@ it("certifies a forward dependency once and checks every expanded body at its ac
 })
 
 it("keeps all callees when a previous stage has no complete certificate", async () => {
-  const { mod, roots } = model()
+  const { mod, roots } = await model()
   const checked = await verifyScheduled(mod, roots, opts, async (part, active, options) => {
     const batches = await verifyNativeBatches(part, active, options)
     return active.length === 1

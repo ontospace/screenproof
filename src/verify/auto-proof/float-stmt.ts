@@ -1,3 +1,4 @@
+import { flatMapAsync, mapAsync } from "../../lang/ts/async"
 import { uninitialized } from "./float-ambient"
 import { observe } from "./float-demand"
 // Lower statements to explicit normal, loop, return, and exceptional completion paths.
@@ -12,13 +13,13 @@ import { constOf, FALSE, knownGuard, not, type Term } from "./float-terms"
 import type { AutoProofRuleId } from "./types"
 
 export type LoopNode =
-  | import("typescript").ForStatement
-  | import("typescript").WhileStatement
-  | import("typescript").DoStatement
-  | import("typescript").ForOfStatement
-  | import("typescript").ForInStatement
+  | import("../../lang/ts").ForStatement
+  | import("../../lang/ts").WhileStatement
+  | import("../../lang/ts").DoStatement
+  | import("../../lang/ts").ForOfStatement
+  | import("../../lang/ts").ForInStatement
 export interface StatementHost extends ExprHost {
-  readonly loop: (node: LoopNode, state: FlowState, frame?: Frame, label?: string) => readonly Flow[]
+  readonly loop: (node: LoopNode, state: FlowState, frame?: Frame, label?: string) => Promise<readonly Flow[]>
 }
 
 export const normal = (state: FlowState): Flow => ({ state, completion: "next" })
@@ -60,19 +61,19 @@ const summarizeMissing = (host: ExprHost, n: TsNode, s: FlowState, reason: strin
 }
 export { summarizeMissing }
 
-export const hoistFunctions = (host: ExprHost, statements: readonly TsStatement[], state: FlowState): void => {
+export const hoistFunctions = async (host: ExprHost, statements: readonly TsStatement[], state: FlowState): Promise<void> => {
   const { model: m } = host
   const { ts } = m
   for (const n of statements) {
     if (ts.isFunctionDeclaration(n) && n.body !== undefined && n.name !== undefined) {
-      const key = symbolCell(m, n.name)
+      const key = await symbolCell(m, n.name)
       if (key !== undefined) state.cells.set(key, value({ kind: "fn", fn: n }))
     }
   }
 }
 
-export const runStatements = (host: StatementHost, block: readonly TsStatement[], starting: FlowState, frame?: Frame): Flow[] => {
-  hoistFunctions(host, block, starting)
+export const runStatements = async (host: StatementHost, block: readonly TsStatement[], starting: FlowState, frame?: Frame): Promise<Flow[]> => {
+  await hoistFunctions(host, block, starting)
   let paths: Flow[] = [normal(starting)]
   for (const [i, n] of block.entries()) {
     const next = paths.filter((p) => p.completion === "next")
@@ -105,31 +106,40 @@ export const runStatements = (host: StatementHost, block: readonly TsStatement[]
     }
     // Keep small loop backedge partitions separate. Ranking functions can
     // use different linear constraints on either side of the branch.
-    const successors = next.flatMap((p) => runStatement(host, n, p.state, frame))
+    const successors = await flatMapAsync(next, async (p) => await runStatement(host, n, p.state, frame))
     const out = successors.length > 3 ? joinPaths(successors) : successors
     paths = compress(host.model, [...complete, ...out])
   }
   return paths
 }
 
-export const runDeclarations = (host: StatementHost, statements: readonly import("typescript").VariableDeclaration[], state: FlowState, frame?: Frame): Flow[] => {
+export const runDeclarations = async (
+  host: StatementHost,
+  statements: readonly import("../../lang/ts").VariableDeclaration[],
+  state: FlowState,
+  frame?: Frame
+): Promise<Flow[]> => {
   let paths: Flow[] = [normal(state)]
   for (const n of statements) {
-    paths = paths.flatMap((p) => {
+    paths = await flatMapAsync(paths, async (p) => {
       if (p.completion !== "next") return [p]
-      const initial =
-        n.initializer === undefined ? [{ state: p.state, value: uninitialized(host.model, p.state, n), thrown: false }] : evaluate(host, n.initializer, p.state, frame)
-      return initial.flatMap((out): Flow[] => {
+      const initial: readonly (Awaited<ReturnType<typeof evaluate>>[number] | { state: FlowState; value: NonNullable<Flow["value"]>; thrown: false })[] =
+        n.initializer === undefined
+          ? [{ state: p.state, value: await uninitialized(host.model, p.state, n), thrown: false as const }]
+          : await evaluate(host, n.initializer, p.state, frame)
+      return await flatMapAsync(initial, async (out): Promise<Flow[]> => {
         if (out.thrown) return [{ state: out.state, completion: "throw", value: out.value }]
-        return bindPattern(host, out.state, n.name, out.value, frame).map((v): Flow => (v.thrown ? { state: v.state, completion: "throw", value: v.value } : normal(v.state)))
+        return (await bindPattern(host, out.state, n.name, out.value, frame)).map((v): Flow =>
+          v.thrown ? { state: v.state, completion: "throw", value: v.value } : normal(v.state)
+        )
       })
     })
   }
   return paths
 }
 
-const branchStmt = (host: StatementHost, stmt: import("typescript").IfStatement, s: FlowState, frame?: Frame): Flow[] =>
-  evaluate(host, stmt.expression, s, frame).flatMap((r): Flow[] => {
+const branchStmt = async (host: StatementHost, stmt: import("../../lang/ts").IfStatement, s: FlowState, frame?: Frame): Promise<Flow[]> =>
+  await flatMapAsync(await evaluate(host, stmt.expression, s, frame), async (r): Promise<Flow[]> => {
     if (r.thrown) return [{ state: r.state, completion: "throw", value: r.value }]
     const guard = truthOf(observe(r.value))
     const m = host.model
@@ -151,27 +161,27 @@ const branchStmt = (host: StatementHost, stmt: import("typescript").IfStatement,
     check(stmt.expression, guard, "then")
     if (stmt.elseStatement !== undefined) check(stmt.elseStatement, not(guard), "else")
     const cond = knownGuard(r.state.facts, guard)
-    const yes = cond !== false ? runStatement(host, stmt.thenStatement, cond === true ? r.state : fork(r.state, guard), frame) : []
+    const yes = cond !== false ? await runStatement(host, stmt.thenStatement, cond === true ? r.state : fork(r.state, guard), frame) : []
     const no =
       cond !== true
         ? stmt.elseStatement !== undefined
-          ? runStatement(host, stmt.elseStatement, cond === false ? r.state : fork(r.state, not(guard)), frame)
+          ? await runStatement(host, stmt.elseStatement, cond === false ? r.state : fork(r.state, not(guard)), frame)
           : [normal(cond === false ? r.state : fork(r.state, not(guard)))]
         : []
     return [...yes, ...no]
   })
 
-const switchStmt = (host: StatementHost, stmt: import("typescript").SwitchStatement, s: FlowState, frame?: Frame): Flow[] => {
+const switchStmt = async (host: StatementHost, stmt: import("../../lang/ts").SwitchStatement, s: FlowState, frame?: Frame): Promise<Flow[]> => {
   const m = host.model
   const { ts } = m
-  const runClause = (i: number, st: FlowState): Flow[] => {
+  const runClause = async (i: number, st: FlowState): Promise<Flow[]> => {
     let paths: Flow[] = [normal(st)]
     for (const clause of stmt.caseBlock.clauses.slice(i)) {
-      paths = paths.flatMap((p) => (p.completion === "next" ? runStatements(host, clause.statements, p.state, frame) : [p]))
+      paths = await flatMapAsync(paths, async (p) => (p.completion === "next" ? await runStatements(host, clause.statements, p.state, frame) : [p]))
     }
     return paths.map((p) => (p.completion === "break" && p.label === undefined ? normal(p.state) : p))
   }
-  return evaluate(host, stmt.expression, s, frame).flatMap((entered): Flow[] => {
+  return await flatMapAsync(await evaluate(host, stmt.expression, s, frame), async (entered): Promise<Flow[]> => {
     if (entered.thrown) return [{ state: entered.state, completion: "throw", value: entered.value }]
     let rest = [entered.state]
     const out: Flow[] = []
@@ -181,49 +191,51 @@ const switchStmt = (host: StatementHost, stmt: import("typescript").SwitchStatem
         fallback = i
         continue
       }
-      rest = rest.flatMap((st) =>
-        evaluate(host, clause.expression, st, frame).flatMap((pattern) => {
-          if (pattern.thrown) {
-            out.push({ state: pattern.state, completion: "throw", value: pattern.value })
-            return []
-          }
-          const eq = equalValues(entered.value, pattern.value) ?? m.fresh("switch discriminant comparison", "Bool", false)
-          if (constOf(eq) !== false) out.push(...runClause(i, fork(pattern.state, eq)))
-          return constOf(eq) !== true ? [fork(pattern.state, not(eq))] : []
-        })
+      rest = await flatMapAsync(
+        rest,
+        async (st) =>
+          await flatMapAsync(await evaluate(host, clause.expression, st, frame), async (pattern) => {
+            if (pattern.thrown) {
+              out.push({ state: pattern.state, completion: "throw", value: pattern.value })
+              return []
+            }
+            const eq = equalValues(entered.value, pattern.value) ?? m.fresh("switch discriminant comparison", "Bool", false)
+            if (constOf(eq) !== false) out.push(...(await runClause(i, fork(pattern.state, eq))))
+            return constOf(eq) !== true ? [fork(pattern.state, not(eq))] : []
+          })
       )
     }
-    return [...out, ...rest.flatMap((st) => (fallback !== undefined ? runClause(fallback, st) : [normal(st)]))]
+    return [...out, ...(await flatMapAsync(rest, async (st) => (fallback !== undefined ? await runClause(fallback, st) : [normal(st)])))]
   })
 }
 
-const tryStmt = (host: StatementHost, stmt: import("typescript").TryStatement, state: FlowState, frame?: Frame): Flow[] => {
+const tryStmt = async (host: StatementHost, stmt: import("../../lang/ts").TryStatement, state: FlowState, frame?: Frame): Promise<Flow[]> => {
   const s = cloneFlow(state)
   s.catchDepth++
-  const attempted = runStatement(host, stmt.tryBlock, s, frame)
-  const caught = attempted.flatMap((a) => {
+  const attempted = await runStatement(host, stmt.tryBlock, s, frame)
+  const caught = await flatMapAsync(attempted, async (a) => {
     a.state.catchDepth--
     if (a.completion !== "throw" || stmt.catchClause === undefined) return [a]
     const decl = stmt.catchClause.variableDeclaration
     const block = stmt.catchClause.block
-    if (!decl) return runStatement(host, block, a.state, frame)
-    return bindPattern(host, a.state, decl.name, a.value ?? OBJECT, frame).flatMap((v): Flow[] =>
-      v.thrown ? [{ state: v.state, completion: "throw", value: v.value }] : runStatement(host, block, v.state, frame)
+    if (!decl) return await runStatement(host, block, a.state, frame)
+    return await flatMapAsync(await bindPattern(host, a.state, decl.name, a.value ?? OBJECT, frame), async (v): Promise<Flow[]> =>
+      v.thrown ? [{ state: v.state, completion: "throw", value: v.value }] : await runStatement(host, block, v.state, frame)
     )
   })
   return stmt.finallyBlock === undefined
     ? caught
-    : caught.flatMap((p) => runStatement(host, stmt.finallyBlock!, p.state, frame).map((f) => (f.completion === "next" ? { ...p, state: f.state } : f)))
+    : await flatMapAsync(caught, async (p) => (await runStatement(host, stmt.finallyBlock!, p.state, frame)).map((f) => (f.completion === "next" ? { ...p, state: f.state } : f)))
 }
 
-export const runStatement = (host: StatementHost, stmt: TsStatement, state: FlowState, frame?: Frame, label?: string): Flow[] => {
+export const runStatement = async (host: StatementHost, stmt: TsStatement, state: FlowState, frame?: Frame, label?: string): Promise<Flow[]> => {
   const { model: m } = host
   const { ts } = m
   if (isDeclaration(host, stmt)) return [normal(state)]
-  if (ts.isBlock(stmt)) return runStatements(host, stmt.statements, state, frame)
-  if (ts.isVariableStatement(stmt)) return runDeclarations(host, stmt.declarationList.declarations, state, frame)
+  if (ts.isBlock(stmt)) return await runStatements(host, stmt.statements, state, frame)
+  if (ts.isVariableStatement(stmt)) return await runDeclarations(host, stmt.declarationList.declarations, state, frame)
   if (ts.isExpressionStatement(stmt)) {
-    return evaluate(host, stmt.expression, state, frame).map((p) => (p.thrown ? { state: p.state, completion: "throw", value: p.value } : normal(p.state)))
+    return (await evaluate(host, stmt.expression, state, frame)).map((p) => (p.thrown ? { state: p.state, completion: "throw", value: p.value } : normal(p.state)))
   }
   if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) {
     if (stmt.expression === undefined) return [{ state, completion: ts.isThrowStatement(stmt) ? "throw" : "return", value: UNDEF }]
@@ -245,35 +257,35 @@ export const runStatement = (host: StatementHost, stmt: TsStatement, state: Flow
         frame
       )
     }
-    return evaluate(host, stmt.expression, state, frame).map((p) => ({
+    return (await evaluate(host, stmt.expression, state, frame)).map((p) => ({
       state: p.state,
       completion: p.thrown || ts.isThrowStatement(stmt) ? "throw" : "return",
       value: p.value,
     }))
   }
-  if (ts.isIfStatement(stmt)) return branchStmt(host, stmt, state, frame)
-  if (ts.isSwitchStatement(stmt)) return switchStmt(host, stmt, state, frame)
-  if (ts.isTryStatement(stmt)) return tryStmt(host, stmt, state, frame)
+  if (ts.isIfStatement(stmt)) return await branchStmt(host, stmt, state, frame)
+  if (ts.isSwitchStatement(stmt)) return await switchStmt(host, stmt, state, frame)
+  if (ts.isTryStatement(stmt)) return await tryStmt(host, stmt, state, frame)
   if (ts.isForStatement(stmt) || ts.isWhileStatement(stmt) || ts.isDoStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
-    return [...host.loop(stmt, state, frame, label)]
+    return [...(await host.loop(stmt, state, frame, label))]
   }
   if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) {
     return [{ state, completion: ts.isBreakStatement(stmt) ? "break" : "continue", ...(stmt.label !== undefined ? { label: stmt.label.text } : {}) }]
   }
   if (ts.isLabeledStatement(stmt)) {
-    return runStatement(host, stmt.statement, state, frame, stmt.label.text).map((f) => (f.completion === "break" && f.label === stmt.label.text ? normal(f.state) : f))
+    return (await runStatement(host, stmt.statement, state, frame, stmt.label.text)).map((f) => (f.completion === "break" && f.label === stmt.label.text ? normal(f.state) : f))
   }
   if (ts.isClassDeclaration(stmt)) {
     if (hasClassModifier(m, stmt, ts.ModifierFlags.Ambient)) return [normal(state)]
-    return defineClass(host, stmt, state, frame).map((p) => {
+    return await mapAsync(await defineClass(host, stmt, state, frame), async (p) => {
       if (p.thrown) return { state: p.state, completion: "throw", value: p.value }
-      const key = classCell(m, stmt)
+      const key = await classCell(m, stmt)
       if (key !== undefined) p.state.cells.set(key, p.value)
       return normal(p.state)
     })
   }
   if (ts.isExportAssignment(stmt)) {
-    return evaluate(host, stmt.expression, state, frame).map((p) => {
+    return (await evaluate(host, stmt.expression, state, frame)).map((p) => {
       if (p.thrown) return { state: p.state, completion: "throw", value: p.value }
       p.state.cells.set(moduleDefaultCell(stmt), p.value)
       return normal(p.state)

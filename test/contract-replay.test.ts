@@ -1,33 +1,36 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { isSortedAsc } from "../src/predicates"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { memberMeta, translateCounterexamples } from "../src/verify/ts-dafny/contract-findings"
 import { createReplay } from "../src/verify/ts-dafny/replay-machine"
 
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath: "input.ts", timeoutMs: 15_000, resolveImports: false })
-const lower = (source: string) => lowerTsModule(ts, ts.createSourceFile("input.ts", source, ts.ScriptTarget.ESNext, true))
-const stale = (source: string) => {
-  const mod = lower(source)
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath: "input.ts", timeoutMs: 15_000, resolveImports: false })
+const lower = async (source: string) => await lowerTsModule(ts, await parseSource("input.ts", source))
+const stale = async (source: string) => {
+  const mod = await lower(source)
   const fn = mod.functions[0]!
-  return translateCounterexamples(
-    [
-      {
-        name: fn.dafnyName,
-        kind: "method",
-        outcome: "Errors",
-        failures: ["a postcondition could not be proved on this return path"],
-        counterexample: "v_7__1 = 17\nres_2__1 = false",
-      },
-    ],
-    new Map([[fn.dafnyName, memberMeta(fn)]]),
-    mod
+  return (
+    await translateCounterexamples(
+      [
+        {
+          name: fn.dafnyName,
+          kind: "method",
+          outcome: "Errors",
+          failures: ["a postcondition could not be proved on this return path"],
+          counterexample: "v_7__1 = 17\nres_2__1 = false",
+        },
+      ],
+      new Map([[fn.dafnyName, memberMeta(fn)]]),
+      mod
+    )
   )[0]!
 }
 
 describe("replay of failed Bayleaf obligations", () => {
-  it("does not treat a stale solver assignment as a source counterexample", () => {
-    const c = stale(String.raw`
+  it("does not treat a stale solver assignment as a source counterexample", async () => {
+    const c = await stale(String.raw`
       //@ requires text === "a"
       //@ ensures \result
       function eachX(text:string):boolean { return text.length > 0 }
@@ -103,7 +106,7 @@ describe("replay of failed Bayleaf obligations", () => {
        return a.live
      }
     `
-    const mod = lower(source)
+    const mod = await lower(source)
     const fn = mod.sourceFunctions!.get("enable")!
     expect(createReplay(mod).attempt(fn, [{ live: false }])).toMatchObject({ kind: "postcondition", index: 2, value: true })
     const result = await verify(source)
@@ -111,8 +114,8 @@ describe("replay of failed Bayleaf obligations", () => {
     expect(result.counterexamples[0]?.message).toContain("a.live === old(a.live)")
     expect(result.counterexamples[0]?.bindings).toBe('a = {"live": false}, result = true')
   })
-  it("prints the shared reference when the two inputs must alias", () => {
-    const result = stale(String.raw`
+  it("prints the shared reference when the two inputs must alias", async () => {
+    const result = await stale(String.raw`
      interface Cell { live:boolean }
      //@ requires a === b && !a.live
      //@ ensures !b.live
@@ -122,8 +125,8 @@ describe("replay of failed Bayleaf obligations", () => {
     expect(result.bindings).toBe('a = {"live": false}, b = a, result = true')
   })
 
-  it("distinguishes signed zero when detecting reachable cycles", () => {
-    const mod = lower(String.raw`
+  it("distinguishes signed zero when detecting reachable cycles", async () => {
+    const mod = await lower(String.raw`
       //@ ensures \result
       function oscillate(x:number):boolean {
         while (x===0) { x = -x }
@@ -134,8 +137,8 @@ describe("replay of failed Bayleaf obligations", () => {
     expect(createReplay(mod).attempt(fn, [0], false, true)).toMatchObject({ kind: "cycle", previousIteration: 0, iteration: 2 })
     expect(createReplay(mod).attempt(fn, [1], false, true)).toBeUndefined()
   })
-  it("translates genuine failed helper requirements only after entry is feasible", () => {
-    const mod = lower(String.raw`
+  it("translates genuine failed helper requirements only after entry is feasible", async () => {
+    const mod = await lower(String.raw`
       //@ requires ok
       function inner(ok:boolean):boolean { return true }
       //@ requires flag

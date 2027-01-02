@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node } from "typescript"
+import type { FunctionLikeDeclaration, Node } from "../../../lang/ts"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
 import {
   ALS,
@@ -195,12 +195,12 @@ export class Runtime {
     const { file, line, column } = this.site(node)
     throw new Opaque(`${file}:${line}:${column} ${reason}`)
   }
-  sourceBinding(node: Node): string {
+  async sourceBinding(node: Node): Promise<string> {
     // Keep import aliases as local cells, even when TypeScript resolves their
     // terminal declaration to a symbol shared with another module.
-    const symbol = this.program.checker.getSymbolAtLocation(node)
+    const symbol = await this.program.checker.getSymbolAtLocation(node)
     const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
-    return declaration === undefined ? (this.program.symbolId(node) ?? "global:" + node.getText()) : `${keyOf(declaration)}:${symbol?.name ?? node.getText()}`
+    return declaration === undefined ? ((await this.program.symbolId(node)) ?? "global:" + node.getText()) : `${keyOf(declaration)}:${symbol?.name ?? node.getText()}`
   }
   capture(callableValue: Callable): Stores {
     if (callableValue.kind === "queued") return callableValue.context
@@ -249,6 +249,6 @@ export class Runtime {
 
 export interface Interpreter {
   readonly runtime: Runtime
-  expr(node: import("typescript").Expression, env: Environment): Code<Value>
+  expr(node: import("../../../lang/ts").Expression, env: Environment): Code<Value>
   invoke(fn: Callable, args: readonly Value[], receiver: Value, source: Node): Code<Value>
 }

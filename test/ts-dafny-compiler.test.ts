@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
@@ -42,7 +43,7 @@ describe("ts-dafny contract parser", () => {
       export const ignored = (x: number): number => x
       //@ ghost var g: int := 0
     `
-    const res = parseContractLines(ts, code, "sample.ts")
+    const res = await parseContractLines(ts, code, "sample.ts")
     const kinds = res.directives.map((d) => d.kind)
     expect(kinds).toContain("option")
     expect(kinds).toContain("backend")
@@ -67,7 +68,7 @@ describe("ts-dafny contract parser", () => {
         return x
       }
     `
-    const res = parseContractLines(ts, code, "assume.ts")
+    const res = await parseContractLines(ts, code, "assume.ts")
     const assumeFindings = res.findings.filter((f) => f.ruleId === "ts/contract-assume-forbidden")
     expect(assumeFindings).toHaveLength(2)
     expect(assumeFindings.every((f) => f.severity === "error")).toBe(true)
@@ -83,8 +84,8 @@ describe("ts-dafny contract parser", () => {
       //@ unknown-directive foo
       export const value = 42
     `
-    const sf = ts.createSourceFile("unread.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-    const mod = lowerTsModule(ts, sf)
+    const sf = await parseSource("unread.ts", code)
+    const mod = await lowerTsModule(ts, sf)
     const unread = mod.findings.filter((f) => f.ruleId === "ts/contract-unread-annotation")
     expect(unread.length).toBeGreaterThanOrEqual(2)
   })
@@ -104,9 +105,9 @@ describe("ts-dafny lowering and emission", () => {
         return m
       }
     `
-    const sf = ts.createSourceFile("types.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-    const mod = lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod)
+    const sf = await parseSource("types.ts", code)
+    const mod = await lowerTsModule(ts, sf)
+    const emitted = await emitTsModuleDafny(mod)
     expect(emitted.dfySource).toContain("datatype Point = Point(x: int, y: Option<int>, spOwn_y: bool)")
     expect(emitted.dfySource).toContain("datatype Msg = Msg_Inc(n: int) | Msg_Reset")
     expect(emitted.dfySource).toContain("MathMin(a, b)")
@@ -139,9 +140,9 @@ describe("ts-dafny lowering and emission", () => {
         }
       }
     `
-    const sf = ts.createSourceFile("stmts.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-    const mod = lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod)
+    const sf = await parseSource("stmts.ts", code)
+    const mod = await lowerTsModule(ts, sf)
+    const emitted = await emitTsModuleDafny(mod)
     expect(emitted.dfySource).toContain(".Some?")
     expect(emitted.dfySource).toContain("while (")
     expect(emitted.dfySource).toContain("invariant (acc >= 0)")
@@ -271,7 +272,7 @@ describe("ts-dafny real Bayleaf verification", () => {
         return n + 1
       }
     `
-    const mutants = generateContractMutants(ts, code, "mut.ts", 6)
+    const mutants = await generateContractMutants(ts, code, "mut.ts", 6)
     expect(mutants.length).toBeGreaterThanOrEqual(2)
     if (HAS_NATIVE_BAYLEAF) {
       const report = await checkContractMutations(code, { filePath: "mut.ts", maxMutants: 4, timeoutMs: 15_000 })

@@ -1,18 +1,18 @@
 import { parseSmtIntModel } from "../../verify/deep/concurrency/interleaving-z3"
+import { readSmtModel, smtString } from "../../verify/smt-output"
 import type { RaceBool } from "../prisma/race-terms"
 import type { EventKey, HookModel } from "./webhook-model"
 import { hookChoice, HOOK_WORKERS, hookRank, hookIsWrite, mentionsMarker, type HookQuery } from "./webhook-schedule"
 
 type Worker = (typeof HOOK_WORKERS)[number]
 
-const stringModel = (raw: string): ReadonlyMap<string, string> => {
-  const output = new Map<string, string>()
-  for (const match of raw.matchAll(/\(define-fun\s+(\w+)\s*\(\)\s+String\s+"((?:[^"]|"")*)"\s*\)/g)) {
-    const text = match[2]!.replaceAll('""', '"').replace(/\\u\{([a-f0-9]+)\}/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    output.set(match[1]!, text)
-  }
-  return output
-}
+const stringModel = (raw: string): ReadonlyMap<string, string> =>
+  new Map(
+    [...(readSmtModel(raw) ?? [])].flatMap(([name, { value }]): readonly (readonly [string, string])[] => {
+      const text = smtString(value)
+      return text === undefined ? [] : [[name, text]]
+    })
+  )
 
 export const replayHook = (model: HookModel, query: HookQuery, raw: string | undefined): string | undefined => {
   if (raw === undefined) return undefined

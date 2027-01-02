@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const check = (source: string) => verifyTsModuleWithBayleaf(source, { filePath: "numbers.ts", resolveImports: false, timeoutMs: 15_000 })
+const check = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath: "numbers.ts", resolveImports: false, timeoutMs: 15_000 })
 
 describe("native numeric domain preservation", () => {
   it("rounds integral operations at the precision boundary even in the order model", async () => {

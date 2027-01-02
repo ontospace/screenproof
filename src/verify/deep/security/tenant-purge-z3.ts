@@ -1,5 +1,5 @@
 // Z3 QF_LIA evaluation, inconclusive handling, and receipt helpers for CFG-lowered tenant-purge verifier.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import type { SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -274,7 +274,7 @@ export const collectHookSetters = (ts: typeof tsModule, sf: tsModule.SourceFile)
       HOOK_SETTER_CALLEES.has(n.initializer.expression.getText(sf))
     ) {
       const s = n.name.elements[1]
-      if (s !== undefined && ts.isBindingElement(s) && ts.isIdentifier(s.name)) out.add(s.name.text)
+      if (s !== undefined && ts.isBindingElement(s) && ts.isIdentifier(s.name!)) out.add(s.name!.text)
     }
     ts.forEachChild(n, walk)
   }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "mixed.ts", timeoutMs: 15_000, resolveImports: false })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "mixed.ts", timeoutMs: 15_000, resolveImports: false })
 
 describe("per-contract dependency closure", () => {
   it("retains the proved sibling without certifying the file when type resolution fails", async () => {

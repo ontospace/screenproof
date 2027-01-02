@@ -6,14 +6,14 @@ import { verifyEditLens, verifyMutationCommutativity } from "../src/check/lenses
 import { computeCanonicalArgsDigest, verifyAgentTrace } from "../src/check/agent"
 
 describe("P29 reactive signal graph checker", () => {
-  test("detects diamond glitch witness under push-naive scheduler", () => {
-    const report = verifySignalGraph({
+  test("detects diamond glitch witness under push-naive scheduler", async () => {
+    const report = await verifySignalGraph({
       scheduler: "push-naive",
       nodes: [
         { id: "x", kind: "source", initialValue: 1 },
-        { id: "a", kind: "computed", deps: ["x"], compute: (v) => Number(v.x) * 2 },
-        { id: "b", kind: "computed", deps: ["x"], compute: (v) => Number(v.x) + 1 },
-        { id: "sum", kind: "computed", deps: ["a", "b"], compute: (v) => Number(v.a) + Number(v.b) },
+        { id: "a", kind: "computed", deps: ["x"], compute: async (v) => Number(v.x) * 2 },
+        { id: "b", kind: "computed", deps: ["x"], compute: async (v) => Number(v.x) + 1 },
+        { id: "sum", kind: "computed", deps: ["a", "b"], compute: async (v) => Number(v.a) + Number(v.b) },
       ],
       updates: [{ name: "setX", batched: true, writes: [{ signalId: "x", value: 2 }] }],
     })
@@ -24,8 +24,8 @@ describe("P29 reactive signal graph checker", () => {
     expect(codes).toContain("diamond-glitch-witness")
   })
 
-  test("detects static & dynamic cycles and unbatched cross-invariant violation", () => {
-    const cyc = verifySignalGraph({
+  test("detects static & dynamic cycles and unbatched cross-invariant violation", async () => {
+    const cyc = await verifySignalGraph({
       scheduler: "push-pull-epoch",
       nodes: [
         { id: "a", kind: "computed", deps: ["b"] },
@@ -38,7 +38,7 @@ describe("P29 reactive signal graph checker", () => {
     expect(cyc.findings.map((f) => f.code)).toContain("signal-cycle")
     expect(cyc.findings.map((f) => f.code)).toContain("dynamic-signal-cycle")
 
-    const unbatched = verifySignalGraph({
+    const unbatched = await verifySignalGraph({
       scheduler: "push-pull-epoch",
       nodes: [
         { id: "min", kind: "source", initialValue: 0 },

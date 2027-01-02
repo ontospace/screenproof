@@ -2,17 +2,17 @@ import { expect, test } from "bun:test"
 import { runAutoProofs } from "../src/verify/auto-proof"
 import { lowerProgram } from "../src/verify/auto-proof/float-program"
 import { createDataflowProgram } from "../src/verify/ts-dataflow"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 
 const path = "src/input.ts"
 const rule = "ts/div-by-zero"
-const lower = (code: string) => {
-  const p = createDataflowProgram(ts, [{ code, path }])
+const lower = async (code: string) => {
+  const p = await createDataflowProgram(ts, [{ code, path }])
   const f = p.getSourceFile(path)!
-  return lowerProgram(p, [f], new Set([f]), { enabledRuleIds: new Set([rule]) }).model
+  return (await lowerProgram(p, [f], new Set([f]), { enabledRuleIds: new Set([rule]) })).model
 }
 
-test("a long chain of conjunctions joins the continuing edge before evaluating the next operand", () => {
+test("a long chain of conjunctions joins the continuing edge before evaluating the next operand", async () => {
   const pairs = Array.from({ length: 18 }, (_, i) => ["x" + i, "y" + i])
   const args = pairs
     .flat()
@@ -23,7 +23,7 @@ test("a long chain of conjunctions joins the continuing edge before evaluating t
   const ok = ${guard}
   return 3 / (ok ? 1 : 2)
  }`
-  const m = lower(code)
+  const m = await lower(code)
   expect(m.exhausted).toBe(false)
   expect(m.obligations.some((o) => o.code === rule)).toBe(true)
   expect(m.obligations.every((o) => !o.state.gaps.size)).toBe(true)

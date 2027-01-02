@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { type Csp, words } from "./csp"
 import { SANDBOX, seq, set, term, textTerm, type PolicySink } from "./model"
@@ -97,7 +97,6 @@ export const frameCheck = (sink: PolicySink, layers: Layers | undefined, options
   )
 }
 
-const separators = new Set([" ", "\t", "\r", "\n", "\f", "=", ","])
 const digit = (char: string | undefined): boolean => char !== undefined && char >= "0" && char <= "9"
 
 const booleanFeature = (value: string | undefined): boolean => {
@@ -113,21 +112,26 @@ const booleanFeature = (value: string | undefined): boolean => {
 
 export const openerFeatures = (input: string): { readonly noopener: boolean; readonly noreferrer: boolean } => {
   const features = new Map<string, string>()
-  let position = 0
-  while (position < input.length) {
-    while (position < input.length && separators.has(input[position]!)) position += 1
-    const from = position
-    while (position < input.length && !separators.has(input[position]!)) position += 1
-    const name = asciiLower(input.slice(from, position))
-    while (position < input.length && input[position] !== "=" && input[position] !== "," && separators.has(input[position]!)) position += 1
-    let value = ""
-    if (position < input.length && separators.has(input[position]!)) {
-      while (position < input.length && input[position] !== "," && separators.has(input[position]!)) position += 1
-      const valueFrom = position
-      while (position < input.length && !separators.has(input[position]!)) position += 1
-      value = asciiLower(input.slice(valueFrom, position))
+  for (const segment of input.split(",")) {
+    const parts = segment.split(/([ \t\r\n\f=]+)/)
+    let index = 0
+    while (index < parts.length) {
+      const rawName = parts[index] ?? ""
+      index += 1
+      if (rawName === "") {
+        index += 1
+        continue
+      }
+      const sep = parts[index] ?? ""
+      index += 1
+      const name = asciiLower(rawName)
+      let value = ""
+      if (sep.includes("=")) {
+        value = asciiLower(parts[index] ?? "")
+        index += 1
+      }
+      features.set(name, value)
     }
-    if (name !== "") features.set(name, value)
   }
   return { noopener: booleanFeature(features.get("noopener")), noreferrer: booleanFeature(features.get("noreferrer")) }
 }

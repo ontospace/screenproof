@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node } from "typescript"
+import type { FunctionLikeDeclaration, Node } from "../../../lang/ts"
 import type { CssSite } from "../../../extract/css/syntax"
 import { DomNode, Unsupported, type DomSite } from "./model"
 
@@ -38,7 +38,7 @@ export class Native {
   constructor(
     readonly op: string,
     readonly owner?: Value,
-    readonly invoke?: (args: readonly Value[], site: CssSite) => Value
+    readonly invoke?: (args: readonly Value[], site: CssSite) => Value | Promise<Value>
   ) {}
 }
 
@@ -74,7 +74,7 @@ export class DomEvent {
 export class PendingPromise {
   status: "pending" | "fulfilled" | "rejected" = "pending"
   value: Value
-  readonly handlers: ((promise: PendingPromise) => void)[] = []
+  readonly handlers: ((promise: PendingPromise) => Promise<unknown>)[] = []
   readonly eventTypes = new Set<string>()
   readonly dependencies = new Set<PendingPromise>()
   locked = false
@@ -113,6 +113,6 @@ export interface Reference {
 }
 
 export interface Context {
-  invoke(fn: Value, args: readonly Value[], site: CssSite, receiver?: DomNode): Value
+  invoke(fn: Value, args: readonly Value[], site: CssSite, receiver?: DomNode): Promise<Value>
   site(node: Node): DomSite
 }

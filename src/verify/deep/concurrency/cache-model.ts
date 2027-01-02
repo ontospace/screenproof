@@ -1,4 +1,4 @@
-import type { CallExpression, Node } from "typescript"
+import type { CallExpression, Node } from "../../../lang/ts"
 import { ModelLimit, type Actor, type Observation } from "./model-check"
 import { network } from "./network"
 import { runtime } from "./runtime"
@@ -103,7 +103,7 @@ export const cacheMutation = function (model: SourceModel, call: CallExpression,
       heap,
       {
         ...net,
-        *call(api, args, node, rt) {
+        async *call(api, args, node, rt) {
           switch (api.name) {
             case "query.useQueryClient":
               return new ApiValue("queryClient")
@@ -176,7 +176,7 @@ export const cacheMutation = function (model: SourceModel, call: CallExpression,
     actors.push({
       name: `Mutation #${index + 1} starts`,
       initiallyEnabled: () => index === 0 || firstStarted,
-      *run(): Eval<void> {
+      async *run(): Eval<void> {
         firstStarted ||= index === 0
         const lexical = ctx.ambientScope(call)
         if (contract === "tanstack") {
@@ -248,7 +248,7 @@ export const evaluateKeySites = function (model: SourceModel, query: CallExpress
   const actors: Actor[] = [
     {
       name: "Compare evaluated cache selector with registered query",
-      *run() {
+      async *run() {
         const targetArg = query.arguments[0]
         if (!targetArg) throw new ModelLimit("Query key argument is absent.")
         const target = yield* ctx.evaluate(targetArg, ctx.ambientScope(query))

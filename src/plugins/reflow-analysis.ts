@@ -1,5 +1,7 @@
 import { canKeyboardFocus, documentElementId, type CssDocument, type DocumentElement } from "../extract/css/document"
 import { describeMedia } from "../extract/css/media"
+import { isStylePath } from "../extract/css/paths"
+import { readProjectStyles, sassLoadPaths } from "../extract/css/project-styles"
 import type { CssSite, CssSource } from "../extract/css/syntax"
 import { decideLayout, type LayoutDecision } from "../extract/css/reflow/decision"
 import { layoutDocument } from "../extract/css/reflow/flow"
@@ -16,7 +18,7 @@ import { emptyAnalysis, type Analysis, type AnalysisInput, type AnalysisReport }
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem } from "../receipt"
 
 const extension = (file: string): string => file.slice(file.lastIndexOf(".")).toLowerCase()
-const isCss = (file: string): boolean => extension(file) === ".css"
+const isCss = isStylePath
 const isHtml = (file: string): boolean => [".html", ".htm"].includes(extension(file))
 const isComponent = (file: string): boolean => [".jsx", ".tsx", ".vue", ".svelte"].includes(extension(file))
 export const appliesToReflow = (project: { readonly files: readonly string[] }): boolean => project.files.some((file) => isCss(file) || isHtml(file) || isComponent(file))
@@ -35,7 +37,7 @@ const trustBoundary = (code: ReflowRule): TrustBoundaryItem => ({
   surface: code,
   reason:
     code === reflowRule
-      ? "The source model constrains a 320 CSS-pixel content viewport, equivalent to a 1280 CSS-pixel page at 400% zoom. Local scrolling remains available on its scrollable side. Box geometry uses a standards-mode desktop user-agent profile with overlay scrollbars."
+      ? "The source model constrains a 320 CSS-pixel content viewport, equivalent to a 1280 CSS-pixel page at 400% zoom. Local scrolling remains available on its scrollable side. Box geometry uses a standards-mode desktop user-agent profile with overlay scrollbars. Media lengths in em and rem use an initial font size of 16px."
       : code === expansionRule
         ? "The source model varies shaped inline advances from their original size through the configured factor over 320–2560 CSS-pixel widths. Source text, available break opportunities, and font settings determine layout. Translation content, dynamic renderers, and browser shaping can require rendered metrics."
         : "Critical subjects come from explicit data-screenproof-critical markup or Schema.org checkout price fields. The source model covers 320–2560 CSS-pixel widths with the captured author cascade. Business meaning and text not present in the document require a supplied model.",
@@ -238,7 +240,13 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     if (scope(path)) unavailable(path, "The required source file is unavailable in the project snapshot.")
     return []
   }
-  const css = allPaths.filter(isCss).flatMap(read)
+  const styles = await readProjectStyles(input.project, allPaths, {
+    sassLoadPaths: sassLoadPaths(input.options, enabled),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const css = styles.files
+  trust.push(...styles.trustBoundary)
+  for (const path of styles.unavailable) if (scope(path)) unavailable(path, "The required source file is unavailable in the project snapshot.")
   const available = new Map(css.map((file) => [file.filePath.startsWith("./") ? file.filePath.slice(2) : file.filePath, file]))
   const bound = input.maxStates ?? 2048
   const limit = Number.isFinite(bound) ? Math.max(1, Math.min(16_384, Math.floor(bound))) : 2048
@@ -289,7 +297,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     if (ts === undefined) unavailable(components[0]!, "The JSX compiler is unavailable, so the component DOM cannot be lowered.")
     else {
       const code = allPaths.filter(isCodeRel).flatMap((path) => read(path).map((entry) => ({ path, code: entry.source })))
-      const roots = lowerJsxDocuments(ts, code, available, {
+      const roots = await lowerJsxDocuments(ts, code, available, {
         maxStates: limit,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.onlyFiles === undefined ? {} : { onlyFiles: input.onlyFiles }),

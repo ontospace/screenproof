@@ -1,5 +1,6 @@
 // Auth facts, lattice operations, and type-directed branch-condition implication for the auth-guard dominance analysis.
-import type tsModule from "typescript"
+import { everyAsync, filterAsync } from "../lang/ts/async"
+import type * as tsModule from "../lang/ts"
 import { unwrapExpr, type TsExpression, type TsNode } from "./ast-utils"
 import type { DataflowProgram } from "./ts-dataflow"
 
@@ -105,11 +106,11 @@ const isLitTruthy = (l: LitInfo): boolean =>
 
 const typeMembers = (t: tsModule.Type): readonly tsModule.Type[] => (t.isUnion() ? t.types : [t])
 
-const memberMatches = (prog: DataflowProgram, m: tsModule.Type, l: LitInfo): boolean => {
+const memberMatches = async (prog: DataflowProgram, m: tsModule.Type, l: LitInfo): Promise<boolean> => {
   const { ts } = prog
   if (l.kind === "null") return (m.flags & ts.TypeFlags.Null) !== 0
   if (l.kind === "undefined") return (m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0
-  if (l.kind === "bool") return (m.flags & ts.TypeFlags.BooleanLiteral) !== 0 && prog.checker.typeToString(m) === l.value
+  if (l.kind === "bool") return (m.flags & ts.TypeFlags.BooleanLiteral) !== 0 && (await prog.checker.typeToString(m)) === l.value
   if (l.kind === "str") return m.isStringLiteral() && m.value === l.value
   return m.isNumberLiteral() && String(m.value) === l.value
 }
@@ -117,10 +118,10 @@ const memberMatches = (prog: DataflowProgram, m: tsModule.Type, l: LitInfo): boo
 const isNullishMember = (prog: DataflowProgram, m: tsModule.Type): boolean =>
   (m.flags & (prog.ts.TypeFlags.Null | prog.ts.TypeFlags.Undefined | prog.ts.TypeFlags.Void | prog.ts.TypeFlags.Any | prog.ts.TypeFlags.Unknown)) !== 0
 
-const isTruthyMember = (prog: DataflowProgram, m: tsModule.Type): boolean => {
+const isTruthyMember = async (prog: DataflowProgram, m: tsModule.Type): Promise<boolean> => {
   const { ts } = prog
   if ((m.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive)) !== 0) return true
-  if ((m.flags & ts.TypeFlags.BooleanLiteral) !== 0) return prog.checker.typeToString(m) === "true"
+  if ((m.flags & ts.TypeFlags.BooleanLiteral) !== 0) return (await prog.checker.typeToString(m)) === "true"
   if (m.isStringLiteral()) return m.value.length > 0
   return m.isNumberLiteral() && m.value !== 0
 }
@@ -128,30 +129,30 @@ const isTruthyMember = (prog: DataflowProgram, m: tsModule.Type): boolean => {
 type Certainty = "truthy" | "nonnull" | "none"
 
 /** What the checker type of `x` guarantees once the literal `excluded` (if any) is ruled out. */
-const certaintyAfterExclusion = (prog: DataflowProgram, x: TsExpression, excluded: LitInfo | undefined, looseNullish: boolean): Certainty => {
-  const rest = typeMembers(prog.checker.getTypeAtLocation(x)).filter((m) => {
+const certaintyAfterExclusion = async (prog: DataflowProgram, x: TsExpression, excluded: LitInfo | undefined, looseNullish: boolean): Promise<Certainty> => {
+  const rest = await filterAsync(typeMembers(await prog.checker.getTypeAtLocation(x)), async (m) => {
     if (looseNullish && (m.flags & (prog.ts.TypeFlags.Null | prog.ts.TypeFlags.Undefined | prog.ts.TypeFlags.Void)) !== 0) return false
-    return excluded === undefined || !memberMatches(prog, m, excluded)
+    return excluded === undefined || !(await memberMatches(prog, m, excluded))
   })
   if (rest.length === 0 || rest.some((m) => isNullishMember(prog, m))) return "none"
-  return rest.every((m) => isTruthyMember(prog, m)) ? "truthy" : "nonnull"
+  return (await everyAsync(rest, async (m) => await isTruthyMember(prog, m))) ? "truthy" : "nonnull"
 }
 
 export interface CondEnv {
   readonly prog: DataflowProgram
   /** Auth level of a value expression (awaited call, header read, or alias of an auth binding). */
-  readonly valueAuth: (expr: TsExpression, fact: AuthFact) => AuthImpl | undefined
-  readonly symAuth: (node: TsNode, fact: AuthFact) => SymAuth | undefined
+  readonly valueAuth: (expr: TsExpression, fact: AuthFact) => Promise<AuthImpl | undefined>
+  readonly symAuth: (node: TsNode, fact: AuthFact) => Promise<SymAuth | undefined>
 }
 
 /** Auth implied by `x` being `certainty` (truthy, or non-nullish through a property/optional chain). */
-const chainImplies = (env: CondEnv, x: TsExpression, certainty: Certainty, fact: AuthFact): AuthImpl => {
+const chainImplies = async (env: CondEnv, x: TsExpression, certainty: Certainty, fact: AuthFact): Promise<AuthImpl> => {
   if (certainty === "none") return NO_AUTH
   const { ts } = env.prog
   let cur = unwrapExpr(ts, x)
   let depth = 0
   for (;;) {
-    const direct = ts.isIdentifier(cur) ? env.symAuth(cur, fact) : env.valueAuth(cur, fact)
+    const direct = ts.isIdentifier(cur) ? await env.symAuth(cur, fact) : await env.valueAuth(cur, fact)
     if (direct !== undefined) return depth > 0 || certainty === "truthy" ? direct : NO_AUTH
     if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur) || ts.isCallExpression(cur)) {
       cur = unwrapExpr(ts, cur.expression)
@@ -165,7 +166,7 @@ const chainImplies = (env: CondEnv, x: TsExpression, certainty: Certainty, fact:
 const EQ_KINDS = (ts: DataflowProgram["ts"]): ReadonlySet<tsModule.SyntaxKind> =>
   new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken])
 
-const eqImplies = (env: CondEnv, e: tsModule.BinaryExpression, pol: boolean, fact: AuthFact): AuthImpl => {
+const eqImplies = async (env: CondEnv, e: tsModule.BinaryExpression, pol: boolean, fact: AuthFact): Promise<AuthImpl> => {
   const { ts } = env.prog
   const op = e.operatorToken.kind
   const loose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken
@@ -178,34 +179,34 @@ const eqImplies = (env: CondEnv, e: tsModule.BinaryExpression, pol: boolean, fac
   const nullishLit = lit.kind === "null" || lit.kind === "undefined"
   if (isEq === pol) {
     if (nullishLit) return NO_AUTH
-    return chainImplies(env, x, !loose && isLitTruthy(lit) ? "truthy" : "nonnull", fact)
+    return await chainImplies(env, x, !loose && isLitTruthy(lit) ? "truthy" : "nonnull", fact)
   }
-  const certainty = loose && nullishLit ? certaintyAfterExclusion(env.prog, x, undefined, true) : loose ? "none" : certaintyAfterExclusion(env.prog, x, lit, false)
-  return chainImplies(env, x, certainty, fact)
+  const certainty = loose && nullishLit ? await certaintyAfterExclusion(env.prog, x, undefined, true) : loose ? "none" : await certaintyAfterExclusion(env.prog, x, lit, false)
+  return await chainImplies(env, x, certainty, fact)
 }
 
 /** Auth implied when `cond` evaluates to `pol`; constant conditions that cannot take `pol` are vacuous. */
-export const condImplies = (env: CondEnv, raw: TsExpression, pol: boolean, fact: AuthFact, visiting = new Set<string>()): AuthImpl => {
+export const condImplies = async (env: CondEnv, raw: TsExpression, pol: boolean, fact: AuthFact, visiting = new Set<string>()): Promise<AuthImpl> => {
   const { ts } = env.prog
   const e = unwrapExpr(ts, raw)
-  const c = env.prog.isKnownConstantBool(e)
+  const c = await env.prog.isKnownConstantBool(e)
   if (c !== undefined) return c === pol ? NO_AUTH : IMPOSSIBLE
-  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) return condImplies(env, e.operand, !pol, fact, visiting)
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) return await condImplies(env, e.operand, !pol, fact, visiting)
   if (ts.isBinaryExpression(e)) {
     const k = e.operatorToken.kind
     if (k === ts.SyntaxKind.AmpersandAmpersandToken || k === ts.SyntaxKind.BarBarToken) {
-      const l = condImplies(env, e.left, pol, fact, visiting)
-      const r = condImplies(env, e.right, pol, fact, visiting)
+      const l = await condImplies(env, e.left, pol, fact, visiting)
+      const r = await condImplies(env, e.right, pol, fact, visiting)
       return (k === ts.SyntaxKind.AmpersandAmpersandToken) === pol ? maxImpl(l, r) : minImpl(l, r)
     }
-    return EQ_KINDS(ts).has(k) ? eqImplies(env, e, pol, fact) : NO_AUTH
+    return EQ_KINDS(ts).has(k) ? await eqImplies(env, e, pol, fact) : NO_AUTH
   }
   if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Boolean" && e.arguments.length === 1) {
-    return condImplies(env, e.arguments[0]!, pol, fact, visiting)
+    return await condImplies(env, e.arguments[0]!, pol, fact, visiting)
   }
   if (ts.isIdentifier(e)) {
-    const id = env.prog.symbolId(e)
-    const decl = id !== undefined && !visiting.has(id) ? env.prog.symbolOf(e)?.valueDeclaration : undefined
+    const id = await env.prog.symbolId(e)
+    const decl = id !== undefined && !visiting.has(id) ? (await env.prog.symbolOf(e))?.valueDeclaration : undefined
     if (
       id !== undefined &&
       decl !== undefined &&
@@ -214,13 +215,13 @@ export const condImplies = (env: CondEnv, raw: TsExpression, pol: boolean, fact:
       ts.isVariableDeclarationList(decl.parent) &&
       (decl.parent.flags & ts.NodeFlags.Const) !== 0
     ) {
-      const direct = env.symAuth(e, fact)
+      const direct = await env.symAuth(e, fact)
       if (direct !== undefined) return pol ? direct : NO_AUTH
       visiting.add(id)
-      const derived = condImplies(env, decl.initializer, pol, fact, visiting)
+      const derived = await condImplies(env, decl.initializer, pol, fact, visiting)
       visiting.delete(id)
       return derived
     }
   }
-  return pol ? chainImplies(env, e, "truthy", fact) : NO_AUTH
+  return pol ? await chainImplies(env, e, "truthy", fact) : NO_AUTH
 }

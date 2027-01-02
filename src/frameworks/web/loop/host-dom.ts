@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "../storage/model"
 import { Builtin, ListValue, RecordValue, ScriptThrow, isScalar, scalar, string, truth, undef, type Run, type Value } from "../storage/values"
 import type { Frame } from "../storage/vm"
@@ -117,7 +117,7 @@ export class LoopDomApi {
     return undefined
   }
 
-  *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame): Run {
+  async *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame): Run {
     const name = target.name.slice("dom.".length)
     const first = args[0] ?? undef
     const second = args[1] ?? undef
@@ -253,7 +253,7 @@ export class LoopDomApi {
     throw new Opaque(node, "The DOM method is outside the browser event model.")
   }
 
-  *click(target: LoopElement, realm: Frame["realm"], node: Node, trusted: boolean): Run<void> {
+  async *click(target: LoopElement, realm: Frame["realm"], node: Node, trusted: boolean): Run<void> {
     const proceed = yield* this.host.events.dispatch(target, new LoopEvent("click", true, true, trusted), realm, trusted)
     if (!proceed || this.vm.loop.stopped) return
     const href = target.tag === "a" ? target.attrs.get("href") : undefined
@@ -261,7 +261,7 @@ export class LoopDomApi {
     if (target.tag === "button" || target.tag === "input") yield* this.controlDefault(target, realm, node, trusted)
   }
 
-  private *controlDefault(target: LoopElement, realm: Frame["realm"], node: Node, trusted: boolean): Run<void> {
+  private async *controlDefault(target: LoopElement, realm: Frame["realm"], node: Node, trusted: boolean): Run<void> {
     const type = target.attrs.get("type")?.toLowerCase() ?? (target.tag === "button" ? "submit" : "text")
     if (type !== "submit" && type !== "reset") return
     let parent = target.parent
@@ -300,7 +300,7 @@ export class LoopDomApi {
       realm,
       "UserInteraction",
       "Pointer press",
-      function* (this: LoopDomApi) {
+      async function* (this: LoopDomApi) {
         host.tree.styles?.setPointer(target, target)
         if (!host.tree.pointerEligible(target)) {
           host.tree.styles?.setPointer(undefined, undefined)
@@ -318,7 +318,7 @@ export class LoopDomApi {
           realm,
           "UserInteraction",
           "Pointer release",
-          function* (this: LoopDomApi) {
+          async function* (this: LoopDomApi) {
             const deliveries: number[] = []
             host.tree.styles?.setPointer(target, undefined)
             const linked = host.tree.pointerEligible(target)

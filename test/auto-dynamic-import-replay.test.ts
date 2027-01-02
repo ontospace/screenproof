@@ -14,7 +14,7 @@ export async function select(locale:string,race:boolean) {
  return "updated"
 }`
 const dictionary = { path: "languages/de.ts", code: 'export const language="de"' }
-const traces = (code = source, module = dictionary) =>
+const traces = async (code = source, module = dictionary) =>
   replayBranchInputs(
     [{ path: file, code }, module],
     [true, false].map((race) => ({ file, exportName: "select", args: ["de", race] }))

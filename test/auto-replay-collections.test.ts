@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { replayBranchInputs, type BranchInput } from "../src/verify/auto-proof/float-replay"
 
 const path = "stateful-decoder.ts"
-const replay = (code: string, inputs: readonly BranchInput[][], line: number) => {
+const replay = async (code: string, inputs: readonly BranchInput[][], line: number) => {
   return replayBranchInputs(
     [{ path, code }],
     inputs.map((args) => ({ file: path, exportName: "entry", args })),

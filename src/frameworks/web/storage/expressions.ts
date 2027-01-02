@@ -1,4 +1,4 @@
-import type { BinaryExpression, Expression, Node } from "typescript"
+import type { BinaryExpression, Expression, Node } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import { Opaque } from "./model"
 import {
@@ -25,21 +25,25 @@ import {
 import type { Frame, Vm } from "./vm"
 
 interface Reference {
-  readonly get: () => Value | Run<Value>
-  readonly set: (value: Value) => void | Run<void>
+  readonly get: () => Promise<Value> | Run<Value>
+  readonly set: (value: Value) => Promise<void> | Run<void>
 }
 
-export const indexKey = function* (vm: Vm, node: import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression, frame: Frame): Run<string> {
+export const indexKey = async function* (
+  vm: Vm,
+  node: import("../../../lang/ts").PropertyAccessExpression | import("../../../lang/ts").ElementAccessExpression,
+  frame: Frame
+): Run<string> {
   return vm.ts.isPropertyAccessExpression(node) ? node.name.text : string(yield* vm.eval(node.argumentExpression, frame), node.argumentExpression)
 }
 
-export const reference = function* (vm: Vm, expr: Expression, frame: Frame): Run<Reference> {
+export const reference = async function* (vm: Vm, expr: Expression, frame: Frame): Run<Reference> {
   const { ts } = vm
   const node = unwrapExpr(ts, expr)
   if (ts.isIdentifier(node)) {
     return {
-      get: () => vm.lookup(node, frame),
-      set: (value) => vm.assign(node, value, frame),
+      get: async () => await vm.lookup(node, frame),
+      set: async (value) => await vm.assign(node, value, frame),
     }
   }
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
@@ -53,7 +57,7 @@ export const reference = function* (vm: Vm, expr: Expression, frame: Frame): Run
   throw new Opaque(node, "Assignment targets an unsupported destructuring or reference.")
 }
 
-export const argumentsOf = function* (vm: Vm, expression: readonly Expression[], frame: Frame): Run<Value[]> {
+export const argumentsOf = async function* (vm: Vm, expression: readonly Expression[], frame: Frame): Run<Value[]> {
   const result: Value[] = []
   for (const item of expression) {
     if (vm.ts.isOmittedExpression(item)) result.push(undef)
@@ -173,7 +177,7 @@ const operation = (op: string, left: Value, right: Value, node: Node): Value => 
   return scalar(value, [...a.reads, ...b.reads], a.weak || b.weak)
 }
 
-const binary = function* (vm: Vm, node: BinaryExpression, frame: Frame): Run {
+const binary = async function* (vm: Vm, node: BinaryExpression, frame: Frame): Run {
   const op = node.operatorToken.getText()
   if (op === "=" || (op.endsWith("=") && (operations.has(op.slice(0, -1)) || ["&&=", "||=", "??="].includes(op)))) {
     const target = yield* vm.reference(node.left, frame)
@@ -196,7 +200,7 @@ const binary = function* (vm: Vm, node: BinaryExpression, frame: Frame): Run {
   return op === "," ? right : operation(op, left, right, node)
 }
 
-export const evaluate = function* (vm: Vm, expression: Expression, frame: Frame): Run {
+export const evaluate = async function* (vm: Vm, expression: Expression, frame: Frame): Run {
   vm.schedule.tick()
   const { ts } = vm
   const e = unwrapExpr(ts, expression)
@@ -207,9 +211,9 @@ export const evaluate = function* (vm: Vm, expression: Expression, frame: Frame)
   if (ts.isStringLiteralLike(e)) return scalar(e.text)
   if (ts.isNumericLiteral(e)) return scalar(Number(e.text))
   if (ts.isBigIntLiteral(e)) return scalar(BigInt(e.text.slice(0, -1)))
-  if (ts.isIdentifier(e)) return vm.lookup(e, frame)
+  if (ts.isIdentifier(e)) return await vm.lookup(e, frame)
   if (ts.isMetaProperty(e) && e.keywordToken === K.ImportKeyword) return vm.importMeta(e)
-  if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) return vm.closure(e, frame)
+  if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) return await vm.closure(e, frame)
   if (ts.isArrayLiteralExpression(e)) return new ListValue(yield* argumentsOf(vm, e.elements, frame))
   if (ts.isObjectLiteralExpression(e)) {
     const object = new RecordValue()
@@ -223,8 +227,8 @@ export const evaluate = function* (vm: Vm, expression: Expression, frame: Frame)
       const key = yield* vm.property(field.name, frame)
       if (key === "__proto__") throw new Opaque(field, "Object literal prototype changes need prototype semantics.")
       if (ts.isPropertyAssignment(field)) object.properties.set(key, yield* vm.eval(field.initializer, frame))
-      else if (ts.isShorthandPropertyAssignment(field)) object.properties.set(key, vm.lookup(field.name, frame, true))
-      else if (ts.isMethodDeclaration(field)) object.properties.set(key, vm.closure(field, frame))
+      else if (ts.isShorthandPropertyAssignment(field)) object.properties.set(key, await vm.lookup(field.name, frame, true))
+      else if (ts.isMethodDeclaration(field)) object.properties.set(key, await vm.closure(field, frame))
       else throw new Opaque(field, "Object getters and setters need prototype semantics.")
     }
     return object

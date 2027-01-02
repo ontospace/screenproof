@@ -24,8 +24,12 @@ export function read(x:Item){
   return 0
 }`
   const ts = (await loadTypeScript())!
-  const emitted = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
-  const linked = ts.preProcessFile(emitted, true, true).importedFiles.some((f) => f.fileName === "./data")
+  const emitted = await ts.transpileModule(code, "api.ts", { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })
+  const emittedSf = await ts.parseSource("api.js", emitted)
+  const linked = emittedSf.statements.some(
+    (s) =>
+      ((ts.isImportDeclaration(s) || ts.isExportDeclaration(s)) && s.moduleSpecifier && ts.isStringLiteralLike(s.moduleSpecifier) && s.moduleSpecifier.text === "./data") || false
+  )
   const [trace] = await replayBranchInputs([status, data, { path, code }], [{ file: path, exportName: "read", args: [{ n: 1 }] }])
   expect(trace).toMatchObject({ completion: "returned", truncated: false, incomplete: [] })
   expect(trace!.reached).toContainEqual(expect.objectContaining({ location: path + ":5", arm: linked ? "then" : "else", level: "static-ir-proved" }))
@@ -85,17 +89,17 @@ export function choose(x:number) {
     const rule = "ts/unreachable-or-assertion-fail"
     const opts = { onlyFiles: new Set([path]), enabledRuleIds: new Set([rule]), explainBranches: true } as const
     const ts = (await loadTypeScript())!
-    const prog = getOrCreateDataflowProgram(ts, files)
+    const prog = await getOrCreateDataflowProgram(ts, files)
     const root = prog.getSourceFile(path)!
-    const dependencies = entryGraphs(
+    const dependencies = await entryGraphs(
       prog,
       files.map((f) => prog.getSourceFile(f.path)!)
     )(root)
     expect(dependencies).toHaveLength(2)
-    const { model } = lowerProgram(prog, dependencies, new Set([root]), opts)
+    const { model } = await lowerProgram(prog, dependencies, new Set([root]), opts)
     expect(model.obligations.length).toBeGreaterThan(0)
     expect(model.obligations.every((o) => o.node.getSourceFile() === root)).toBe(true)
-    const wide = lowerProgram(prog, dependencies, new Set([root]), { ...opts, enabledRuleIds: new Set([rule, "ts/non-termination"]) })
+    const wide = await lowerProgram(prog, dependencies, new Set([root]), { ...opts, enabledRuleIds: new Set([rule, "ts/non-termination"]) })
     expect(wide.model.obligations.some((o) => o.node.getSourceFile() !== root && o.code === rule)).toBe(true)
     expect(wide.model.obligations.filter((o) => o.node.getSourceFile() === root && o.code === rule)).toHaveLength(model.obligations.length)
     const result = await runAutoProofs(files, opts)

@@ -51,7 +51,7 @@ interface Observation {
 // Run the callback saved by React and the new closure on separate copies of
 // the *same* update heap. Ref reads therefore see the latest cell in both
 // runs. Event arguments, promises and the external call order are shared.
-const observations = (rt: Runtime, evidence: ReactEvidence, state: RunState, effect: HookEffect): Observation[] => {
+const observations = async (rt: Runtime, evidence: ReactEvidence, state: RunState, effect: HookEffect): Promise<Observation[]> => {
   const s = fork(effect.atMemo ? { ...state, ...effect.atMemo } : state)
   s.phase = effect.role === "memo" ? "memo" : effect.role === "callback" ? "callback" : "setup"
   s.observed = []
@@ -62,23 +62,23 @@ const observations = (rt: Runtime, evidence: ReactEvidence, state: RunState, eff
     observations.push({ channel, reads: [...reads], choices: [...current.choices.values()] })
   }
   const args = effect.role === "callback" && effect.callback.kind === "function" ? effect.callback.node.parameters.map((n) => eventInput(n)) : []
-  for (const row of invoke(rt, s, effect.frame, effect.node, effect.callback, args)) {
+  for (const row of await invoke(rt, s, effect.frame, effect.node, effect.callback, args)) {
     if (row.kind !== "done") {
       evidence.incomplete(RULE_DEPS, "hook callback has an unresolved return path")
       continue
     }
     save("invoke", row.state, [...row.state.observed, ...resultReads(row.state, row.value, (reason) => evidence.incomplete(RULE_DEPS, reason))])
     if (effect.role === "effect" && row.value.kind === "function")
-      for (const disposed of invoke(rt, fork(row.state), effect.frame, effect.node, row.value, [])) {
+      for (const disposed of await invoke(rt, fork(row.state), effect.frame, effect.node, row.value, [])) {
         if (disposed.kind !== "done") evidence.incomplete(RULE_DEPS, "cleanup has an unresolved return path")
         else save("cleanup", disposed.state, disposed.state.observed)
       }
     if (row.state.deferred.length)
-      emulateTasks(
+      await emulateTasks(
         row.state,
         "callback",
         () => true,
-        (result, task) => {
+        async (result, task) => {
           if (task) save("task:" + loc(task.node), result, result.observed)
         },
         () => evidence.incomplete(RULE_DEPS, "hook dependency analysis exceeded its async schedule bound")
@@ -142,8 +142,8 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
       if (effect.role !== "effect" && !effect.reused) continue
       const oldTrace: Observation[] = effect.reused?.captured
         ? [{ channel: "invoke", reads: effect.reused.captured, choices: [...state.choices.values()] }]
-        : observations(rt, evidence, state, effect.reused ? { ...before, callback: effect.reused.value } : before)
-      const newTrace = observations(rt, evidence, state, effect)
+        : await observations(rt, evidence, state, effect.reused ? { ...before, callback: effect.reused.value } : before)
+      const newTrace = await observations(rt, evidence, state, effect)
       if (oldTrace.length * newTrace.length > 2048) {
         evidence.incomplete(RULE_DEPS, "paired hook traces exceeded 2048 paths")
         continue

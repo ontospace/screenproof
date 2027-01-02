@@ -95,7 +95,7 @@ const checkGeneration = async (
 
 const checkCleanup = async (tree: TreePath, mounted: CommitPath, evidence: DeepEvidence, opts: ReactTreeDeepOptions): Promise<void> => {
   const init = refWrites(mounted)
-  for (const outcome of unmountTree(tree, mounted)) {
+  for (const outcome of await unmountTree(tree, mounted)) {
     if (outcome.kind !== "done") continue
     const state = outcome.state
     const detached = new Set<string>()
@@ -131,7 +131,7 @@ const checkCleanup = async (tree: TreePath, mounted: CommitPath, evidence: DeepE
   }
 }
 
-export const verifyRefsLifecycle = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyRefsLifecycle = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(
     files,
     opts,
@@ -141,7 +141,7 @@ export const verifyRefsLifecycle = (files: readonly ReactTreeSourceFile[], opts:
       for (const path of source.paths) {
         if (path.server && opts.renderEnvironment === "server") continue
         for (const fiber of path.fibers) await checkHandles(fiber, path.state, HANDLE, evidence, opts)
-        for (const outcome of mountTree(path)) {
+        for (const outcome of await mountTree(path)) {
           if (outcome.kind !== "done") continue
           for (const stage of outcome.value.stages) await checkAttach(stage, outcome.state, evidence, opts)
           await checkCleanup(path, outcome.value, evidence, opts)

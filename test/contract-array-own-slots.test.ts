@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "src/keyed-array.ts"
-const check = (code: string) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, backend: "native" })
+const check = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, backend: "native" })
 const prove = async (code: string, name = "check") => {
   const proof = await check(code)
   expect(proof.status, proof.reason).toBe("verified")

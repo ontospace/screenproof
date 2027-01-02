@@ -3,13 +3,11 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { buggyEffectUiSpec, cleanEffectMachineSpec, cleanEffectUiSpec } from "../fixtures/effect-ui-app/src/billing-ui"
-import { createMockExactTransport } from "../fixtures/exact-app/src/transport"
 import { createFakeExpoAppState, mobileScreenMachine } from "../fixtures/expo-app/src/CheckoutScreen"
 import { verifyStatechart } from "../src/check/statechart"
 import { createTestHostBridge, fromEffectUiComponent, verifyEffectMachine, verifyEffectUi } from "../src/effect/index"
 import { configs, rules as eslintRules } from "../src/eslint/index"
 import type { AstComment, AstNode, EslintReportDescriptor, EslintRule, EslintRuleContext } from "../src/eslint/index"
-import { compileExactContract, createExactAdapter, createExactDriver } from "../src/exact/index"
 import { EXPO_MIN_TOUCH_TARGET, createExpoAppStateAdapter, createMobileSurfaceDriver, useExpoScreenproofMachine, verifyExpoSurfaceGeometry } from "../src/expo/index"
 import { verifyEngineReceipt } from "../src/receipt"
 import type { SurfaceGeometrySnapshot } from "../src/surface"
@@ -234,39 +232,6 @@ describe("Fixture 3: effect-ui-app (effect >= 4.2.0 / effect/ui)", () => {
     expect(rules.has("screenproof/effect-layer-merge-interleaving")).toBe(true)
     expect(rules.has("screenproof/effect-schema-roundtrip")).toBe(true)
     expect(rules.has("screenproof/effect-tagged-error-non-exhaustive")).toBe(true)
-  })
-})
-
-describe("Fixture 4: exact-app (0.x contracts & transport)", () => {
-  test("compiles valid 0.x contract, emits unmodeled diagnostics on unknown directives, and rejects 2.0", async () => {
-    const valid = compileExactContract(readFixture("exact-app", "contracts", "checkout.contract"))
-    expect(valid.ok).toBe(true)
-    expect(valid.unmodeled).toHaveLength(0)
-    expect(verifyStatechart(valid.statechart).ok).toBe(true)
-    expect(valid.linearSpec.logic).toBe("QF_LRA")
-    expect(valid.views["idle"]?.children?.[0]?.actionId).toBe("pay")
-
-    const unmodeled = compileExactContract(readFixture("exact-app", "contracts", "checkout-unmodeled.contract"))
-    expect(unmodeled.ok).toBe(true)
-    expect(unmodeled.unmodeled.map((d) => d.directive)).toEqual(["layout grid", "animate", "telemetry"])
-    expect(unmodeled.unmodeled.every((d) => d.code === "unmodeled")).toBe(true)
-
-    const unsupported = compileExactContract(readFixture("exact-app", "contracts", "future-unsupported.contract"))
-    expect(unsupported.ok).toBe(false)
-    expect(unsupported.diagnostics.some((d) => d.code === "unsupported-version")).toBe(true)
-
-    const transport = createMockExactTransport()
-    const driver = createExactDriver(transport)
-    expect(await driver.listControls()).toEqual(["email-input", "pay-btn"])
-    await driver.type("email-input", "qa@example.com")
-    await driver.tap("pay-btn")
-    await driver.clockAdvance(200)
-    await driver.clockSettle()
-    expect(await driver.state()).toEqual({ phase: "done", email: "qa@example.com", clockMs: 200 })
-
-    const adapter = createExactAdapter(readFixture("exact-app", "contracts", "checkout.contract"), transport)
-    expect(adapter.framework).toBe("exact")
-    expect(verifyStatechart(await adapter.extractStatechart()).ok).toBe(true)
   })
 })
 

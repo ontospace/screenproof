@@ -101,7 +101,7 @@ export const runStorage = async (ctx: SourceBatch): Promise<void> => {
   const { opts } = ctx
   const enabled = new Set(storageRules.filter((entry) => opts.enabledRuleIds.has(entry.id)).map((entry) => entry.id as StorageRule))
   if (enabled.size === 0) return
-  const project = lowerProject(ctx)
+  const project = await lowerProject(ctx)
   if (project === undefined) return
   const issues: Incomplete[] = []
   const groups = new Map<string, Group>()
@@ -121,7 +121,7 @@ export const runStorage = async (ctx: SourceBatch): Promise<void> => {
       }
       continue
     }
-    const outcome = exploreStorage(ctx, project, scene, active)
+    const outcome = await exploreStorage(ctx, project, scene, active)
     issues.push(...outcome.issues)
     for (const id of outcome.blocked) {
       const paths = blocked.get(id) ?? new Set<string>()

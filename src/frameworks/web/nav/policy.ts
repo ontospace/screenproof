@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { AnalysisInput } from "../../../kernel/analysis"
 import { Boundary, NAVIGATION, set, term, type Decisions, type Issue, type Observation, type Site } from "./model"
 import { JavaScriptThrow, ParsedURL, ProjectedInput, QueryString, URLPart, asPrimitive, type UrlOriginSymbol, type Value } from "./values"

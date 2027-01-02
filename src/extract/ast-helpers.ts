@@ -1,13 +1,13 @@
 // Shared TypeScript AST helper utilities reused across src/extract modules.
 import { unwrapExpr, type TsModule } from "../verify/ast-utils"
 
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
-type TsExpression = import("typescript").Expression
-type TsObj = import("typescript").ObjectLiteralExpression
+type TsNode = import("../lang/ts").Node
+type TsSourceFile = import("../lang/ts").SourceFile
+type TsExpression = import("../lang/ts").Expression
+type TsObj = import("../lang/ts").ObjectLiteralExpression
 
 /** Return the static property name text for an identifier, string, numeric, or no-sub template property name. */
-export const propNameText = (ts: TsModule, name: import("typescript").PropertyName): string | undefined =>
+export const propNameText = (ts: TsModule, name: import("../lang/ts").PropertyName): string | undefined =>
   ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name) ? name.text : undefined
 
 /** Return the initializer expression for a named property assignment on an object literal. */

@@ -11,7 +11,7 @@ const streamRule = "screenproof/effect-kernel-pipeline-stream"
 const missingLayer = "effect/missing-layer-dependency"
 const unguardedStream = "effect/unguarded-stream"
 
-const verify = (code: string, extra = {}) =>
+const verify = async (code: string, extra = {}) =>
   effectFrameworkPlugin.verify({
     codeFiles: [{ path, code }],
     tsxFiles: [],

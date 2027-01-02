@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 import { FOCUS_BODY, FOCUS_BROWSER } from "../../check/focus/lifecycle"
 import { active, browserBoundary, isInside, reachableHost, tabOrder } from "./dom"
 import { callHandler, dispatch } from "./events"
@@ -27,7 +27,7 @@ export interface Snapshot {
   readonly cleanups: ReadonlyMap<string, Value>
   readonly listeners: readonly Listener[]
   readonly memos: ReadonlyMap<string, Memo>
-  readonly globals: ReadonlyMap<import("typescript").Symbol, Value>
+  readonly globals: ReadonlyMap<import("../../lang/ts").Symbol, Value>
 }
 export const emptySnapshot = (): Snapshot => ({
   state: emptyStore(),
@@ -41,8 +41,8 @@ export const emptySnapshot = (): Snapshot => ({
 export interface Renderer {
   readonly program: DataflowProgram
   readonly at: Node
-  readonly render: (rt: Runtime) => void
-  readonly initialize?: (rt: Runtime) => void
+  readonly render: (rt: Runtime) => Promise<void>
+  readonly initialize?: (rt: Runtime) => Promise<void>
 }
 
 export class FocusCommit {
@@ -52,8 +52,8 @@ export class FocusCommit {
   readonly memos: Map<string, Memo>
   readonly globals: Runtime["globals"]
   readonly pending = new Map<string, Value>()
-  readonly microtasks: (() => void)[] = []
-  readonly browserTasks: (() => void)[] = []
+  readonly microtasks: (() => Promise<unknown>)[] = []
+  readonly browserTasks: (() => Promise<unknown>)[] = []
   readonly focusMoves: { readonly state: Store; readonly view: View }[] = []
   view: View
 
@@ -83,15 +83,15 @@ export class FocusCommit {
       ...(phase === "render"
         ? {}
         : {
-            focus: (id: string) => this.focus(id),
-            blur: (id: string, at: Node) => this.blur(id, at),
-            open: (id: string, mode: "modal" | "nonmodal", at: Node) => this.show(id, mode, at),
-            close: (id: string, request: boolean, at: Node) => this.close(id, request, at),
-            listen: (item: Listener, add: boolean, at: Node) => this.listener(item, add, at),
-            scheduleState: () => this.microtasks.push(() => this.flushState()),
-            queueMicrotask: (callback: Value, at: Node) => {
+            focus: async (id: string) => await this.focus(id),
+            blur: async (id: string, at: Node) => await this.blur(id, at),
+            open: async (id: string, mode: "modal" | "nonmodal", at: Node) => await this.show(id, mode, at),
+            close: async (id: string, request: boolean, at: Node) => await this.close(id, request, at),
+            listen: async (item: Listener, add: boolean, at: Node) => this.listener(item, add, at),
+            scheduleState: async () => void this.microtasks.push(async () => await this.flushState()),
+            queueMicrotask: async (callback: Value, at: Node) => {
               if (!is(callback, "closure") && !is(callback, "call")) throw new FocusUnsupported(at, "Cannot resolve the queued focus microtask.")
-              this.microtasks.push(() => this.runtime("commit").call(callback, [], at))
+              this.microtasks.push(async () => await this.runtime("commit").call(callback, [], at))
             },
           }),
     })
@@ -101,21 +101,21 @@ export class FocusCommit {
     return { state: this.state, view: this.view, cleanups: this.cleanups, listeners: this.listeners, memos: this.memos, globals: this.globals }
   }
 
-  settle(initial = false): Snapshot {
+  async settle(initial = false): Promise<Snapshot> {
     if (initial) {
-      this.source.initialize?.(this.runtime("module"))
-      this.commit()
+      await this.source.initialize?.(this.runtime("module"))
+      await this.commit()
     }
     let count = 0
     while (this.microtasks.length > 0 || this.browserTasks.length > 0) {
       if (++count > 20) throw new FocusUnsupported(this.source.at, "Dialog rendering or deferred focus updates did not settle after 20 updates.")
       const next = this.microtasks.shift() ?? this.browserTasks.shift()
-      next?.()
+      await next?.()
     }
     return this.snapshot()
   }
 
-  private flushState(): void {
+  private async flushState(): Promise<void> {
     const updates = [...this.pending]
     this.pending.clear()
     let changed = false
@@ -125,7 +125,7 @@ export class FocusCommit {
       this.state.hooks.set(id, value)
       changed = true
     }
-    if (changed) this.commit()
+    if (changed) await this.commit()
   }
 
   private listener(item: Listener, add: boolean, at: Node): void {
@@ -137,14 +137,14 @@ export class FocusCommit {
     if (!add && match !== -1) this.listeners.splice(match, 1)
   }
 
-  private blur(id: string, at: Node): void {
+  private async blur(id: string, at: Node): Promise<void> {
     if (this.state.focus !== id) return
     const boundary = browserBoundary(this.view, this.state)
     if (boundary && boundary.driver !== "html") throw new FocusUnsupported(at, "A programmatic blur invokes library-specific focus recovery.")
-    this.focus(FOCUS_BODY, true)
+    await this.focus(FOCUS_BODY, true)
   }
 
-  private focus(requested: string, blur = false): void {
+  private async focus(requested: string, blur = false): Promise<void> {
     this.budget.tick()
     if (requested === this.state.focus) return
     const boundary = browserBoundary(this.view, this.state)
@@ -157,16 +157,16 @@ export class FocusCommit {
     this.focusMoves.push({ state: cloneStore(this.state), view: this.view })
     const prev = this.view.hosts.get(before)
     const rt = this.runtime("commit")
-    if (prev) dispatch(rt, this.listeners, "onBlur", { ...eventFor(prev.id), relatedTarget: host(requested) }, prev.at)
-    if (item && this.state.focus === requested) dispatch(rt, this.listeners, "onFocus", { ...eventFor(item.id), relatedTarget: host(before) }, item.at)
+    if (prev) await dispatch(rt, this.listeners, "onBlur", { ...eventFor(prev.id), relatedTarget: host(requested) }, prev.at)
+    if (item && this.state.focus === requested) await dispatch(rt, this.listeners, "onFocus", { ...eventFor(item.id), relatedTarget: host(before) }, item.at)
   }
 
-  private nativeInitial(overlay: Overlay): void {
+  private async nativeInitial(overlay: Overlay): Promise<void> {
     const root = this.view.hosts.get(overlay.root)
     if (!root) return
     if (overlay.driver === "native") {
       this.state.focus = FOCUS_BODY
-      this.browserTasks.push(() => callHandler(this.runtime("commit"), overlay.attrs.get("onShow"), [eventFor(overlay.root)], root.at))
+      this.browserTasks.push(async () => await callHandler(this.runtime("commit"), overlay.attrs.get("onShow"), [eventFor(overlay.root)], root.at))
       return
     }
     const rt = this.runtime("commit")
@@ -174,21 +174,21 @@ export class FocusCommit {
     if (overlay.driver === "radix" || overlay.driver === "alert") {
       if (isInside(this.view, this.state.focus, overlay.id)) return
       const event = eventFor(overlay.root)
-      callHandler(rt, overlay.attrs.get("onOpenAutoFocus"), [event], root.at)
+      await callHandler(rt, overlay.attrs.get("onOpenAutoFocus"), [event], root.at)
       if (event.prevented) return
       const cancel = controls.find((item) => item.rolePart === "Cancel")
       if (overlay.driver === "alert") {
-        if (cancel) this.focus(cancel.id)
+        if (cancel) await this.focus(cancel.id)
         return
       }
-      this.focus(controls.find((item) => item.tag !== "a")?.id ?? overlay.root)
+      await this.focus(controls.find((item) => item.tag !== "a")?.id ?? overlay.root)
       return
     }
     const requested = overlay.attrs.get("initialFocus")
     if (overlay.driver === "headless" && is(requested, "ref")) {
       const target = this.state.refs.get(requested.id)
       if (is(target, "host")) {
-        this.focus(target.id)
+        await this.focus(target.id)
         return
       }
     }
@@ -200,10 +200,10 @@ export class FocusCommit {
         (node.attrs.has("autofocus") || (overlay.driver === "headless" && node.attrs.has("data-autofocus")))
     )
     // React applies autoFocus on commit to supported host controls. It does not set an HTML autofocus attribute during client rendering.
-    this.focus(auto?.id ?? (overlay.driver === "headless" ? overlay.root : (controls[0]?.id ?? overlay.root)))
+    await this.focus(auto?.id ?? (overlay.driver === "headless" ? overlay.root : (controls[0]?.id ?? overlay.root)))
   }
 
-  private show(id: string, mode: "modal" | "nonmodal", at: Node): void {
+  private async show(id: string, mode: "modal" | "nonmodal", at: Node): Promise<void> {
     const item = this.view.overlays.get(id)
     if (!item || item.driver !== "html") throw new FocusUnsupported(at, "show() or showModal() does not resolve to a mounted HTML dialog.")
     if (active(this.view, this.state, item)) {
@@ -215,17 +215,17 @@ export class FocusCommit {
     this.state.dialogs.set(id, { mode, opener })
     this.state.openers.set(id, opener)
     this.state.activation.push(id)
-    this.nativeInitial(item)
+    await this.nativeInitial(item)
   }
 
-  private close(id: string, request: boolean, at: Node): void {
+  private async close(id: string, request: boolean, at: Node): Promise<void> {
     const item = this.view.overlays.get(id)
     if (!item || item.driver !== "html") throw new FocusUnsupported(at, "close() or requestClose() does not resolve to a mounted HTML dialog.")
     if (!active(this.view, this.state, item)) return
     const rt = this.runtime("commit")
     if (request) {
       const cancel = eventFor(id)
-      dispatch(rt, this.listeners, "onCancel", cancel, at, false)
+      await dispatch(rt, this.listeners, "onCancel", cancel, at, false)
       if (cancel.prevented || !active(this.view, this.state, item)) return
     }
     const prior = this.state.dialogs.get(id)
@@ -234,11 +234,11 @@ export class FocusCommit {
     this.state.closedDialogs.add(id)
     this.deactivate(id)
     if (inside) this.state.focus = FOCUS_BODY
-    if (prior && (inside || prior.mode === "modal")) this.focus(prior.opener)
+    if (prior && (inside || prior.mode === "modal")) await this.focus(prior.opener)
     // The HTML close event is queued after the close and its focus restoration.
-    this.browserTasks.push(() => {
+    this.browserTasks.push(async () => {
       if (!this.view.hosts.has(id)) return
-      dispatch(this.runtime("commit"), this.listeners, "onClose", eventFor(id), at, false)
+      await dispatch(this.runtime("commit"), this.listeners, "onClose", eventFor(id), at, false)
     })
   }
 
@@ -248,17 +248,17 @@ export class FocusCommit {
     if (index >= 0) this.state.activation.splice(index, 1)
   }
 
-  private restore(overlay: Overlay, opener: string, previous: View): void {
+  private async restore(overlay: Overlay, opener: string, previous: View): Promise<void> {
     const rt = this.runtime("commit")
     const at = previous.hosts.get(overlay.root)?.at ?? this.source.at
     if (overlay.driver === "radix" || overlay.driver === "alert") {
       const event = eventFor(overlay.root)
-      callHandler(rt, overlay.attrs.get("onCloseAutoFocus"), [event], at)
-      if (!event.prevented && overlay.trigger !== undefined) this.focus(overlay.trigger)
-    } else if (overlay.driver === "headless") this.focus(opener)
+      await callHandler(rt, overlay.attrs.get("onCloseAutoFocus"), [event], at)
+      if (!event.prevented && overlay.trigger !== undefined) await this.focus(overlay.trigger)
+    } else if (overlay.driver === "headless") await this.focus(opener)
   }
 
-  private runEffects(previous: View, phase: Effect["phase"]): void {
+  private async runEffects(previous: View, phase: Effect["phase"]): Promise<void> {
     const rt = this.runtime("commit")
     for (const [id, old] of previous.effects) {
       if (old.phase !== phase) continue
@@ -266,24 +266,24 @@ export class FocusCommit {
       if (next && sameDeps(old.deps, next.deps)) continue
       const cleanup = this.cleanups.get(id)
       this.cleanups.delete(id)
-      callHandler(rt, cleanup, [], old.at)
+      await callHandler(rt, cleanup, [], old.at)
     }
     for (const [id, next] of this.view.effects) {
       if (next.phase !== phase) continue
       const old = previous.effects.get(id)
       if (old && sameDeps(old.deps, next.deps)) continue
-      const cleanup = rt.call(next.callback, [], next.at)
+      const cleanup = await rt.call(next.callback, [], next.at)
       if (cleanup !== undefined && !is(cleanup, "closure") && !is(cleanup, "call"))
         throw new FocusUnsupported(next.at, "A focus effect does not return a usable cleanup or undefined.")
       if (cleanup) this.cleanups.set(id, cleanup)
     }
   }
 
-  private commit(): void {
+  private async commit(): Promise<void> {
     this.budget.tick()
     const previous = this.view
     const next = emptyView()
-    this.source.render(this.runtime("render", next))
+    await this.source.render(this.runtime("render", next))
     for (const instance of previous.instances) {
       if (!next.instances.has(instance)) continue
       const oldOrder = previous.hookOrder.get(instance) ?? []
@@ -313,32 +313,32 @@ export class FocusCommit {
     for (const [ref, id] of previous.bindings) if (next.bindings.get(ref) !== id) this.state.refs.set(ref, null)
     for (const [id, cb] of previous.refCallbacks) {
       if (!sameValue(next.refCallbacks.get(id)?.value, cb.value)) {
-        const result = rt.call(cb.value, [null], cb.at)
+        const result = await rt.call(cb.value, [null], cb.at)
         if (is(result, "closure") || is(result, "call")) throw new FocusUnsupported(cb.at, "React 19 callback-ref cleanup functions require a separate lifecycle model.")
       }
     }
     for (const [ref, id] of next.bindings) if (previous.bindings.get(ref) !== id) this.state.refs.set(ref, host(id))
     for (const [id, cb] of next.refCallbacks) {
       if (!sameValue(previous.refCallbacks.get(id)?.value, cb.value)) {
-        const result = rt.call(cb.value, [host(id)], cb.at)
+        const result = await rt.call(cb.value, [host(id)], cb.at)
         if (is(result, "closure") || is(result, "call")) throw new FocusUnsupported(cb.at, "React 19 callback-ref cleanup functions require a separate lifecycle model.")
       }
     }
     const focused = next.hosts.get(this.state.focus)
     if (this.state.focus !== FOCUS_BROWSER && (!focused || !focused.focusable || !reachableHost(next, this.state, focused))) this.state.focus = FOCUS_BODY
-    for (const { overlay, opener } of closing) this.restore(overlay, opener, previous)
+    for (const { overlay, opener } of closing) await this.restore(overlay, opener, previous)
     for (const overlay of next.overlays.values()) {
       if (this.state.activation.includes(overlay.id) || !active(next, this.state, overlay)) continue
       this.state.openers.set(overlay.id, this.state.focus === FOCUS_BODY ? focusBefore : this.state.focus)
       this.state.activation.push(overlay.id)
-      if (overlay.driver !== "aria" && overlay.driver !== "html") this.nativeInitial(overlay)
+      if (overlay.driver !== "aria" && overlay.driver !== "html") await this.nativeInitial(overlay)
     }
     for (const item of next.hosts.values()) {
       if (!previous.hosts.has(item.id) && Boolean(item.attrs.get("autoFocus")) && new Set(["button", "input", "select", "textarea"]).has(item.tag) && item.family === "dom")
-        this.focus(item.id)
+        await this.focus(item.id)
     }
-    this.runEffects(previous, "layout")
-    this.runEffects(previous, "passive")
+    await this.runEffects(previous, "layout")
+    await this.runEffects(previous, "passive")
     for (const id of this.state.checked.keys()) if (!next.hosts.has(id)) this.state.checked.delete(id)
     for (const [id] of previous.compounds) {
       if (!next.compounds.has(id)) this.state.hooks.delete(`${id}:radix-open`)

@@ -11,9 +11,9 @@ import { apiName, calls, type Fiber } from "./runtime"
 
 type Use = ReturnType<typeof calls>[number]
 const uses = (f: Fiber) => calls(f.renderEvents).filter((c) => apiName(c.target) === "react:useImperativeHandle")
-const compute = (fiber: Fiber, s: RunState, hook: Use) => {
+const compute = async (fiber: Fiber, s: RunState, hook: Use) => {
   s.phase = "setup"
-  return invoke(fiber.rt, s, hook.frame, hook.node, hook.args[1] ?? UNDEFINED, [])
+  return await invoke(fiber.rt, s, hook.frame, hook.node, hook.args[1] ?? UNDEFINED, [])
 }
 const deps = (s: RunState, hook: Use) => {
   const value = concrete(hook.args[2] ?? UNDEFINED)
@@ -33,9 +33,9 @@ export const checkHandles = async (fiber: Fiber, initial: RunState, code: string
       unsupported("The attached handle's dependencies could not be evaluated.")
       continue
     }
-    const outputs = chain(compute(fiber, fork(initial), hook), (mounted, first) => {
+    const outputs = await chain(await compute(fiber, fork(initial), hook), async (mounted, first) => {
       const cutoff = mounted.events?.length ?? 0
-      return chain(render(rt, mounted, fiber.view.args, fiber.closure), (again) => {
+      return await chain(await render(rt, mounted, fiber.view.args, fiber.closure), async (again) => {
         const next = calls(again.events?.slice(cutoff)).filter((c) => apiName(c.target) === "react:useImperativeHandle")[ordinal]
         if (!next || next.node !== hook.node) {
           unsupported("The next render changes the handle's hook order.")
@@ -47,8 +47,8 @@ export const checkHandles = async (fiber: Fiber, initial: RunState, code: string
           return []
         }
         const current = next.args[0] ?? UNDEFINED
-        const compare = prior === null || following === null ? done(again, false) : depsMatch(again, [...prior, ref], [...following, current])
-        return chain(compare, (committing, reused) => {
+        const compare = prior === null || following === null ? done(again, false) : await depsMatch(again, [...prior, ref], [...following, current])
+        return await chain(compare, async (committing, reused) => {
           if (reused) return done(committing, { first, second: first, mode: "EqualDependencies" })
           if (following !== null) return []
           const same = knownSame(ref, current)
@@ -57,7 +57,7 @@ export const checkHandles = async (fiber: Fiber, initial: RunState, code: string
             return []
           }
           if (!same) return []
-          return chain(compute(fiber, committing, next), (end, second) => done(end, { first, second, mode: "AlwaysRun" }))
+          return await chain(await compute(fiber, committing, next), async (end, second) => done(end, { first, second, mode: "AlwaysRun" }))
         })
       })
     })

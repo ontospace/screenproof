@@ -274,7 +274,7 @@ describe("deep/jank: Z3 QF_LRA frame-budget solver", () => {
     expect(report.proofLevel).toBe("smt-proved")
     expect(report.solverStatus).toBe("unsat")
     expect(report.receipts.length).toBeGreaterThanOrEqual(1)
-    expect(verifyEngineReceipt(report.receipts[0], "screenproof/frame-budget", ["smt"]).ok).toBe(true)
+    expect(verifyEngineReceipt(report.receipts[0], "deep/jank/frame-budget-exceeded", ["smt"]).ok).toBe(true)
   })
 
   it("does not emit sync-blocker-hot-path for one-shot useLayoutEffect measurements or setTimeout debouncing", async () => {

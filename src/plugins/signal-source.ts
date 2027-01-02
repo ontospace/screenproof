@@ -24,7 +24,7 @@ export const makeSignalPlugin = (solve?: typeof import("../verify/smt").runZ3Smt
         pack: "core",
       },
     ],
-    run: (input) =>
+    run: async (input) =>
       verifySources(input, code, async (source, { program, findings, proved }) => {
         const file = source.path
         const { report, extracted } = await verifySignalSource(source.code, {

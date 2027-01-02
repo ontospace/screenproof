@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { STORAGE, Opaque, seq, siteOf, type Projection } from "./model"
 import type { Scheduler } from "./scheduler"
 import { Builtin, RecordValue, ScriptThrow, isScalar, readsOf, scalar, string, undef, type Realm, type Run, type Value } from "./values"
@@ -96,7 +96,7 @@ export class WebStorage {
     return id
   }
 
-  *get(area: Value, key: string, node: Node, frame: Frame): Run<Value | Unhandled> {
+  async *get(area: Value, key: string, node: Node, frame: Frame): Run<Value | Unhandled> {
     if (!(area instanceof StorageArea)) return unhandled
     if (methods.has(key)) return new Builtin("storage." + key, area)
     if (key === "length") return scalar([...area.cells.values()].filter((cell) => cell.value !== null).length)
@@ -105,14 +105,14 @@ export class WebStorage {
     return isScalar(value) && value.raw === null ? scalar(undefined, value.reads) : value
   }
 
-  *set(area: Value, key: string, value: Value, node: Node, frame: Frame): Run<boolean> {
+  async *set(area: Value, key: string, value: Value, node: Node, frame: Frame): Run<boolean> {
     if (!(area instanceof StorageArea)) return false
     if (key === "__proto__") throw new Opaque(node, "A Web Storage named property collides with an inherited property.", STORAGE)
     yield* this.write(area, key, string(value, node), [...readsOf(value), ...frame.reads], node, frame.realm)
     return true
   }
 
-  *call(method: Builtin, receiver: Value, args: readonly Value[], node: Node, frame: Frame): Run<Value | Unhandled> {
+  async *call(method: Builtin, receiver: Value, args: readonly Value[], node: Node, frame: Frame): Run<Value | Unhandled> {
     if (!method.name.startsWith("storage.")) return unhandled
     const area = method.receiver
     if (!(area instanceof StorageArea) || receiver !== area) throw new ScriptThrow(undefined, "TypeError", "Illegal Storage method invocation")
@@ -143,7 +143,7 @@ export class WebStorage {
     return undef
   }
 
-  private *read(area: StorageArea, key: string, node: Node, realm: Realm): Run {
+  private async *read(area: StorageArea, key: string, node: Node, realm: Realm): Run {
     yield { kind: "pause" }
     const cell = this.cell(area, key)
     const event: Snapshot = {
@@ -161,7 +161,7 @@ export class WebStorage {
     return scalar(cell.value, [event.event])
   }
 
-  private *write(area: StorageArea, key: string, value: string | null, uses: readonly number[], node: Node, realm: Realm): Run<void> {
+  private async *write(area: StorageArea, key: string, value: string | null, uses: readonly number[], node: Node, realm: Realm): Run<void> {
     yield { kind: "pause" }
     const change = this.mutate(area, key, value, uses, node, realm)
     if (change) this.changed(realm, area, key, change.previous, change.value)

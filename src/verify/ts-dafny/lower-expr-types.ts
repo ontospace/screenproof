@@ -273,24 +273,24 @@ const matchesJsTypeof = (t: IrType, typeName: string, ctx: ExprLowerCtx): boolea
 }
 
 /** Lower `typeof x === "string" | "number" | "boolean" | "undefined" | "object"` using known static types. */
-export const lowerTypeofCheck = (
+export const lowerTypeofCheck = async (
   ts: TsModule,
   left: TsExpression,
   right: TsExpression,
   op: IrBinOp,
   ctx: ExprLowerCtx,
-  lowerExpr: (e: TsExpression, c: ExprLowerCtx) => IrExpr
-): { readonly expr: IrExpr; readonly narrowPath?: string; readonly narrowInvert?: boolean } | undefined => {
+  lowerExpr: (e: TsExpression, c: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<{ readonly expr: IrExpr; readonly narrowPath?: string; readonly narrowInvert?: boolean } | undefined> => {
   if (op !== "==" && op !== "!=") return undefined
   const typeofNode = ts.isTypeOfExpression(left) && ts.isStringLiteral(right) ? left : ts.isTypeOfExpression(right) && ts.isStringLiteral(left) ? right : undefined
   const tagNode = ts.isTypeOfExpression(left) && ts.isStringLiteral(right) ? right : ts.isTypeOfExpression(right) && ts.isStringLiteral(left) ? left : undefined
   if (typeofNode === undefined || tagNode === undefined) return undefined
 
-  const target = lowerExpr(typeofNode.expression, { ...ctx, narrowedOptions: undefined })
+  const target = await lowerExpr(typeofNode.expression, { ...ctx, narrowedOptions: undefined })
   const t = resolveTypeAlias(inferExprType(target, ctx), ctx.typeDecls, true)
   const tag = tagNode.text
   const negate = op === "!="
-  const constant = (value: boolean): IrExpr => evaluateSourceOnce(target, ctx, "spTypeof", () => ({ kind: "bool", value }), t)
+  const constant = async (value: boolean): Promise<IrExpr> => await evaluateSourceOnce(target, ctx, "spTypeof", async () => ({ kind: "bool", value }), t)
 
   if (t.kind === "option") {
     const innerMatch = matchesJsTypeof(t.inner, tag, ctx)
@@ -300,11 +300,11 @@ export const lowerTypeofCheck = (
       if (tag === "object" && innerMatch === undefined) return undefined
       const positive: IrExpr =
         tag === "object" && innerMatch
-          ? evaluateSourceOnce(
+          ? await evaluateSourceOnce(
               target,
               ctx,
               "spTypeof",
-              (observed) => ({
+              async (observed) => ({
                 kind: "binop",
                 op: "||",
                 left: { ...absent, target: observed },
@@ -327,20 +327,20 @@ export const lowerTypeofCheck = (
         ...(targetKey !== undefined ? { narrowPath: targetKey, narrowInvert: negate } : {}),
       }
     }
-    if (innerMatch === false) return { expr: constant(negate) }
+    if (innerMatch === false) return { expr: await constant(negate) }
     return undefined
   }
 
   const m = matchesJsTypeof(t, tag, ctx)
   if (m === undefined) return undefined
-  if (t.kind === "prim" && t.name === "unit") return { expr: constant(negate ? !m : m) }
-  if (!m && tag !== "undefined") return { expr: constant(negate) }
+  if (t.kind === "prim" && t.name === "unit") return { expr: await constant(negate ? !m : m) }
+  if (!m && tag !== "undefined") return { expr: await constant(negate) }
   const present: IrExpr = { kind: "isVariant", target: observeOption(target, t, ctx), ctorName: "Some" }
   return { expr: (tag === "undefined") === negate ? present : { kind: "unop", op: "!", expr: present } }
 }
 
 /** Lower `Array.isArray(x)` using known static types. */
-export const lowerArrayIsArray = (arg: IrExpr, ctx: ExprLowerCtx): IrExpr | undefined => {
+export const lowerArrayIsArray = async (arg: IrExpr, ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   const t = inferExprType(arg, ctx)
   if (t.kind === "unknown" || payloadModel(t, ctx.typeDecls)) return undefined
   if (t.kind === "seq") return { kind: "isVariant", target: observeOption(arg, t, ctx), ctorName: "Some" }
@@ -348,7 +348,7 @@ export const lowerArrayIsArray = (arg: IrExpr, ctx: ExprLowerCtx): IrExpr | unde
     ctx.usePrelude("OptionIsSome")
     return { kind: "call", name: "OptionIsSome", args: [arg] }
   }
-  return evaluateSourceOnce(arg, ctx, "spIsArray", () => ({ kind: "bool", value: false }), t)
+  return await evaluateSourceOnce(arg, ctx, "spIsArray", async () => ({ kind: "bool", value: false }), t)
 }
 
 /** Resolve a discriminated union check like `msg.kind === "inc"` into `msg.Msg_Inc?`. */
@@ -382,9 +382,9 @@ export const resolveSwitchDiscriminatedVariant = (
 }
 
 /** Lower a JavaScript object literal with its contextual type, if any. */
-export const lowerObjectLiteral = (
+export const lowerObjectLiteral = async (
   _ts: TsModule,
-  expr: import("typescript").ObjectLiteralExpression,
+  expr: import("../../lang/ts").ObjectLiteralExpression,
   ctx: ExprLowerCtx,
-  lowerExpr: (e: TsExpression, c: ExprLowerCtx) => IrExpr
-): IrExpr => lowerRecordExpression(expr, ctx, lowerExpr, inferExprType)
+  lowerExpr: (e: TsExpression, c: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<IrExpr> => await lowerRecordExpression(expr, ctx, lowerExpr, inferExprType)

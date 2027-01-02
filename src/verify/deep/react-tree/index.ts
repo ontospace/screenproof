@@ -20,7 +20,7 @@ export interface ReactTreeSourceFile {
   readonly path: string
   readonly code: string
   readonly imports?: ReadonlyMap<string, string>
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../../lang/ts").SourceFile
 }
 
 /** Shared options for deep React-tree verification passes. */
@@ -44,7 +44,7 @@ export interface ReactTreeDeepOptions {
 }
 
 /** Fast AST node name lookup avoiding `getText(sf)` trivia scanning for identifiers and property chains. */
-export const fastCalleeName = (ts: typeof import("typescript"), expr: import("typescript").Expression): string => {
+export const fastCalleeName = (ts: typeof import("../../../lang/ts"), expr: import("../../../lang/ts").Expression): string => {
   if (ts.isIdentifier(expr)) return expr.text
   if (ts.isPropertyAccessExpression(expr)) {
     const base = ts.isIdentifier(expr.expression) ? expr.expression.text : fastCalleeName(ts, expr.expression)
@@ -54,7 +54,7 @@ export const fastCalleeName = (ts: typeof import("typescript"), expr: import("ty
 }
 
 /** Fast AST node text lookup using `.text` for identifiers before falling back to `getText(sf)`. */
-export const fastNodeText = (ts: typeof import("typescript"), sf: import("typescript").SourceFile, node: import("typescript").Node): string => {
+export const fastNodeText = (ts: typeof import("../../../lang/ts"), sf: import("../../../lang/ts").SourceFile, node: import("../../../lang/ts").Node): string => {
   if (ts.isIdentifier(node)) return node.text
   if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) return `${node.expression.text}.${node.name.text}`
   return node.getText(sf)
@@ -170,7 +170,7 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
  * bailout/memo/context/strict-mode contracts, refs lifecycle, transitions/suspense/error-boundary,
  * and reconciliation/hydration/Activity/Flight/flushSync contracts.
  */
-const resolveAstCache = (opts: ReactTreeDeepOptions, ts: typeof import("typescript") | undefined): SharedAstCache | undefined =>
+const resolveAstCache = (opts: ReactTreeDeepOptions, ts: typeof import("../../../lang/ts") | undefined): SharedAstCache | undefined =>
   opts.astCache ?? (ts !== undefined ? createAstCache(ts) : undefined)
 
 const withSharedOpts = (opts: ReactTreeDeepOptions, astCache: SharedAstCache | undefined): ReactTreeDeepOptions => ({
@@ -200,7 +200,7 @@ export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[],
   const ts = opts.astCache === undefined ? await loadTypeScript() : undefined
   const sharedOpts = withSharedOpts(opts, resolveAstCache(opts, ts))
   const checks = opts.reactTreeGroup === "a" ? groupA : opts.reactTreeGroup === "b" ? groupB : [...groupA, ...groupB]
-  const results = await Promise.all(checks.map((check) => check(files, sharedOpts)))
+  const results = await Promise.all(checks.map(async (check) => check(files, sharedOpts)))
   const selected = (id: string) => !opts.enabledRuleIds || isSelected(id, opts.enabledRuleIds)
   const findings = results.flatMap((r) => r.findings).filter((f) => selected("deep/react/" + f.code))
   const proved = results.flatMap((r) => r.proved).filter((p) => p.ruleId !== undefined && selected(p.ruleId))

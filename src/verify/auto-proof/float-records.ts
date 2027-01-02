@@ -27,9 +27,9 @@ export const fieldHistory = (m: FloatModel, o: StoredObject, key: Value): Value 
   return found
 }
 
-export const dynamicProperty = (m: FloatModel, s: FlowState, obj: Value, key: Value, item: Value) => {
+export const dynamicProperty = async (m: FloatModel, s: FlowState, obj: Value, key: Value, item: Value) => {
   const exact = literalKey(key)
-  if (exact !== undefined) return setProperty(m, s, obj, exact, item)
+  if (exact !== undefined) return await setProperty(m, s, obj, exact, item)
   if (obj.kind !== "ref") return
   const prior = s.heap.get(obj.id)
   if (!prior || prior.kind !== "record" || prior.frozen) return
@@ -49,12 +49,12 @@ export const dynamicProperty = (m: FloatModel, s: FlowState, obj: Value, key: Va
   return TRUE
 }
 
-const spread = (m: FloatModel, s: FlowState, obj: Value, other: Value) => {
+const spread = async (m: FloatModel, s: FlowState, obj: Value, other: Value) => {
   if (constOf(nullish(other)) === true) return
   if (obj.kind !== "ref" || !s.heap.has(obj.id)) return
   const source = other.kind === "ref" ? s.heap.get(other.id) : undefined
   if (other.kind === "string" && other.text !== undefined) {
-    for (let i = 0; i < other.text.length; i++) setProperty(m, s, obj, String(i), textValue(other.text[i]!))
+    for (let i = 0; i < other.text.length; i++) await setProperty(m, s, obj, String(i), textValue(other.text[i]!))
     return
   }
   if (other.kind === "number" || other.kind === "bool" || other.kind === "symbol") return
@@ -75,47 +75,47 @@ const spread = (m: FloatModel, s: FlowState, obj: Value, other: Value) => {
     return
   }
   if (source.computed) {
-    for (const { key, item } of source.computed) dynamicProperty(m, s, obj, key, item)
+    for (const { key, item } of source.computed) await dynamicProperty(m, s, obj, key, item)
     return
   }
   for (const [name, item] of enumerableClassFields(source)) {
     if (source.kind === "array" && typeof name === "string" && source.holes?.includes(Number(name))) continue
-    setProperty(m, s, obj, name, item)
+    await setProperty(m, s, obj, name, item)
   }
 }
 
-export const bindObjectLiteral = (host: ExprHost, expr: import("typescript").ObjectLiteralExpression, s: FlowState, frame?: Frame): ExprFlow[] => {
+export const bindObjectLiteral = async (host: ExprHost, expr: import("../../lang/ts").ObjectLiteralExpression, s: FlowState, frame?: Frame): Promise<ExprFlow[]> => {
   const { model: m } = host,
     { ts } = m
-  let paths = one(s, m.allocate(s, "record", expr.getText()))
+  let paths = await one(s, m.allocate(s, "record", expr.getText()))
   for (const p of expr.properties) {
-    paths = step(paths, (state, obj) => {
+    paths = await step(paths, async (state, obj) => {
       if (ts.isSpreadAssignment(p)) {
-        return step(evaluate(host, p.expression, state, frame), (st, rhs) => {
-          spread(m, st, obj, rhs)
-          return one(st, obj)
+        return await step(await evaluate(host, p.expression, state, frame), async (st, rhs) => {
+          await spread(m, st, obj, rhs)
+          return await one(st, obj)
         })
       }
-      const keys = ts.isComputedPropertyName(p.name) ? evaluate(host, p.name.expression, state, frame) : one(state, textValue(p.name.text))
-      return step(keys, (st, key) => {
-        const put = (next: FlowState, item: Value) => {
+      const keys = ts.isComputedPropertyName(p.name) ? await evaluate(host, p.name.expression, state, frame) : await one(state, textValue(p.name.text))
+      return await step(keys, async (st, key) => {
+        const put = async (next: FlowState, item: Value) => {
           if (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && literalKey(key) === "__proto__") {
             if (obj.kind === "ref" && next.heap.has(obj.id) && item.kind !== "nil") next.heap.edit(obj.id).openFields = true
-          } else dynamicProperty(m, next, obj, key, item)
-          return one(next, obj)
+          } else await dynamicProperty(m, next, obj, key, item)
+          return await one(next, obj)
         }
-        if (ts.isMethodDeclaration(p)) return put(st, value({ kind: "fn", fn: p, allocation: {}, scope: host.lexical?.scope ?? frame?.scope }))
-        if (ts.isPropertyAssignment(p)) return step(evaluate(host, p.initializer, st, frame), put)
-        if (ts.isShorthandPropertyAssignment(p)) return step(evaluate(host, p.name, st, frame), put)
+        if (ts.isMethodDeclaration(p)) return await put(st, value({ kind: "fn", fn: p, allocation: {}, scope: host.lexical?.scope ?? frame?.scope }))
+        if (ts.isPropertyAssignment(p)) return await step(await evaluate(host, p.initializer, st, frame), put)
+        if (ts.isShorthandPropertyAssignment(p)) return await step(await evaluate(host, p.name, st, frame), put)
         if (ts.isGetAccessorDeclaration(p)) {
           const label = literalKey(key)
           if (obj.kind === "ref" && st.heap.has(obj.id) && label !== undefined) {
             const o = st.heap.edit(obj.id)
             o.getters = new Map([...(o.getters ?? []), [label, p]])
-            return put(st, m.unknown("accessor " + String(label)))
+            return await put(st, m.unknown("accessor " + String(label)))
           }
         }
-        return put(st, m.unknown("accessor result"))
+        return await put(st, m.unknown("accessor result"))
       })
     })
   }

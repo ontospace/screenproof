@@ -1,4 +1,6 @@
-import type { BindingName, Declaration, Expression, FunctionLikeDeclaration, Node, Symbol } from "typescript"
+import { forEachAsync } from "../../lang/ts/async"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import type { BindingName, Declaration, Expression, FunctionLikeDeclaration, Node, Symbol } from "../../lang/ts"
 import { unwrapExpr, type TsModule } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { checked, Environment, FocusUnsupported, frozenRecords, is, isArray, record, unknown, type Closure, type PackageValue, type Runtime, type Value } from "./runtime"
@@ -11,12 +13,12 @@ const packageOfDeclaration = (program: DataflowProgram, decl: Declaration): Pack
   if (ts.isImportSpecifier(decl)) {
     const clause = decl.parent.parent
     const spec = clause.parent.moduleSpecifier
-    if (!decl.isTypeOnly && !clause.isTypeOnly && ts.isStringLiteral(spec)) return { kind: "package", from: spec.text, names: [(decl.propertyName ?? decl.name).text] }
+    if (!decl.isTypeOnly && !isTypeOnlyImport(clause) && ts.isStringLiteral(spec)) return { kind: "package", from: spec.text, names: [(decl.propertyName ?? decl.name).text] }
   }
   if (ts.isNamespaceImport(decl) || ts.isImportClause(decl)) {
     const clause = ts.isNamespaceImport(decl) ? decl.parent : decl
     const spec = clause.parent.moduleSpecifier
-    if (!clause.isTypeOnly && ts.isStringLiteral(spec)) {
+    if (!isTypeOnlyImport(clause) && ts.isStringLiteral(spec)) {
       return { kind: "package", from: spec.text, names: ts.isNamespaceImport(decl) ? [] : ["default"] }
     }
   }
@@ -28,9 +30,9 @@ const packageOfDeclaration = (program: DataflowProgram, decl: Declaration): Pack
   return undefined
 }
 
-export const imported = (program: DataflowProgram, node: Node): PackageValue | undefined => {
+export const imported = async (program: DataflowProgram, node: Node): Promise<PackageValue | undefined> => {
   const { ts, checker } = program
-  let symbol = checker.getSymbolAtLocation(node)
+  let symbol = await checker.getSymbolAtLocation(node)
   const seen = new Set<Symbol>()
   let fallback: PackageValue | undefined
   while (symbol && !seen.has(symbol)) {
@@ -39,14 +41,14 @@ export const imported = (program: DataflowProgram, node: Node): PackageValue | u
     const next = declaration && packageOfDeclaration(program, declaration)
     if (next) fallback = next
     if (!declaration || (symbol.flags & ts.SymbolFlags.Alias) === 0) break
-    symbol = checker.getImmediateAliasedSymbol(symbol)
+    symbol = await checker.getImmediateAliasedSymbol(symbol)
   }
   return fallback
 }
 
-export const callable = (program: DataflowProgram, node: Node): FunctionLikeDeclaration | undefined => {
+export const callable = async (program: DataflowProgram, node: Node): Promise<FunctionLikeDeclaration | undefined> => {
   const { ts } = program
-  const symbol = program.symbolOf(node)
+  const symbol = await program.symbolOf(node)
   const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
   if (!declaration) return undefined
   if (isFunction(ts, declaration) && declaration.body) return declaration
@@ -57,10 +59,11 @@ export const callable = (program: DataflowProgram, node: Node): FunctionLikeDecl
   return undefined
 }
 
-export const identifier = (rt: Runtime, node: Node, env: Environment): Value => {
+export const identifier = async (rt: Runtime, node: Node, env: Environment): Promise<Value> => {
   const { ts, checker } = rt.program
-  const symbol = ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent) : rt.program.symbolOf(node)
-  const raw = checker.getSymbolAtLocation(node)
+  const symbol =
+    ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) ? await checker.getShorthandAssignmentValueSymbol(node.parent) : await rt.program.symbolOf(node)
+  const raw = await checker.getSymbolAtLocation(node)
   const owner = symbol && env.owner(symbol)
   if (symbol && owner) return owner.values.get(symbol)
   const rawOwner = raw && env.owner(raw)
@@ -86,9 +89,9 @@ export const identifier = (rt: Runtime, node: Node, env: Environment): Value => 
       rt.initializing.add(symbol)
       try {
         const moduleEnv = new Environment()
-        const value = rt.evaluate(binding.initializer, moduleEnv)
+        const value = await rt.evaluate(binding.initializer, moduleEnv)
         if (destructure) {
-          bind(rt, binding.name, value, moduleEnv)
+          await bind(rt, binding.name, value, moduleEnv)
           for (const [key, part] of moduleEnv.values) rt.globals.set(key, part)
         } else rt.globals.set(symbol, value)
         return rt.globals.get(symbol)
@@ -97,7 +100,7 @@ export const identifier = (rt: Runtime, node: Node, env: Environment): Value => 
       }
     }
   }
-  const imp = imported(rt.program, node)
+  const imp = await imported(rt.program, node)
   if (imp) return imp
   const name = ts.isIdentifier(node) ? node.text : node.getText()
   if (!local) {
@@ -121,13 +124,13 @@ export const identifier = (rt: Runtime, node: Node, env: Environment): Value => 
   return unknown(`The value of '${name}' is unavailable for focus analysis.`)
 }
 
-export const moduleMember = (rt: Runtime, receiver: PackageValue, key: string, at: Node): Value => {
+export const moduleMember = async (rt: Runtime, receiver: PackageValue, key: string, at: Node): Promise<Value> => {
   const { checker, ts, program } = rt.program
   if (!receiver.from.startsWith("local:")) return { ...receiver, names: [...receiver.names, key] }
   const source = program.getSourceFile(receiver.from.slice("local:".length))
-  const module = source && checker.getSymbolAtLocation(source)
-  const entry = module && checker.getExportsOfModule(module).find((candidate) => candidate.name === key)
-  const original = entry && (entry.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(entry) : entry
+  const module = source && (await checker.getSymbolAtLocation(source))
+  const entry = module && (await checker.getExportsOfModule(module)).find((candidate) => candidate.name === key)
+  const original = entry && (entry.flags & ts.SymbolFlags.Alias) !== 0 ? await checker.getAliasedSymbol(entry) : entry
   const declaration = original?.valueDeclaration ?? original?.declarations?.[0]
   if (
     declaration &&
@@ -135,7 +138,7 @@ export const moduleMember = (rt: Runtime, receiver: PackageValue, key: string, a
     declaration.name &&
     ts.isIdentifier(declaration.name)
   ) {
-    return identifier(rt, declaration.name, new Environment())
+    return await identifier(rt, declaration.name, new Environment())
   }
   if (entry)
     for (const alias of entry.declarations ?? []) {
@@ -145,10 +148,10 @@ export const moduleMember = (rt: Runtime, receiver: PackageValue, key: string, a
   throw new FocusUnsupported(at, `Cannot resolve module export '${key}'.`)
 }
 
-export const bind = (rt: Runtime, name: BindingName, value: Value, env: Environment): void => {
+export const bind = async (rt: Runtime, name: BindingName, value: Value, env: Environment): Promise<void> => {
   const { ts } = rt.program
   if (ts.isIdentifier(name)) {
-    const symbol = rt.program.symbolOf(name)
+    const symbol = await rt.program.symbolOf(name)
     if (!symbol) throw new FocusUnsupported(name, "Cannot resolve a focus binding.")
     env.values.set(symbol, value)
     return
@@ -156,41 +159,41 @@ export const bind = (rt: Runtime, name: BindingName, value: Value, env: Environm
   if (ts.isArrayBindingPattern(name)) {
     if (!isArray(value)) {
       if (is(value, "unknown")) {
-        for (const element of name.elements) if (!ts.isOmittedExpression(element)) bind(rt, element.name, value, env)
+        for (const element of name.elements) if (!ts.isOmittedExpression(element)) await bind(rt, element.name!, value, env)
         return
       }
       throw new FocusUnsupported(name, "Can only destructure known iterable values in a focus path.")
     }
-    name.elements.forEach((element, i) => {
+    await forEachAsync(name.elements, async (element, i) => {
       if (ts.isOmittedExpression(element)) return
       const part = element.dotDotDotToken ? value.slice(i) : value[i]
-      bind(rt, element.name, part === undefined && element.initializer ? rt.evaluate(element.initializer, env) : part, env)
+      await bind(rt, element.name!, part === undefined && element.initializer ? await rt.evaluate(element.initializer, env) : part, env)
     })
     return
   }
   const used = new Set<string>()
   for (const element of name.elements) {
-    const keyNode = element.propertyName ?? element.name
+    const keyNode = element.propertyName ?? element.name!
     if (element.dotDotDotToken) {
       const rest = is(value, "record")
         ? record(new Map([...value.fields].filter(([key]) => !used.has(key))))
         : unknown("Cannot determine object rest properties in this focus path.")
-      bind(rt, element.name, rest, env)
+      await bind(rt, element.name!, rest, env)
       continue
     }
     const key = ts.isIdentifier(keyNode) || ts.isStringLiteral(keyNode) || ts.isNumericLiteral(keyNode) ? keyNode.text : undefined
     if (key === undefined) throw new FocusUnsupported(element, "Computed binding is outside the focus model.")
     used.add(key)
-    const part = rt.member(value, key, element)
-    bind(rt, element.name, part === undefined && element.initializer ? rt.evaluate(element.initializer, env) : part, env)
+    const part = await rt.member(value, key, element)
+    await bind(rt, element.name!, part === undefined && element.initializer ? await rt.evaluate(element.initializer, env) : part, env)
   }
 }
 
-export const assign = (rt: Runtime, left: Expression, value: Value, env: Environment): Value => {
+export const assign = async (rt: Runtime, left: Expression, value: Value, env: Environment): Promise<Value> => {
   const { ts } = rt.program
   const target = unwrapExpr(ts, left)
   if (ts.isIdentifier(target)) {
-    const symbol = rt.program.symbolOf(target)
+    const symbol = await rt.program.symbolOf(target)
     const owner = symbol && env.owner(symbol)
     if (!symbol) throw new FocusUnsupported(target, "Cannot resolve an assignment in this focus path.")
     const module = rt.phase === "module" && rt.globals.has(symbol)
@@ -203,8 +206,8 @@ export const assign = (rt: Runtime, left: Expression, value: Value, env: Environ
     return value
   }
   if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-    const receiver = checked(rt.evaluate(target.expression, env), target)
-    const name = ts.isPropertyAccessExpression(target) ? target.name.text : rt.evaluate(target.argumentExpression, env)
+    const receiver = checked(await rt.evaluate(target.expression, env), target)
+    const name = ts.isPropertyAccessExpression(target) ? target.name.text : await rt.evaluate(target.argumentExpression, env)
     if (
       rt.phase === "module" &&
       is(receiver, "record") &&

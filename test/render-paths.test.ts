@@ -1,10 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, test } from "bun:test"
-import ts from "typescript"
 import { branch, cap, expandPaths, initialState } from "../src/verify/hydration/render-ir"
 import { verifyRenderCostSource } from "../src/verify/render-cost"
 
-test("lazy render expansion preserves the prefix and the coverage flag for every partition of four inputs", () => {
-  const node = ts.createSourceFile("entry.tsx", "const x = 0", ts.ScriptTarget.Latest, true).statements[0]!
+test("lazy render expansion preserves the prefix and the coverage flag for every partition of four inputs", async () => {
+  const node = (await parseSource("entry.tsx", "const x = 0")).statements[0]!
   const state = initialState("entry.tsx")
   const rows = [0, 1, 2, 3]
   for (let pattern = 0; pattern < 81; pattern++) {
@@ -15,7 +15,7 @@ test("lazy render expansion preserves the prefix and the coverage flag for every
       const expected = cap(limits, node, rows.flatMap(expand))
       const issues = messages.splice(0)
       let visits = 0
-      const result = expandPaths(limits, node, rows, (i) => {
+      const result = await expandPaths(limits, node, rows, async (i) => {
         visits++
         return expand(i)
       })

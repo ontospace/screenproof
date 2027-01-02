@@ -26,7 +26,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
     [...DEEP_PLUGINS, ...frameworkAnalyses("deep")].flatMap((p) => p.rules),
     {
       ...opts,
-      astCache: opts.astCache ?? new Map<string, import("typescript").SourceFile>(),
+      astCache: opts.astCache ?? new Map<string, import("../lang/ts").SourceFile>(),
       enabledRuleIds: opts.enabledRuleIds ?? new Set(["*"]),
     },
     "deep"

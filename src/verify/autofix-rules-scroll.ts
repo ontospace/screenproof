@@ -1,5 +1,6 @@
 // A listener can become passive only when the registration and callback are understood.
-import type { ArrowFunction, CallExpression, Expression, FunctionExpression, Identifier, Node, PropertyAccessExpression, Symbol, TypeReferenceNode } from "typescript"
+import { everyAsync } from "../lang/ts/async"
+import type { ArrowFunction, CallExpression, Expression, FunctionExpression, Identifier, Node, PropertyAccessExpression, Symbol, TypeReferenceNode } from "../lang/ts"
 import { unwrapExpr } from "./ast-utils"
 import {
   insert,
@@ -19,40 +20,41 @@ import { cancelableScroll } from "./deep/jank/browser-schedule"
 
 const nativeTargetTypes = new Set(["Element", "HTMLElement", "HTMLDivElement", "HTMLCanvasElement", "Document", "Window"])
 
-const isNativeTargetAnnotation = (ctx: FixContext, type: TypeReferenceNode): boolean =>
-  ctx.ts.isIdentifier(type.typeName) && nativeTargetTypes.has(type.typeName.text) && isGlobalIdentifier(ctx, type.typeName, type.typeName.text)
+const isNativeTargetAnnotation = async (ctx: FixContext, type: TypeReferenceNode): Promise<boolean> =>
+  ctx.ts.isIdentifier(type.typeName) && nativeTargetTypes.has(type.typeName.text) && (await isGlobalIdentifier(ctx, type.typeName, type.typeName.text))
 
-const nativeTarget = (ctx: FixContext, expression: Expression, visited = new Set<Node>()): boolean => {
+const nativeTarget = async (ctx: FixContext, expression: Expression, visited = new Set<Node>()): Promise<boolean> => {
   const { ts } = ctx
   const inner = unwrapExpr(ts, expression)
   if (visited.has(inner)) return false
   visited.add(inner)
-  if (isGlobalIdentifier(ctx, inner, "window") || isGlobalIdentifier(ctx, inner, "document")) return true
-  if (ts.isPropertyAccessExpression(inner) && !inner.questionDotToken) return inner.name.text === "body" && isGlobalIdentifier(ctx, inner.expression, "document")
+  if ((await isGlobalIdentifier(ctx, inner, "window")) || (await isGlobalIdentifier(ctx, inner, "document"))) return true
+  if (ts.isPropertyAccessExpression(inner) && !inner.questionDotToken) return inner.name.text === "body" && (await isGlobalIdentifier(ctx, inner.expression, "document"))
   if (ts.isCallExpression(inner) && !inner.questionDotToken)
     return (
       ts.isPropertyAccessExpression(inner.expression) &&
       !inner.expression.questionDotToken &&
       ["createElement", "getElementById", "querySelector"].includes(inner.expression.name.text) &&
-      !hasMemberWrite(ctx, inner.expression.name.text) &&
-      isGlobalIdentifier(ctx, inner.expression.expression, "document")
+      !(await hasMemberWrite(ctx, inner.expression.name.text)) &&
+      (await isGlobalIdentifier(ctx, inner.expression.expression, "document"))
     )
   if (!ts.isIdentifier(inner)) return false
-  const symbol = ctx.program.checker.getSymbolAtLocation(inner)
+  const symbol = await ctx.program.checker.getSymbolAtLocation(inner)
   const decl = symbol?.valueDeclaration
   if (!symbol || !decl) return false
-  if (ts.isParameter(decl)) return decl.type !== undefined && ts.isTypeReferenceNode(decl.type) && isNativeTargetAnnotation(ctx, decl.type) && isUnassignedBinding(ctx, symbol)
-  return ts.isVariableDeclaration(decl) && (decl.parent.flags & ts.NodeFlags.Const) !== 0 && decl.initializer !== undefined && nativeTarget(ctx, decl.initializer, visited)
+  if (ts.isParameter(decl))
+    return decl.type !== undefined && ts.isTypeReferenceNode(decl.type) && (await isNativeTargetAnnotation(ctx, decl.type)) && (await isUnassignedBinding(ctx, symbol))
+  return ts.isVariableDeclaration(decl) && (decl.parent.flags & ts.NodeFlags.Const) !== 0 && decl.initializer !== undefined && (await nativeTarget(ctx, decl.initializer, visited))
 }
 
 const listenerCall = (ctx: FixContext, node: Node): node is CallExpression & { readonly expression: PropertyAccessExpression } =>
   ctx.ts.isCallExpression(node) && ctx.ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "addEventListener"
 
-const callbackFor = (ctx: FixContext, arg: Expression): ArrowFunction | FunctionExpression | undefined => {
+const callbackFor = async (ctx: FixContext, arg: Expression): Promise<ArrowFunction | FunctionExpression | undefined> => {
   const inner = unwrapExpr(ctx.ts, arg)
   if (isInlineFunction(ctx.ts, inner)) return inner
   if (!ctx.ts.isIdentifier(inner)) return undefined
-  const declaration = ctx.program.checker.getSymbolAtLocation(inner)?.valueDeclaration
+  const declaration = (await ctx.program.checker.getSymbolAtLocation(inner))?.valueDeclaration
   if (!declaration || !ctx.ts.isVariableDeclaration(declaration) || (declaration.parent.flags & ctx.ts.NodeFlags.Const) === 0) return undefined
   const init = declaration.initializer
   return isInlineFunction(ctx.ts, init) ? init : undefined
@@ -67,42 +69,43 @@ const primitive = (ctx: FixContext, node: Expression): boolean =>
   node.kind === ctx.ts.SyntaxKind.FalseKeyword ||
   node.kind === ctx.ts.SyntaxKind.NullKeyword
 
-const passiveArg = (ctx: FixContext, arg: Expression, event: Symbol | undefined): boolean => {
+const passiveArg = async (ctx: FixContext, arg: Expression, event: Symbol | undefined): Promise<boolean> => {
   const inner = unwrapExpr(ctx.ts, arg)
   if (primitive(ctx, inner)) return true
   return (
     event !== undefined &&
     ctx.ts.isPropertyAccessExpression(inner) &&
     ctx.ts.isIdentifier(inner.expression) &&
-    isBinding(ctx, inner.expression, event) &&
+    (await isBinding(ctx, inner.expression, event)) &&
     eventScalars.has(inner.name.text)
   )
 }
 
-const passiveExpression = (ctx: FixContext, expression: Expression, event: Symbol | undefined): boolean => {
+const passiveExpression = async (ctx: FixContext, expression: Expression, event: Symbol | undefined): Promise<boolean> => {
   const expr = unwrapExpr(ctx.ts, expression)
-  if (passiveArg(ctx, expr, event)) return true
+  if (await passiveArg(ctx, expr, event)) return true
   if (!ctx.ts.isCallExpression(expr) || !ctx.ts.isPropertyAccessExpression(expr.expression)) return false
   const callee = expr.expression
   return (
     ["debug", "info", "log", "warn", "error"].includes(callee.name.text) &&
-    isGlobalIdentifier(ctx, callee.expression, "console") &&
-    !hasMemberWrite(ctx, callee.name.text) &&
-    expr.arguments.every((arg) => passiveArg(ctx, arg, event))
+    (await isGlobalIdentifier(ctx, callee.expression, "console")) &&
+    !(await hasMemberWrite(ctx, callee.name.text)) &&
+    (await everyAsync(expr.arguments, async (arg) => await passiveArg(ctx, arg, event)))
   )
 }
 
-const callbackCannotCancel = (ctx: FixContext, argument: Expression): boolean => {
-  const callback = callbackFor(ctx, argument)
+const callbackCannotCancel = async (ctx: FixContext, argument: Expression): Promise<boolean> => {
+  const callback = await callbackFor(ctx, argument)
   if (!callback || !isSynchronousCallback(ctx.ts, callback) || callback.parameters.length > 1) return false
   const parameter = callback.parameters[0]
   if (parameter && (!ctx.ts.isIdentifier(parameter.name) || parameter.initializer !== undefined || parameter.dotDotDotToken !== undefined)) return false
-  const event = parameter ? ctx.program.checker.getSymbolAtLocation(parameter.name as Identifier) : undefined
-  if (!ctx.ts.isBlock(callback.body)) return passiveExpression(ctx, callback.body, event)
-  return callback.body.statements.every(
-    (stmt) =>
-      (ctx.ts.isExpressionStatement(stmt) && passiveExpression(ctx, stmt.expression, event)) ||
-      (ctx.ts.isReturnStatement(stmt) && (stmt.expression === undefined || passiveExpression(ctx, stmt.expression, event)))
+  const event = parameter ? await ctx.program.checker.getSymbolAtLocation(parameter.name as Identifier) : undefined
+  if (!ctx.ts.isBlock(callback.body)) return await passiveExpression(ctx, callback.body, event)
+  return await everyAsync(
+    callback.body.statements,
+    async (stmt) =>
+      (ctx.ts.isExpressionStatement(stmt) && (await passiveExpression(ctx, stmt.expression, event))) ||
+      (ctx.ts.isReturnStatement(stmt) && (stmt.expression === undefined || (await passiveExpression(ctx, stmt.expression, event))))
   )
 }
 
@@ -130,12 +133,12 @@ const passiveOptionsEdit = (ctx: FixContext, argument: Expression): TextEdit | u
   return insert(at, `${whitespace}passive: true${suffix}${after}`)
 }
 
-export const fixNonPassiveScrollListener = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const call = uniqueAtSite(ctx, site, (node): node is CallExpression & { readonly expression: PropertyAccessExpression } => listenerCall(ctx, node))
+export const fixNonPassiveScrollListener = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const call = await uniqueAtSite(ctx, site, (node): node is CallExpression & { readonly expression: PropertyAccessExpression } => listenerCall(ctx, node))
   if (!call || call.questionDotToken || call.expression.questionDotToken || call.arguments.length < 2 || call.arguments.length > 3) return []
   const [eventArg, callback, options] = call.arguments
   if (!eventArg || !ctx.ts.isStringLiteralLike(eventArg) || !callback || !cancelableScroll(eventArg.text, "")) return []
-  if (hasMemberWrite(ctx, "addEventListener") || !nativeTarget(ctx, call.expression.expression) || !callbackCannotCancel(ctx, callback)) return []
+  if ((await hasMemberWrite(ctx, "addEventListener")) || !(await nativeTarget(ctx, call.expression.expression)) || !(await callbackCannotCancel(ctx, callback))) return []
   const edit = options === undefined ? insert(callback.end, ", { passive: true }") : passiveOptionsEdit(ctx, options)
   return edit === undefined ? [] : [edit]
 }

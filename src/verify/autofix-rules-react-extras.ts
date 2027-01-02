@@ -1,5 +1,6 @@
 // Fix a provably stable list identity or return a known disposer to React.
-import type { ArrayLiteralExpression, CallExpression, Expression, Identifier, Node, Statement } from "typescript"
+import { everyAsync } from "../lang/ts/async"
+import type { ArrayLiteralExpression, CallExpression, Expression, Identifier, Node, Statement } from "../lang/ts"
 import { unwrapExpr } from "./ast-utils"
 import { effectCallbackOf, hasOwnReturn } from "./autofix-react-bindings"
 import { isJsxOpen, jsxAttrs, type JsxOpen } from "./autofix-rules-dom"
@@ -18,7 +19,7 @@ import {
   type TextEdit,
 } from "./autofix-ast"
 
-const jsxMapCallback = (ctx: FixContext, jsx: JsxOpen): import("typescript").ArrowFunction | undefined => {
+const jsxMapCallback = (ctx: FixContext, jsx: JsxOpen): import("../lang/ts").ArrowFunction | undefined => {
   const { ts } = ctx
   let element: Node = ts.isJsxOpeningElement(jsx) ? jsx.parent : jsx
   while (ts.isParenthesizedExpression(element.parent)) element = element.parent
@@ -26,7 +27,7 @@ const jsxMapCallback = (ctx: FixContext, jsx: JsxOpen): import("typescript").Arr
   return ts.isArrowFunction(callback) && callback.body === element && isSynchronousCallback(ts, callback) ? callback : undefined
 }
 
-const literalMap = (ctx: FixContext, callback: import("typescript").ArrowFunction): ArrayLiteralExpression | undefined => {
+const literalMap = (ctx: FixContext, callback: import("../lang/ts").ArrowFunction): ArrayLiteralExpression | undefined => {
   const { ts } = ctx
   const call = callback.parent
   if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments[0] !== callback) return undefined
@@ -69,8 +70,8 @@ const itemKey = (ctx: FixContext, items: ArrayLiteralExpression, item: Identifie
 }
 
 /** Use key strings that are unique within a fresh literal array on every render. */
-export const fixListKey = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const open = uniqueAtSite(ctx, site, (node): node is JsxOpen => isJsxOpen(ctx, node) && jsxMapCallback(ctx, node) !== undefined)
+export const fixListKey = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const open = await uniqueAtSite(ctx, site, (node): node is JsxOpen => isJsxOpen(ctx, node) && jsxMapCallback(ctx, node) !== undefined)
   if (!open) return []
   const attrs = jsxAttrs(ctx, open)
   const callback = jsxMapCallback(ctx, open)
@@ -86,20 +87,21 @@ export const fixListKey = (ctx: FixContext, site: FindingSite): TextEdit[] => {
   const current = old.initializer
   if (!second || !ctx.ts.isIdentifier(second.name) || !current || !ctx.ts.isJsxExpression(current) || !current.expression) return []
   const expression = unwrapExpr(ctx.ts, current.expression)
-  const index = ctx.program.checker.getSymbolAtLocation(second.name)
-  if (!index || !ctx.ts.isIdentifier(expression) || !isBinding(ctx, expression, index)) return []
+  const index = await ctx.program.checker.getSymbolAtLocation(second.name)
+  if (!index || !ctx.ts.isIdentifier(expression) || !(await isBinding(ctx, expression, index))) return []
   // Read the key before any other JSX attribute can mutate the current item.
   return open.attributes.properties[0] === old ? [replaceNode(ctx, expression, key)] : []
 }
 
-const literalDisposer = (ctx: FixContext, call: CallExpression): boolean => {
+const literalDisposer = async (ctx: FixContext, call: CallExpression): Promise<boolean> => {
   const { ts } = ctx
   if (!ts.isIdentifier(call.expression) || call.questionDotToken) return false
-  const symbol = ctx.program.checker.getSymbolAtLocation(call.expression)
+  const symbol = await ctx.program.checker.getSymbolAtLocation(call.expression)
   const declaration = symbol?.valueDeclaration
   if (!symbol || !declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body || declaration.asteriskToken || !ts.isSourceFile(declaration.parent)) return false
-  const stable = collectNodes(ctx, ctx.sf, ts.isIdentifier).every(
-    (id) => id === declaration.name || !isBinding(ctx, id, symbol) || (ts.isCallExpression(id.parent) && id.parent.expression === id)
+  const stable = await everyAsync(
+    await collectNodes(ctx, ctx.sf, ts.isIdentifier),
+    async (id) => id === declaration.name || !(await isBinding(ctx, id, symbol)) || (ts.isCallExpression(id.parent) && id.parent.expression === id)
   )
   if (!stable) return false
   if (!ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === "screenproof-cleanup")) return false
@@ -108,9 +110,9 @@ const literalDisposer = (ctx: FixContext, call: CallExpression): boolean => {
   if (!last || !ts.isReturnStatement(last) || !last.expression || hasOwnReturn(ctx, declaration.body, last)) return false
   const dispose = unwrapExpr(ts, last.expression)
   if (!isInlineFunction(ts, dispose) || !isSynchronousCallback(ts, dispose) || dispose.parameters.length !== 0) return false
-  const signature = ctx.program.checker.getSignatureFromDeclaration(dispose)
+  const signature = await ctx.program.checker.getSignatureFromDeclaration(dispose)
   if (!signature) return false
-  return (ctx.program.checker.getReturnTypeOfSignature(signature).flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) !== 0
+  return ((await ctx.program.checker.getReturnTypeOfSignature(signature)).flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) !== 0
 }
 
 interface DisposerSite {
@@ -118,7 +120,7 @@ interface DisposerSite {
   readonly handle?: Identifier
 }
 
-const disposerAt = (ctx: FixContext, call: CallExpression): DisposerSite | undefined => {
+const disposerAt = async (ctx: FixContext, call: CallExpression): Promise<DisposerSite | undefined> => {
   const { ts } = ctx
   const owner = call.parent
   if (ts.isExpressionStatement(owner) && owner.expression === call) return { statement: owner }
@@ -126,25 +128,25 @@ const disposerAt = (ctx: FixContext, call: CallExpression): DisposerSite | undef
   const declarations = owner.parent
   if (!ts.isVariableDeclarationList(declarations) || (declarations.flags & ts.NodeFlags.Const) === 0 || only(declarations.declarations) !== owner) return undefined
   if (!ts.isVariableStatement(declarations.parent)) return undefined
-  const symbol = ctx.program.checker.getSymbolAtLocation(owner.name)
-  if (!symbol || !collectNodes(ctx, ctx.sf, ts.isIdentifier).every((id) => id === owner.name || !isBinding(ctx, id, symbol))) return undefined
+  const symbol = await ctx.program.checker.getSymbolAtLocation(owner.name)
+  if (!symbol || !(await everyAsync(await collectNodes(ctx, ctx.sf, ts.isIdentifier), async (id) => id === owner.name || !(await isBinding(ctx, id, symbol))))) return undefined
   return { statement: declarations.parent, handle: owner.name }
 }
 
 /** Register an otherwise unused disposer in the effect's cleanup. */
-export const fixJsdocCleanup = (ctx: FixContext, site: FindingSite): TextEdit[] => {
+export const fixJsdocCleanup = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
   const { ts } = ctx
-  const call = uniqueAtSite(
+  const call = await uniqueAtSite(
     ctx,
     site,
     (node): node is CallExpression =>
       ts.isCallExpression(node) &&
       ((ts.isExpressionStatement(node.parent) && node.parent.expression === node) || (ts.isVariableDeclaration(node.parent) && node.parent.initializer === node))
   )
-  if (!call || !literalDisposer(ctx, call)) return []
-  const target = disposerAt(ctx, call)
+  if (!call || !(await literalDisposer(ctx, call))) return []
+  const target = await disposerAt(ctx, call)
   if (!target) return []
-  const effect = effectCallbackOf(ctx, target.statement.parent)
+  const effect = await effectCallbackOf(ctx, target.statement.parent)
   if (!effect || hasOwnReturn(ctx, effect.body) || effect.body.statements.at(-1) !== target.statement) return []
   const callee = effect.call.expression
   if (!ts.isIdentifier(callee) || !["useEffect", "useLayoutEffect"].includes(callee.text)) return []

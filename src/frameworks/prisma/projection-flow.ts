@@ -1,3 +1,4 @@
+import { flatMapAsync, mapAsync, someAsync } from "../../lang/ts/async"
 import { lineOf, unwrapExpr, type TsExpression } from "../../verify/ast-utils"
 import { accessOf, nodeKey, sourceValueOf, stableAccess } from "../db/source-identity"
 import { runWorkflow, type FlowEvaluation, type FlowState } from "../db/workflow-flow"
@@ -87,36 +88,36 @@ const property = (v: Value, col: string): Value | undefined =>
         ? (v.values[0] ?? EMPTY)
         : undefined
 
-export const lowerProjectionFlow = (ctx: ExtractCtx, fn: FnNode, tx?: { readonly callback: string; readonly outer: string }): ProjectionFlow | undefined => {
+export const lowerProjectionFlow = async (ctx: ExtractCtx, fn: FnNode, tx?: { readonly callback: string; readonly outer: string }): Promise<ProjectionFlow | undefined> => {
   if (ctx.prog === undefined || fn.body === undefined) return undefined
   const prog = ctx.prog
   const { ts } = ctx
   const calls = new Map<string, ModelCall>()
   const fail = (s: State, reason: string): Result[] => [{ state: { ...s, completion: { kind: "unsupported", reason } }, value: EMPTY }]
-  const binding = (name: import("typescript").Identifier): string | undefined => {
+  const binding = async (name: import("../../lang/ts").Identifier): Promise<string | undefined> => {
     if (ts.isShorthandPropertyAssignment(name.parent)) {
-      const decl = prog.checker.getShorthandAssignmentValueSymbol(name.parent)?.valueDeclaration
-      if (decl !== undefined && "name" in decl && decl.name !== undefined) return prog.symbolId(decl.name as import("typescript").Node)
+      const decl = (await prog.checker.getShorthandAssignmentValueSymbol(name.parent))?.valueDeclaration
+      if (decl !== undefined && "name" in decl && decl.name !== undefined) return await prog.symbolId(decl.name as import("../../lang/ts").Node)
     }
-    return prog.symbolId(name)
+    return await prog.symbolId(name)
   }
-  const bind = (s: State, name: import("typescript").BindingName, v: Value): State => {
+  const bind = async (s: State, name: import("../../lang/ts").BindingName, v: Value): Promise<State> => {
     if (ts.isIdentifier(name)) {
-      const key = binding(name)
+      const key = await binding(name)
       return key === undefined ? fail(s, "unresolved database value binding")[0]!.state : { ...s, store: { ...s.store, bindings: new Map([...s.store.bindings, [key, v]]) } }
     }
     if (!ts.isObjectBindingPattern(name) || (v.kind !== "record" && v.kind !== "client")) return fail(s, "unsupported destructuring of a database value")[0]!.state
     const dropped = new Set<string>()
     let next = s
     for (const el of name.elements) {
-      const name = el.propertyName ?? el.name
+      const name = el.propertyName ?? el.name!
       if ((!ts.isIdentifier(name) && !ts.isStringLiteralLike(name)) || el.initializer !== undefined)
         return fail(next, "computed key or default in database object destructuring")[0]!.state
       if (el.dotDotDotToken !== undefined) {
         if (v.kind !== "record") return fail(next, "unresolved client rest alias")[0]!.state
-        next = bind(next, el.name, { ...v, mode: "destructure", fields: new Map([...v.fields].filter(([key]) => !dropped.has(key))) })
+        next = await bind(next, el.name!, { ...v, mode: "destructure", fields: new Map([...v.fields].filter(([key]) => !dropped.has(key))) })
       } else {
-        next = bind(next, el.name, property(v, name.text) ?? EMPTY)
+        next = await bind(next, el.name!, property(v, name.text) ?? EMPTY)
         dropped.add(name.text)
       }
     }
@@ -128,43 +129,43 @@ export const lowerProjectionFlow = (ctx: ExtractCtx, fn: FnNode, tx?: { readonly
     const test = bgroup("and", [s.store.test, yes ? condition : bnot(condition)])
     return test.kind === "constant" && !test.value ? undefined : { ...s, store: { ...s.store, test } }
   }
-  const get = (s: State, raw: TsExpression): Value => {
+  const get = async (s: State, raw: TsExpression): Promise<Value> => {
     const e = unwrapExpr(ts, raw)
-    const id = ts.isIdentifier(e) ? binding(e) : undefined
+    const id = ts.isIdentifier(e) ? await binding(e) : undefined
     const v = id !== undefined ? s.store.bindings.get(id) : undefined
     if (v !== undefined) return v
-    const identity = stableAccess(prog, e)
+    const identity = await stableAccess(prog, e)
     if (tx !== undefined && (identity === tx.callback || identity === tx.outer)) return { kind: "client", identity }
     const access = accessOf(prog, e)
     if (access !== undefined) {
-      const selected = property(get(s, access.object), access.key)
+      const selected = property(await get(s, access.object), access.key)
       if (selected !== undefined) return selected
     }
-    const constBool = prog.isKnownConstantBool(e)
+    const constBool = await prog.isKnownConstantBool(e)
     if (constBool !== undefined) return { kind: "boolean", test: bconst(constBool) }
-    const source = sourceValueOf(prog, e)
+    const source = await sourceValueOf(prog, e)
     return source.kind === "literal" ? { kind: "boolean", test: bconst(Boolean(source.value)) } : { kind: "opaque", key: source.key }
   }
-  const resultShape = (state: State, call: ModelCall, key: string): Value => {
-    const args = prismaObject(prog, call.call.node.arguments[0])
+  const resultShape = async (state: State, call: ModelCall, key: string): Promise<Value> => {
+    const args = await prismaObject(prog, call.call.node.arguments[0])
     const select = args.get("select")
     const omit = args.get("omit")
     if ((select !== undefined && omit !== undefined) || args.has("include")) throw new UnmodeledPrisma("unresolved or incompatible Prisma projection clauses")
-    const mask = prismaObject(prog, select ?? omit)
+    const mask = await prismaObject(prog, select ?? omit)
     const fields = new Map<string, Value>()
     for (const column of call.model.fields) {
       const value = mask.get(column)
-      const test = value !== undefined ? truth(get(state, value)) : undefined
+      const test = value !== undefined ? truth(await get(state, value)) : undefined
       const present = select !== undefined ? (test ?? bconst(false)) : test !== undefined ? bnot(test) : bconst(true)
       fields.set(column, { kind: "field", source: { site: key, column, present } })
     }
     const record: Value = { kind: "record", fields, sources: [key], ...(select !== undefined ? { mode: "select" } : omit !== undefined ? { mode: "omit" } : {}) }
     return call.call.method === "findMany" ? { kind: "list", values: [record] } : record
   }
-  const call = (s: State, node: import("typescript").CallExpression, awaited: boolean): readonly Result[] => {
-    const p = parsePrismaCall(ctx, node)
+  const call = async (s: State, node: import("../../lang/ts").CallExpression, awaited: boolean): Promise<readonly Result[]> => {
+    const p = await parsePrismaCall(ctx, node)
     const member = accessOf(prog, node.expression)
-    const receiver = member !== undefined ? get(s, member.object) : undefined
+    const receiver = member !== undefined ? await get(s, member.object) : undefined
     const name = member?.key ?? ""
     let next = s
     if (tx !== undefined && (p !== undefined || RAW.test(name) || (receiver?.kind === "client" && (CALL_READ.test(name) || CALL_WRITE.test(name))))) {
@@ -181,7 +182,7 @@ export const lowerProjectionFlow = (ctx: ExtractCtx, fn: FnNode, tx?: { readonly
       const entry = { call: p, model }
       calls.set(site, entry)
       try {
-        const value = resultShape(s, entry, site)
+        const value = await resultShape(s, entry, site)
         return [{ state: next, value }, ...(awaited && !p.method.endsWith("OrThrow") && p.method !== "findMany" ? [{ state: next, value: EMPTY }] : []), ...reject]
       } catch (error) {
         if (!(error instanceof UnmodeledPrisma)) throw error
@@ -190,49 +191,51 @@ export const lowerProjectionFlow = (ctx: ExtractCtx, fn: FnNode, tx?: { readonly
     }
     if (p !== undefined || receiver?.kind === "client") return [{ state: next, value: { kind: "opaque", key: nodeKey(node) } }, ...reject]
     if (
-      node.arguments.some((a) => {
-        const v = get(s, a)
+      (await someAsync(node.arguments, async (a) => {
+        const v = await get(s, a)
         return v.kind === "client" || sourcesOf(v).length > 0
-      }) ||
+      })) ||
       receiver?.kind === "record"
     )
       return fail(s, `opaque call can consume or mutate the Prisma value: ${node.expression.getText()}`)
     return [{ state: next, value: { kind: "opaque", key: nodeKey(node) } }, ...reject]
   }
-  const evalExpr = (raw: TsExpression, s: State, awaited: boolean): readonly Result[] => {
+  const evalExpr = async (raw: TsExpression, s: State, awaited: boolean): Promise<readonly Result[]> => {
     if (s.completion.kind !== "normal") return [{ state: s, value: EMPTY }]
     const e = unwrapExpr(ts, raw)
-    if (ts.isAwaitExpression(e)) return evalExpr(e.expression, s, true)
-    if (ts.isCallExpression(e)) return call(s, e, awaited)
+    if (ts.isAwaitExpression(e)) return await evalExpr(e.expression, s, true)
+    if (ts.isCallExpression(e)) return await call(s, e, awaited)
     if (ts.isConditionalExpression(e))
-      return evalExpr(e.condition, s, false).flatMap(({ state, value }) =>
-        [true, false].flatMap((yes) => {
-          const next = branch(state, value, yes)
-          return next !== undefined ? evalExpr(yes ? e.whenTrue : e.whenFalse, next, awaited) : []
-        })
+      return await flatMapAsync(
+        await evalExpr(e.condition, s, false),
+        async ({ state, value }) =>
+          await flatMapAsync([true, false], async (yes) => {
+            const next = branch(state, value, yes)
+            return next !== undefined ? await evalExpr(yes ? e.whenTrue : e.whenFalse, next, awaited) : []
+          })
       )
     if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken)
-      return evalExpr(e.operand, s, false).map(({ state, value }) => ({ state, value: { kind: "boolean", test: bnot(truth(value)) } }))
+      return (await evalExpr(e.operand, s, false)).map(({ state, value }) => ({ state, value: { kind: "boolean", test: bnot(truth(value)) } }))
     if (ts.isBinaryExpression(e)) {
       const op = e.operatorToken.kind
       if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(e.left))
-        return evalExpr(e.right, s, awaited).map(({ state, value }) => ({
-          state: state.completion.kind === "normal" ? bind(state, e.left as import("typescript").Identifier, value) : state,
+        return await mapAsync(await evalExpr(e.right, s, awaited), async ({ state, value }) => ({
+          state: state.completion.kind === "normal" ? await bind(state, e.left as import("../../lang/ts").Identifier, value) : state,
           value,
         }))
       if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
         const yes = op === ts.SyntaxKind.AmpersandAmpersandToken
-        return evalExpr(e.left, s, awaited).flatMap(({ state, value }) => {
+        return await flatMapAsync(await evalExpr(e.left, s, awaited), async ({ state, value }) => {
           if (state.completion.kind !== "normal") return [{ state, value }]
           if (op === ts.SyntaxKind.QuestionQuestionToken)
-            return value.kind === "empty" ? evalExpr(e.right, state, awaited) : value.kind === "opaque" ? fail(state, "unresolved nullable fallback") : [{ state, value }]
+            return value.kind === "empty" ? await evalExpr(e.right, state, awaited) : value.kind === "opaque" ? fail(state, "unresolved nullable fallback") : [{ state, value }]
           const long = branch(state, value, yes)
           const short = branch(state, value, !yes)
-          return [...(long !== undefined ? evalExpr(e.right, long, awaited) : []), ...(short !== undefined ? [{ state: short, value }] : [])]
+          return [...(long !== undefined ? await evalExpr(e.right, long, awaited) : []), ...(short !== undefined ? [{ state: short, value }] : [])]
         })
       }
       if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment) return fail(s, "database value may change through property assignment")
-      const values = [get(s, e.left), get(s, e.right)]
+      const values = [await get(s, e.left), await get(s, e.right)]
       if (values.some((v) => sourcesOf(v).length > 0)) return [{ state: s, value: { kind: "list", values } }]
     }
     if (ts.isObjectLiteralExpression(e)) {
@@ -241,8 +244,8 @@ export const lowerProjectionFlow = (ctx: ExtractCtx, fn: FnNode, tx?: { readonly
       for (const p of e.properties) {
         if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p) && !ts.isSpreadAssignment(p)) return fail(s, "computed projection field")
         const source = ts.isShorthandPropertyAssignment(p) ? p.name : ts.isSpreadAssignment(p) ? p.expression : p.initializer
-        partial = partial.flatMap((prior) =>
-          evalExpr(source, prior.state, awaited).map(({ state, value }) => {
+        partial = await flatMapAsync(partial, async (prior) =>
+          (await evalExpr(source, prior.state, awaited)).map(({ state, value }) => {
             const fields = new Map(prior.value.fields)
             if (ts.isSpreadAssignment(p)) {
               if (value.kind !== "record" && value.kind !== "empty")
@@ -263,11 +266,11 @@ export const lowerProjectionFlow = (ctx: ExtractCtx, fn: FnNode, tx?: { readonly
       }
       return partial
     }
-    if (ts.isArrayLiteralExpression(e)) return [{ state: s, value: { kind: "list", values: e.elements.map((item) => get(s, item)) } }]
-    return [{ state: s, value: get(s, e) }]
+    if (ts.isArrayLiteralExpression(e)) return [{ state: s, value: { kind: "list", values: await mapAsync(e.elements, async (item) => await get(s, item)) } }]
+    return [{ state: s, value: await get(s, e) }]
   }
   const initial: Store = { bindings: new Map(), test: bconst(true), operations: [] }
-  const endings = runWorkflow(ts, { empty: EMPTY, eval: evalExpr, bind, branch }, fn.body, initial)
+  const endings = await runWorkflow(ts, { empty: EMPTY, eval: evalExpr, bind, branch }, fn.body, initial)
   return {
     calls,
     paths: endings.map(({ store, completion }) => {

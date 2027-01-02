@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "./model"
 import { isCallable, type VM } from "./vm"
 import { JavaScriptThrow, Native, RecordValue, asPrimitive, type Value } from "./values"
@@ -78,10 +78,10 @@ export class Events {
     target.listeners.set(type, prior)
   }
 
-  invoke(target: EventTargetValue, key: string, args: readonly Value[], node: Node): Value {
+  async invoke(target: EventTargetValue, key: string, args: readonly Value[], node: Node): Promise<Value> {
     if (key === "dispatchEvent") {
       if (!(args[0] instanceof EventValue)) throw new JavaScriptThrow(undefined, "TypeError")
-      return this.dispatch(target, args[0], node)
+      return await this.dispatch(target, args[0], node)
     }
     const type = String(asPrimitive(args[0], node))
     const callback = args[1]
@@ -101,12 +101,12 @@ export class Events {
     return undefined
   }
 
-  dispatch(receiver: EventTargetValue, event: EventValue, node: Node): boolean {
+  async dispatch(receiver: EventTargetValue, event: EventValue, node: Node): Promise<boolean> {
     if (event.dispatching || event.event === "") throw new JavaScriptThrow(undefined, "InvalidStateError")
     event.target = receiver
     event.dispatching = true
     const parents = this.parents(receiver)
-    const visit = (target: EventTargetValue, capture: boolean): void => {
+    const visit = async (target: EventTargetValue, capture: boolean): Promise<void> => {
       if (event.immediate) return
       const list = target.listeners.get(event.event)
       if (!list) return
@@ -119,7 +119,7 @@ export class Events {
         event.passive = listener.passive
         try {
           const callback = listener.callback
-          const result = this.vm().invoke(
+          const result = await this.vm().invoke(
             callback instanceof RecordValue ? callback.fields.get("handleEvent") : callback,
             [event],
             node,
@@ -132,19 +132,19 @@ export class Events {
       }
     }
     try {
-      this.vm().schedule.within({ ...this.vm().schedule.context, event }, () => {
+      await this.vm().schedule.within({ ...this.vm().schedule.context, event }, async () => {
         for (const target of parents.slice().reverse()) {
           if (event.stopped) break
-          visit(target, true)
+          await visit(target, true)
         }
         if (!event.stopped) {
-          visit(receiver, true)
-          visit(receiver, false)
+          await visit(receiver, true)
+          await visit(receiver, false)
         }
         if (event.bubbles) {
           for (const parent of parents) {
             if (event.stopped) break
-            visit(parent, false)
+            await visit(parent, false)
           }
         }
       })
@@ -176,7 +176,7 @@ export class Events {
       case "stopImmediatePropagation":
       case "stopPropagation":
         return {
-          value: new Native(`Event.${key}`, (_args, _node, self) => {
+          value: new Native(`Event.${key}`, async (_args, _node, self) => {
             if (self !== event) throw new JavaScriptThrow(undefined, "TypeError")
             if (key === "preventDefault") {
               if (event.cancelable && !event.passive) event.cancelled = true

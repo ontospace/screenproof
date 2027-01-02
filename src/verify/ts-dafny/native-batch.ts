@@ -58,9 +58,9 @@ const proveReferenceWitness = async (mod: IrModule, fn: IrFunction, opts: TsDafn
   ])
   let name = "spWitness_" + fn.dafnyName
   while (existing.has(name)) name += "_"
-  const witness = referenceWitness(mod, fn, name)
+  const witness = await referenceWitness(mod, fn, name)
   if (!witness) return false
-  const { dfySource } = emitTsModuleDafny(witness, { treeShake: true })
+  const { dfySource } = await emitTsModuleDafny(witness, { treeShake: true })
   if (UNLOWERED_DFY_RE.test(dfySource)) return false
   const outcome = await proveDafnyWithBayleaf(dfySource, {
     fileName: `${mod.name}_witness.dfy`,
@@ -82,7 +82,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
   const startedAt = Date.now()
   const filePath = mod.filePath
   const activeMod = chooseRoots(mod, nativeFns)
-  const activeEmitted = emitTsModuleDafny(activeMod, { treeShake: true, isolateAssertions: opts.isolateAssertions === true })
+  const activeEmitted = await emitTsModuleDafny(activeMod, { treeShake: true, isolateAssertions: opts.isolateAssertions === true })
   const incompleteBatch = (finding: ContractFinding, dfySource = activeEmitted.dfySource, status: TsDafnyVerifyResult["status"] = "unknown"): NativeBatch => ({
     filePath,
     status,
@@ -105,7 +105,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     const finding: ContractFinding = {
       ruleId: "ts/contract-error",
       severity: "inconclusive",
-      message: `Cannot soundly verify "${first.name}": module contains unlowered types or expressions.`,
+      message: `Cannot soundly verify "${first.name}": ${first.missingType ?? "module contains unlowered types or expressions."}`,
       filePath,
       line: first.line,
       column: 1,
@@ -133,7 +133,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     const fnsWithReq: IrFunction[] = []
     for (const fn of nativeFns) {
       if (!fn.requires.length) continue
-      const inhabited = mod.orderedNumbers ? hasSourceWitness(activeMod, fn) : hasPreconditionWitness(fn) || (await proveReferenceWitness(activeMod, fn, opts))
+      const inhabited = mod.orderedNumbers ? await hasSourceWitness(activeMod, fn) : hasPreconditionWitness(fn) || (await proveReferenceWitness(activeMod, fn, opts))
       if (!inhabited) fnsWithReq.push(fn)
     }
     if (fnsWithReq.length > 0) {
@@ -144,7 +144,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
         while (existing.has(name) || probeMap.has(name)) name += "_"
         probeMap.set(name, fn)
       }
-      const probeSource = emitTsModuleDafny(probeModule(activeMod, probeMap), { treeShake: true }).dfySource
+      const probeSource = (await emitTsModuleDafny(probeModule(activeMod, probeMap), { treeShake: true })).dfySource
       const probeRes = await proveDafnyWithBayleaf(probeSource, {
         fileName: `${activeMod.name}_vac.dfy`,
         ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
@@ -191,7 +191,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
           line: subject.line,
           column: 1,
           functionName: subject.name,
-          message: `Could not establish that the preconditions of "${subject.name}" are satisfiable.${probeRes.status === "timeout" ? " The solver timed out." : probeRes.reason !== undefined ? ` ${scrubDafnyTempPaths(probeRes.reason)}` : ""}`,
+          message: `Could not establish that the preconditions of "${subject.name}" are satisfiable.${opts.signal?.aborted ? " Verification was aborted." : probeRes.status === "timeout" ? " The solver timed out." : probeRes.reason !== undefined ? ` ${scrubDafnyTempPaths(probeRes.reason)}` : ""}`,
         }
         return incompleteBatch(finding, activeEmitted.dfySource, probeRes.status === "timeout" || probeRes.status === "unavailable" ? probeRes.status : "unknown")
       }
@@ -237,7 +237,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
       skipVacuityCheck: opts.skipVacuityCheck === true,
     })
   }
-  const counterexamples = res.members.some((m) => m.outcome === "Errors") ? translateCounterexamples(res.members, activeEmitted.memberMap, activeMod) : []
+  const counterexamples = res.members.some((m) => m.outcome === "Errors") ? await translateCounterexamples(res.members, activeEmitted.memberMap, activeMod) : []
   const checkedMembers = new Map<string, (typeof res.members)[number][]>()
   for (const member of res.members) {
     const name = member.name.startsWith(`${activeMod.name}.`) ? member.name.slice(activeMod.name.length + 1) : member.name

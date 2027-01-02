@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Identifier, Node } from "typescript"
+import type { Identifier, Node } from "../../../lang/ts"
 import { computeDigest } from "../../../receipt"
 import { Opaque } from "../storage/model"
 import { Builtin, Future, RecordValue, ScriptThrow, isScalar, runAction, scalar, string, undef, type Realm, type Run, type Value } from "../storage/values"
@@ -161,7 +161,7 @@ export class LoopHost implements HostHooks {
     }
     const { events, window, realm } = this
     const notify = (type: string) =>
-      function* (promise: Future): Run<void> {
+      async function* (promise: Future): Run<void> {
         const event = new LoopEvent(type, false, type === "unhandledrejection", true)
         event.setProperty("promise", promise)
         if (promise.completion?.ok === false) event.setProperty("reason", promise.completion.error.value)
@@ -209,7 +209,7 @@ export class LoopHost implements HostHooks {
     return true
   }
 
-  *get(receiver: Value, key: string, node: Node): Run<Value | Unhandled> {
+  async *get(receiver: Value, key: string, node: Node): Run<Value | Unhandled> {
     return yield* runAction(this.read(receiver, key, node))
   }
 
@@ -241,7 +241,7 @@ export class LoopHost implements HostHooks {
     return this.dom.get(receiver, key, node) ?? unhandled
   }
 
-  *set(receiver: Value, key: string, value: Value, node: Node): Run<boolean> {
+  async *set(receiver: Value, key: string, value: Value, node: Node): Run<boolean> {
     return yield* runAction(this.write(receiver, key, value, node))
   }
 
@@ -316,7 +316,7 @@ export class LoopHost implements HostHooks {
     return undef
   }
 
-  *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run<Value | Unhandled> {
+  async *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run<Value | Unhandled> {
     const name = target.name
     const first = args[0] ?? undef
     const second = args[1] ?? undef

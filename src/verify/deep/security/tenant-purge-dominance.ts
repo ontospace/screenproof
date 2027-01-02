@@ -1,5 +1,5 @@
 // Dominance-backed boundary update facts and function-local binding escape checks for tenant-purge verification.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { buildCfg, createDataflowProgram, queryFactDominates, type CfgOp, type DataflowProgram } from "../../ts-dataflow"
 
 type TsModule = typeof tsModule
@@ -32,11 +32,11 @@ const findNodeAt = (ts: TsModule, sf: TsSourceFile, pos: number, end: number, ki
   return found
 }
 
-const moduleLetSymbol = (ts: TsModule, prog: DataflowProgram, sf: TsSourceFile, name: string): string | undefined => {
+const moduleLetSymbol = async (ts: TsModule, prog: DataflowProgram, sf: TsSourceFile, name: string): Promise<string | undefined> => {
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt)) continue
     for (const d of stmt.declarationList.declarations) {
-      if (ts.isIdentifier(d.name) && d.name.text === name) return prog.symbolId(d.name)
+      if (ts.isIdentifier(d.name) && d.name.text === name) return await prog.symbolId(d.name)
     }
   }
   return undefined
@@ -45,11 +45,11 @@ const moduleLetSymbol = (ts: TsModule, prog: DataflowProgram, sf: TsSourceFile, 
 /** Per-call cache of in-memory checker programs, one per boundary source file. */
 export type DominanceProgramCache = Map<TsSourceFile, DataflowProgram | undefined>
 
-const programFor = (ts: TsModule, sf: TsSourceFile, cache: DominanceProgramCache): DataflowProgram | undefined => {
+const programFor = async (ts: TsModule, sf: TsSourceFile, cache: DominanceProgramCache): Promise<DataflowProgram | undefined> => {
   if (cache.has(sf)) return cache.get(sf)
   let prog: DataflowProgram | undefined
   try {
-    prog = createDataflowProgram(ts, [{ path: sf.fileName, code: sf.text }])
+    prog = await createDataflowProgram(ts, [{ path: sf.fileName, code: sf.text }])
   } catch (error) {
     if (!(error instanceof Error)) throw error
     prog = undefined
@@ -63,36 +63,36 @@ const programFor = (ts: TsModule, sf: TsSourceFile, cache: DominanceProgramCache
  * basic-block CFG and fail-closed dominance query. Returns `undefined` when the CFG cannot decide (the caller
  * then keeps its structural must-update result), so an unmodelled path never upgrades to a proof.
  */
-export const boundaryUpdateDominatesExits = (
+export const boundaryUpdateDominatesExits = async (
   ts: TsModule,
   boundary: { readonly statements: readonly tsModule.Statement[]; readonly sourceFile?: TsSourceFile },
   name: string,
   matches: UpdateMatcher,
   cache: DominanceProgramCache
-): boolean | undefined => {
+): Promise<boolean | undefined> => {
   const first = boundary.statements[0]
   const fnNode = first?.parent?.parent
   const sf = boundary.sourceFile ?? first?.getSourceFile()
   if (fnNode === undefined || sf === undefined || !isFunctionLike(ts, fnNode)) return undefined
-  const prog = programFor(ts, sf, cache)
+  const prog = await programFor(ts, sf, cache)
   const progSf = prog?.getSourceFile(sf.fileName)
   if (prog === undefined || progSf === undefined) return undefined
   const fn = findNodeAt(ts, progSf, fnNode.pos, fnNode.end, fnNode.kind)
-  const sym = moduleLetSymbol(ts, prog, progSf, name)
+  const sym = await moduleLetSymbol(ts, prog, progSf, name)
   if (fn === undefined || sym === undefined) return undefined
-  const graph = buildCfg(prog, fn)
+  const graph = await buildCfg(prog, fn)
   if (graph.exitIds.length === 0) return false
   const isUpdate = (op: CfgOp): boolean => op.kind === "assign" && op.symbolId === sym && op.propPath === undefined && matches(ts, op.node, name)
   let undecided = false
   for (const exitId of graph.exitIds) {
-    const res = queryFactDominates<boolean>({
+    const res = await queryFactDominates<boolean>({
       graph,
       sinkBlockId: exitId,
       initialFact: false,
-      transferOp: (fact, op) => fact || isUpdate(op),
+      transferOp: async (fact, op) => fact || isUpdate(op),
       join: (a, b) => a && b,
       equals: (a, b) => a === b,
-      factHolds: (fact) => fact,
+      factHolds: async (fact) => fact,
       isUnmodeledRelevant: (reason) => !/destructuring|spread|delete expression/.test(reason),
     })
     if (res.status === "refuted") return false

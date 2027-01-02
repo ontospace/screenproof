@@ -1,10 +1,12 @@
+import { typedValue } from "../../../lang/css/declaration"
+import { fontParts, type FontParts } from "../../../lang/css/shorthand"
 import { lConst, normalizeExactExpr } from "../../../check/layout/constraints"
 import { cssWide, unknown, unset, valueOf, type CssValue, type Reading } from "../cascade"
 import type { DocumentElement } from "../document"
 import { boxEdge, borderWidth, type BoxEdgeContext, type Side } from "../focus-box"
 import { cssLength, type CssLength, type LengthReferences } from "../lengths"
 import { cssExactNumber } from "../scalar"
-import { cssText, cssWords, isIdent, isSymbol, topLevelIndex, trimCss, type CssToken } from "../syntax"
+import { cssText, isIdent, isSymbol, type CssToken } from "../syntax"
 import type { StyleValues } from "../values"
 import { resolvedEmbeddedFont, type FontAdvances } from "./fonts"
 import { whiteSpace } from "./whitespace"
@@ -113,46 +115,7 @@ const inherits = (tokens: readonly CssToken[], inherited: boolean): Reading<"inh
 const cssWideTokens = (tokens: readonly CssToken[]): Reading<readonly CssToken[]> =>
   cssWide(tokens) === "revert" || cssWide(tokens) === "revert-layer" ? unknown("CSS revert needs the underlying origin or layer.") : valueOf(tokens)
 
-const shorthandSlots = (
-  tokens: readonly CssToken[]
-): { readonly size: readonly CssToken[]; readonly height?: readonly CssToken[]; readonly families: string; readonly regular: boolean } | undefined => {
-  const parts = cssWords(tokens)
-  let start = 0
-  while (start < parts.length) {
-    const part = parts[start]!
-    const first = part[0]
-    const optional =
-      (part.length === 1 &&
-        first?.kind === "ident" &&
-        ["normal", "italic", "oblique", "small-caps", "bold", "bolder", "lighter", "condensed", "expanded"].includes(first.value.toLowerCase())) ||
-      (part.length === 1 && first?.kind === "number" && Number(first.value) >= 1 && Number(first.value) <= 1000)
-    if (!optional) break
-    start += 1
-  }
-  const body = trimCss(tokens.slice(tokens.indexOf(parts[start]?.[0] ?? tokens[0]!) + (start === parts.length ? tokens.length : 0)))
-  const sizePart = cssWords(body)[0]
-  if (sizePart === undefined) return undefined
-  const slash = topLevelIndex(sizePart, 0, (token) => isSymbol(token, "/"))
-  const size = slash < 0 ? sizePart : sizePart.slice(0, slash)
-  let rest = trimCss(body.slice(sizePart.length))
-  let height: readonly CssToken[] | undefined = slash < 0 ? undefined : sizePart.slice(slash + 1)
-  if (height === undefined && isSymbol(rest[0], "/")) {
-    rest = trimCss(rest.slice(1))
-    height = []
-  }
-  if (height?.length === 0) {
-    height = cssWords(rest)[0]
-    if (height === undefined) return undefined
-    rest = trimCss(rest.slice(height.length))
-  }
-  if (size.length === 0 || rest.length === 0) return undefined
-  return {
-    size,
-    regular: parts.slice(0, start).every((part) => ["normal", "400"].includes(cssText(part))),
-    families: cssText(rest).toLowerCase(),
-    ...(height === undefined ? {} : { height }),
-  }
-}
+const shorthandSlots = (tokens: readonly CssToken[]): FontParts | undefined => (typedValue("font", cssText(tokens)) === undefined ? undefined : fontParts(tokens))
 
 const inheritedLine = (parent: TextStyle | undefined): Measure | undefined => parent?.computedLineHeight
 

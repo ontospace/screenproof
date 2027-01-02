@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { parameters } from "./float-functions"
 // A variadic call can supply zero, one or many arguments. Keep a symbolic
 // suffix instead of counting the spread expression as one argument.
@@ -10,14 +11,14 @@ import { lengthsOf, num, OBJECT, toNumber, type ExprFlow, type FloatModel, type 
 import { choose, constOf, literal, ONE, term, validLength, ZERO, type Term } from "./float-terms"
 
 export type Applied = { state: FlowState; values: readonly Value[]; thrown?: true; tail?: Value }
-export const withSpread = (host: ExprHost, items: readonly import("typescript").Expression[], p: Applied, frame?: import("./float-model").Frame): Applied[] => {
+export const withSpread = async (host: ExprHost, items: readonly import("../../lang/ts").Expression[], p: Applied, frame?: import("./float-model").Frame): Promise<Applied[]> => {
   if (p.thrown) return [p]
   const m = host.model
-  return spreadSequence(host, p.state, items, "spread arguments", frame).map(({ state, value, thrown }): Applied => {
+  return await mapAsync(await spreadSequence(host, p.state, items, "spread arguments", frame), async ({ state, value, thrown }): Promise<Applied> => {
     if (thrown) return { state, values: [value], thrown: true }
     const n = constOf(lengthsOf(value, state))
     if (typeof n === "number" && n <= 32) {
-      const elements = Array.from({ length: n }, (_, i) => readIndexed(m, state, value, literal(i)))
+      const elements = await mapAsync(Array.from({ length: n }), async (_, i) => await readIndexed(m, state, value, literal(i)))
       return { state, values: [...p.values, ...elements] }
     }
     return { state, values: p.values, tail: value }
@@ -39,26 +40,28 @@ const suffix = (m: FloatModel, s: FlowState, head: readonly Value[], tail: Value
   const cut = literal(list.length)
   return m.allocate(s, "array", "arguments", { length: term("plus", cut, count), view: { kind: "concat", source: tuple(m, s, "fixed arguments", list), cut, right: tail } })
 }
-export const parameterValues = (m: FloatModel, s: FlowState, fn: Fn, head: readonly Value[], tail: Value) => {
+export const parameterValues = async (m: FloatModel, s: FlowState, fn: Fn, head: readonly Value[], tail: Value) => {
   const size = lengthsOf(tail, s)
   if (!size) return
-  return parameters(m.ts, fn).map((p, i) => (p.dotDotDotToken ? suffix(m, s, head, tail, size, i) : (head[i] ?? readIndexed(m, s, tail, literal(i - head.length)))))
+  return await mapAsync(parameters(m.ts, fn), async (p, i) =>
+    p.dotDotDotToken ? suffix(m, s, head, tail, size, i) : (head[i] ?? (await readIndexed(m, s, tail, literal(i - head.length))))
+  )
 }
 
-export const insertSequence = (m: FloatModel, s: FlowState, recv: Value, method: string, head: readonly Value[], tail: Value): ExprFlow[] | undefined => {
+export const insertSequence = async (m: FloatModel, s: FlowState, recv: Value, method: string, head: readonly Value[], tail: Value): Promise<ExprFlow[] | undefined> => {
   const object = recv.kind === "ref" ? s.heap.get(recv.id) : undefined
   if (!object || object.kind !== "array" || !object.length || recv.kind !== "ref") return
   if (method !== "splice" && method !== "push" && method !== "unshift") return
   if (object.frozen || object.typedArrayKind) return [{ state: s, value: OBJECT, thrown: true }]
   const count = lengthsOf(tail, s)
   if (!count) return
-  const at = (i: number) => head[i] ?? readIndexed(m, s, tail, literal(i - head.length))
+  const at = async (i: number) => head[i] ?? (await readIndexed(m, s, tail, literal(i - head.length)))
   const length = object.length
   let start = method === "push" ? length : ZERO
   let removed = ZERO
   if (method === "splice") {
-    const first = toNumber(at(0))
-    const second = toNumber(at(1))
+    const first = toNumber(await at(0))
+    const second = toNumber(await at(1))
     if (first === undefined || second === undefined) return
     start = relative(first, length)
     const available = term("minus", length, start)
@@ -68,16 +71,16 @@ export const insertSequence = (m: FloatModel, s: FlowState, recv: Value, method:
   const sequence = suffix(m, s, head, tail, count, method === "splice" ? 2 : 0)
   const inserted = lengthsOf(sequence, s)!
   const size = term("plus", term("minus", length, removed), inserted)
-  return choosePath(
+  return await choosePath(
     s,
     validLength(size),
-    (ok) => {
+    async (ok) => {
       const target = ok.heap.edit(recv.id)
       const source = snapshotArray(m, ok, target)
       revise(target, { kind: "insert", source, start, removed, count: inserted, sequence }, size)
       const result = method === "splice" ? m.allocate(ok, "array", "removed", { length: removed, dense: target.dense, view: { kind: "slice", source, start } }) : num(size)
-      return one(ok, result)
+      return await one(ok, result)
     },
-    (err) => [{ state: err, thrown: true, value: OBJECT }]
+    async (err) => [{ state: err, thrown: true, value: OBJECT }]
   )
 }

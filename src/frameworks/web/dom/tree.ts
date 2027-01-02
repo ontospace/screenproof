@@ -1,7 +1,7 @@
 import type { DocumentElement } from "../../../extract/css/document"
 import type { MediaEnvironment } from "../../../extract/css/media"
 import { matchDocumentSelector, parseSelectorList } from "../../../extract/css/selectors"
-import { tokenizeCss, type CssSite } from "../../../extract/css/syntax"
+import type { CssSite } from "../../../extract/css/syntax"
 import { DomNode, Unsupported, eventParents, inclusiveParents, label, type DomSnapshot, type InputDocument } from "./model"
 
 const shadowable = new Set(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"])
@@ -211,7 +211,7 @@ export class DomTree {
   }
 
   select(receiver: DomNode, selector: string, mode: "first" | "all" | "closest" | "matches", site: CssSite): DomNode[] {
-    const selectors = parseSelectorList(tokenizeCss(selector))
+    const selectors = parseSelectorList(selector)
     if (selectors.length === 0) throw new Unsupported(site, "Empty selectors require DOM exception modeling.")
     const state = this.snapshot()
     const candidates = mode === "closest" ? inclusiveParents(receiver) : mode === "matches" ? [receiver] : this.descendants(receiver)

@@ -18,7 +18,7 @@ type Placement = { readonly at: string; readonly slot?: SiblingSlot }
 /** Match within one sibling set. Unkeyed positions and explicit string keys
  * are disjoint. The enclosing lineage still has to preserve element types
  * and parent identity before this address can reuse a mounted instance. */
-export const placeChild = (
+export const placeChild = async (
   state: RunState,
   parent: string,
   ancestors: readonly Element[],
@@ -26,7 +26,7 @@ export const placeChild = (
   position: number,
   prior: readonly SiblingSlot[],
   current: readonly SiblingSlot[]
-): readonly Outcome<Placement>[] => {
+): Promise<readonly Outcome<Placement>[]> => {
   const node = concrete(child)
   const index = parent + "/" + position
   if (node.kind !== "jsx") return done(state, { at: index })
@@ -43,20 +43,22 @@ export const placeChild = (
   let matches: readonly Outcome<string | undefined>[] = done(state, undefined)
   for (const candidate of old) {
     matches = limitPaths(
-      chain(matches, (path, match) =>
-        chain(choose(path, sameKey(candidate.key, key)), (next, equal) => {
-          if (!equal) return done(next, match)
-          if (match !== undefined || assigned.has(candidate.id)) {
-            gap(next, node.node, "Duplicate React keys have no unique sibling identity.")
-            return done(next, fresh)
-          }
-          return done(next, candidate.id)
-        })
+      await chain(
+        matches,
+        async (path, match) =>
+          await chain(choose(path, sameKey(candidate.key, key)), async (next, equal) => {
+            if (!equal) return done(next, match)
+            if (match !== undefined || assigned.has(candidate.id)) {
+              gap(next, node.node, "Duplicate React keys have no unique sibling identity.")
+              return done(next, fresh)
+            }
+            return done(next, candidate.id)
+          })
       ),
       node.node
     )
   }
-  return chain(matches, (next, match) => {
+  return await chain(matches, async (next, match) => {
     const at = match ?? fresh
     return done(next, { at, slot: { id: at, parent, ancestors, node, position, key, keyed: true } })
   })

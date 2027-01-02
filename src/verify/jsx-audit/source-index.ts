@@ -1,4 +1,5 @@
-import type { CallExpression, ImportDeclaration, Node, SourceFile, Symbol } from "typescript"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import type { CallExpression, ImportDeclaration, Node, SourceFile, Symbol } from "../../lang/ts"
 import { resolveLocalTsImport, type TsModule } from "../ast-utils"
 import type { Model } from "./model"
 import { relativeSourcePath } from "./findings"
@@ -14,7 +15,7 @@ export const staticImportOf = (ts: TsModule, node: Node): { readonly specifier: 
   if (ts.isImportDeclaration(node)) {
     // In verbatim TS an `import { type Name }` may still evaluate the module.
     // Keep that possible bare runtime edge, unlike a whole `import type` declaration.
-    if (node.importClause?.isTypeOnly) return undefined
+    if (isTypeOnlyImport(node.importClause)) return undefined
     if (ts.isStringLiteral(node.moduleSpecifier)) return { specifier: node.moduleSpecifier.text, at: node.moduleSpecifier }
   }
   if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -51,24 +52,24 @@ export const importBinding = (ts: TsModule, declaration: Node | undefined): Impo
     const expression = declaration.moduleReference.expression
     return expression && ts.isStringLiteral(expression) ? { specifier: expression.text, member: "*" } : undefined
   }
-  let owner: ImportDeclaration | import("typescript").JSDocImportTag
+  let owner: ImportDeclaration | import("../../lang/ts").JSDocImportTag
   let member: string
-  if (ts.isImportSpecifier(declaration) && !declaration.isTypeOnly && !declaration.parent.parent.isTypeOnly) {
+  if (ts.isImportSpecifier(declaration) && !declaration.isTypeOnly && !isTypeOnlyImport(declaration.parent.parent)) {
     owner = declaration.parent.parent.parent
     member = (declaration.propertyName ?? declaration.name).text
-  } else if (ts.isNamespaceImport(declaration) && !declaration.parent.isTypeOnly) {
+  } else if (ts.isNamespaceImport(declaration) && !isTypeOnlyImport(declaration.parent)) {
     owner = declaration.parent.parent
     member = "*"
-  } else if (ts.isImportClause(declaration) && !declaration.isTypeOnly) {
+  } else if (ts.isImportClause(declaration) && !isTypeOnlyImport(declaration)) {
     owner = declaration.parent
     member = "default"
   } else return undefined
   return ts.isImportDeclaration(owner) && ts.isStringLiteral(owner.moduleSpecifier) ? { specifier: owner.moduleSpecifier.text, member } : undefined
 }
 
-export const exportSymbols = (model: Model, source: SourceFile): readonly Symbol[] => {
-  const symbol = model.program.checker.getSymbolAtLocation(source)
-  return symbol ? model.program.checker.getExportsOfModule(symbol) : []
+export const exportSymbols = async (model: Model, source: SourceFile): Promise<readonly Symbol[]> => {
+  const symbol = await model.program.checker.getSymbolAtLocation(source)
+  return symbol ? await model.program.checker.getExportsOfModule(symbol) : []
 }
 
 export const reactBinding = (specifier: string, member: string): string | undefined => {

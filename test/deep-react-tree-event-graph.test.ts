@@ -5,7 +5,7 @@ const mode = "controlled-uncontrolled-transition"
 const position = "react-index-key-stateful-list"
 const file = "History.tsx"
 const source = (body: string) => [{ path: file, code: 'import {useState,useReducer,useRef,useEffect,useCallback} from "react"\n' + body }]
-const run = (body: string, opts?: ReactTreeDeepOptions) => verifyIdentityLeak(source("export function App(){" + body + "}"), opts)
+const run = async (body: string, opts?: ReactTreeDeepOptions) => verifyIdentityLeak(source("export function App(){" + body + "}"), opts)
 const counter = (advance: string, danger: string, extra = "", start = "0") =>
   "const [n,set]=useState(" +
   start +

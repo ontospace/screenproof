@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const verify = (code: string) =>
+const verify = async (code: string) =>
   verifyTsModuleWithBayleaf(code, {
     filePath: "optional-number-predicates.ts",
     backend: "native",

@@ -3,7 +3,7 @@ import { runAutoProofs } from "../src/verify/auto-proof"
 import type { AutoProofRuleId } from "../src/verify/auto-proof/types"
 import { createVcCache } from "../src/verify/cache"
 
-const analyze = (code: AutoProofRuleId, cases: Record<string, string>) =>
+const analyze = async (code: AutoProofRuleId, cases: Record<string, string>) =>
   runAutoProofs(
     Object.entries(cases).map(([name, source]) => ({ path: `src/${name}.ts`, code: source })),
     {

@@ -1,3 +1,0 @@
-contract FutureCheckout 2.0
-initial ready
-state ready [terminal]

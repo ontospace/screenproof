@@ -1,8 +1,9 @@
 // Array callbacks share the caller's store. An exact prefix is followed by
 // an arbitrary remaining iteration, with a separate proof obligation for
 // the latter. A short-circuiting predicate can cut off that suffix.
+import { mapAsync } from "../../lang/ts/async"
 import { applyFunction, type Callable } from "./float-functions"
-import type { CallExpression } from "typescript"
+import type { CallExpression } from "../../lang/ts"
 import { hasIndex, readIndexed } from "./float-array"
 import { widenPriorVisits } from "./float-iteration-effects"
 import { observeGroup } from "./float-collections"
@@ -13,7 +14,7 @@ import { all, choose, constOf, literal, not, ONE, term, TRUE, validIndex, validL
 type Cursor = { state: FlowState; values: Value[]; acc?: Value }
 export const iterates = new Set(["find", "findLast", "findIndex", "findLastIndex", "some", "every", "map", "forEach", "filter", "reduce", "reduceRight", "flatMap"])
 
-export const runIteration = (
+export const runIteration = async (
   host: ExprHost,
   node: CallExpression,
   recv: Value,
@@ -23,7 +24,7 @@ export const runIteration = (
   input: FlowState,
   readOnly: boolean,
   frame?: Frame
-): ExprFlow[] => {
+): Promise<ExprFlow[]> => {
   const m = host.model
   const size = lengthsOf(recv, input)!
   const concrete = constOf(size)
@@ -44,27 +45,29 @@ export const runIteration = (
       done.push({ state: c.state, value: m.allocate(c.state, "array", name, { fields, length: literal(fields.size) }) })
     } else done.push({ state: c.state, value: search ? num(-1) : method === "every" || method === "some" ? bool(method === "every") : UNDEF })
   }
-  const call = (cursor: Cursor, i: Term, element: Value): ExprFlow[] => {
+  const call = async (cursor: Cursor, i: Term, element: Value): Promise<ExprFlow[]> => {
     const { state, acc } = cursor
-    let linked = one(state, UNDEF)
+    let linked = await one(state, UNDEF)
     for (const [objectId, object] of state.heap) {
       const group = object.grouping
       if (object.epoch !== 0 || object.written || group?.source !== id || group.epoch !== state.heap.get(id)?.epoch) continue
-      linked = step(linked, (entered) =>
-        step(applyFunction(host, group.callback, node, [element, num(i)], entered, frame), (out, key) => {
-          if (!out.heap.has(objectId)) return one(out, UNDEF)
-          const n = m.fresh("grouped elements length", "Float64", false)
-          out.domains.push(validLength(n), term("ge", n, ONE), term("le", n, size))
-          observeGroup(out, out.heap.edit(objectId), key, m.allocate(out, "array", "grouped elements", { length: n, openFields: true }))
-          return one(out, UNDEF)
-        })
+      linked = await step(
+        linked,
+        async (entered) =>
+          await step(await applyFunction(host, group.callback, node, [element, num(i)], entered, frame), async (out, key) => {
+            if (!out.heap.has(objectId)) return await one(out, UNDEF)
+            const n = m.fresh("grouped elements length", "Float64", false)
+            out.domains.push(validLength(n), term("ge", n, ONE), term("le", n, size))
+            observeGroup(out, out.heap.edit(objectId), key, m.allocate(out, "array", "grouped elements", { length: n, openFields: true }))
+            return await one(out, UNDEF)
+          })
       )
     }
     const params = fold ? [acc ?? m.unknown("accumulator"), element, num(i), recv] : [element, num(i), recv]
-    return step(linked, (entered) => applyFunction(host, fn, node, params, entered, frame, fold ? undefined : args[1]))
+    return await step(linked, async (entered) => await applyFunction(host, fn, node, params, entered, frame, fold ? undefined : args[1]))
   }
 
-  const suffix = (cursor: Cursor, k: number) => {
+  const suffix = async (cursor: Cursor, k: number) => {
     const { state, values } = cursor
     const ordinal = m.fresh(name + " iteration", "Float64", true)
     const i = at(ordinal)
@@ -74,12 +77,12 @@ export const runIteration = (
     // A pure, total callback on a dense array is reached at every index.
     // Other suffixes may establish universal results, but not reachability.
     const candidate = readOnly && !early && !fold && owner !== undefined && constOf(owner.dense) === true
-    if (!readOnly) widenPriorVisits(m, sample, fn.fn, recv, method)
+    if (!readOnly) await widenPriorVisits(m, sample, fn.fn, recv, method)
     if (!candidate) sample.concrete = false
     if (!find && !search) sample.facts.push(hasIndex(m, sample, recv, i))
     const count = m.obligations.length,
       edges = m.recursion.length
-    const cases = call({ state: sample, values: [], ...(fold ? { acc: m.unknown("prior accumulator") } : {}) }, i, readIndexed(m, sample, recv, i))
+    const cases = await call({ state: sample, values: [], ...(fold ? { acc: m.unknown("prior accumulator") } : {}) }, i, await readIndexed(m, sample, recv, i))
     const total =
       candidate &&
       cases.length > 0 &&
@@ -91,7 +94,7 @@ export const runIteration = (
     }
     for (const path of cases) if (path.thrown) done.push(path)
     if (!readOnly) {
-      widenPriorVisits(m, state, fn.fn, recv, method)
+      await widenPriorVisits(m, state, fn.fn, recv, method)
       state.concrete = false
     }
     if (!total && cases.some((c) => c.thrown)) state.concrete = false
@@ -133,19 +136,19 @@ export const runIteration = (
       if (constOf(more) === false) continue
       const st = constOf(more) === true ? c.state : fork(c.state, more)
       if (k >= exact || paths.length > 16 || !m.canStep(st)) {
-        suffix({ ...c, state: st }, k)
+        await suffix({ ...c, state: st }, k)
         continue
       }
       const has = find || search ? TRUE : hasIndex(m, st, recv, index)
       if (constOf(has) !== true) next.push({ ...c, state: fork(st, not(has)), values: method === "map" ? [...c.values, UNDEF] : c.values })
       if (constOf(has) === false) continue
       const entered = constOf(has) === true ? st : fork(st, has)
-      const item = readIndexed(m, entered, recv, index)
+      const item = await readIndexed(m, entered, recv, index)
       if (fold && !c.acc) {
         next.push({ ...c, state: entered, acc: item })
         continue
       }
-      for (const path of call({ ...c, state: entered }, index, item)) {
+      for (const path of await call({ ...c, state: entered }, index, item)) {
         if (path.thrown) {
           done.push(path)
           continue
@@ -159,7 +162,7 @@ export const runIteration = (
           if (nested?.kind === "array" && nested.length) {
             const n = constOf(nested.length)
             if (typeof n === "number" && n <= 32 && constOf(nested.dense) === true)
-              advance(state, [...c.values, ...Array.from({ length: n }, (_, j) => readIndexed(m, state, ret, literal(j)))])
+              advance(state, [...c.values, ...(await mapAsync(Array.from({ length: n }), async (_, j) => await readIndexed(m, state, ret, literal(j))))])
             else {
               state.gaps.add("variable flatMap expansion")
               advance(state)

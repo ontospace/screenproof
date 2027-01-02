@@ -27,13 +27,13 @@ const decode = (ctx: RuleContext, path: string, suffix: string): Decoded => {
 }
 
 /** Errors are diagnostics for each applicable rule, even if a sibling model passed first. */
-export const readMatchingJson = <T>(ctx: RuleContext, pattern: RegExp, diagnostics: RuleDiagnostic[]): readonly { readonly path: string; readonly data: T }[] => {
+export const readMatchingJson = async <T>(ctx: RuleContext, pattern: RegExp, diagnostics: RuleDiagnostic[]): Promise<readonly { readonly path: string; readonly data: T }[]> => {
   const targets: { path: string; data: T }[] = []
   for (const path of ctx.project.files) {
     const suffix = pattern.exec(path)?.[0]
     if (suffix === undefined) continue
-    const read = () => decode(ctx, path, suffix)
-    const model = ctx.memo ? ctx.memo(JSON.stringify(["model", suffix, path]), read) : read()
+    const read = async () => decode(ctx, path, suffix)
+    const model = await (ctx.memo ? ctx.memo(JSON.stringify(["model", suffix, path]), read) : read())
     if (model === undefined) continue
     if ("error" in model) {
       diagnostics.push({ ruleId: ctx.ruleId, location: path, severity: "error", proofLevel: "unverified", message: model.error })

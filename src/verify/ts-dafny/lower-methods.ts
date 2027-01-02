@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { NUMBER_PREDICATES } from "./number-predicates"
 // Lowers TypeScript method calls (strings, arrays, maps, sets), Math.*, Number.*, and String(...) to Dafny IR.
 import { unwrapExpr, type TsExpression } from "../ast-utils"
@@ -26,48 +27,48 @@ import { liftReferenceOption } from "./reference-targets"
 
 /** A concat argument that is an array literal uses the receiver's element
  * layout. Scalar object arguments use the layout for one element. */
-export const lowerMethodArguments = (
+export const lowerMethodArguments = async (
   method: string,
   receiver: IrExpr,
   args: readonly TsExpression[],
   ctx: ExprLowerCtx,
-  lower: (expr: TsExpression, ctx: ExprLowerCtx) => IrExpr
-): readonly IrExpr[] => {
+  lower: (expr: TsExpression, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<readonly IrExpr[]> => {
   const carrier = method === "concat" ? resolveTypeAlias(inferExprType(requiredReceiver(receiver, ctx), ctx), ctx.typeDecls) : undefined
-  if (carrier?.kind !== "seq") return args.map((arg) => lower(arg, ctx))
+  if (carrier?.kind !== "seq") return await mapAsync(args, async (arg) => await lower(arg, ctx))
   const { ts } = ctx
-  return args.map((arg) => {
+  return await mapAsync(args, async (arg) => {
     const expr = unwrapExpr(ts, arg)
     const expectedType = ts.isArrayLiteralExpression(expr) ? carrier : ts.isObjectLiteralExpression(expr) ? carrier.elem : undefined
-    return lower(arg, expectedType ? { ...ctx, expectedType } : ctx)
+    return await lower(arg, expectedType ? { ...ctx, expectedType } : ctx)
   })
 }
 
 /** Lower a method call on a string, sequence, map, or set receiver. */
-export const lowerMethodCall = (
+export const lowerMethodCall = async (
   receiver: IrExpr,
   method: string,
   args: readonly IrExpr[],
   usePrelude: (helper: string) => void,
   varTypes: ExprLowerCtx["varTypes"],
   ctx?: ExprLowerCtx
-): IrExpr | undefined => {
+): Promise<IrExpr | undefined> => {
   const payload = ctx ? requiredReceiver(receiver, ctx) : receiver
   const type = ctx && resolveTypeAlias(inferExprType(payload, ctx), ctx.typeDecls)
   if (type?.kind === "map" && type.objectProperties) return undefined
   const target = ctx ? prepareSearch(payload, method, args[0], ctx) : payload
-  const call = lowerOnPayload(target, method, args, usePrelude, varTypes, ctx)
+  const call = await lowerOnPayload(target, method, args, usePrelude, varTypes, ctx)
   return call?.kind === "call" && call.args[0] === target ? { ...call, sourceMethod: method } : call
 }
 
-const lowerOnPayload = (
+const lowerOnPayload = async (
   target: IrExpr,
   method: string,
   args: readonly IrExpr[],
   usePrelude: (helper: string) => void,
   varTypes: ExprLowerCtx["varTypes"],
   ctx?: ExprLowerCtx
-): IrExpr | undefined => {
+): Promise<IrExpr | undefined> => {
   const isStr =
     ctx !== undefined
       ? isStringExpr(target, ctx)
@@ -78,9 +79,9 @@ const lowerOnPayload = (
   const isSet = ctx !== undefined ? isSetExpr(target, ctx) : target.kind === "set" || (target.kind === "var" && varTypes?.get(target.name) === "set")
   let a0 = args[0]
   const a1 = args[1]
-  if (ctx !== undefined && isStr && isUtf16SearchMethod(method)) return lowerUtf16Search(target, method, args, ctx)
+  if (ctx !== undefined && isStr && isUtf16SearchMethod(method)) return await lowerUtf16Search(target, method, args, ctx)
   if (ctx !== undefined && isUtf16Method(method)) {
-    const stringMethod = lowerUtf16Method(target, method, args, ctx)
+    const stringMethod = await lowerUtf16Method(target, method, args, ctx)
     if (stringMethod !== undefined || isStr || method !== "at") return stringMethod
   }
   if (ctx && !isStr && ["at", "includes", "indexOf", "lastIndexOf"].includes(method)) {
@@ -88,7 +89,7 @@ const lowerOnPayload = (
     ctx.readArraySlot?.(t.kind === "seq" ? t.elem : { kind: "unknown" })
     if (t.kind === "seq" && a0 && method !== "at") a0 = liftReferenceOption(a0, t.elem, ctx)
   }
-  if (ctx !== undefined && isStr && isUtf16ClampedMethod(method)) return lowerUtf16ClampedMethod(target, method, args, ctx)
+  if (ctx !== undefined && isStr && isUtf16ClampedMethod(method)) return await lowerUtf16ClampedMethod(target, method, args, ctx)
   // indexOf and lastIndexOf skip absent keys. When an undefined
   // needle could match a hole, require that even the inclusive search
   // cannot find a match. Other needles cannot equal a missing value.
@@ -238,7 +239,7 @@ const lowerOnPayload = (
     case "split":
       return ctx && isStr && args.length <= 1 ? splitString(target, a0, ctx) : undefined
     case "join":
-      return ctx && args.length <= 1 ? joinArray(target, a0, ctx) : undefined
+      return ctx && args.length <= 1 ? await joinArray(target, a0, ctx) : undefined
     case "concat": {
       if (args.length === 0) {
         if (isStr) return target
@@ -403,7 +404,7 @@ export const lowerMathCall = (method: string, args: readonly IrExpr[], ctx: Expr
 }
 
 /** Preserve Number predicates in IR so the IEEE-754 backend sees their original operand. */
-export const lowerNumberStaticCall = (method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): IrExpr | undefined => {
+export const lowerNumberStaticCall = async (method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   const name = NUMBER_PREDICATES[method]
   if (name === undefined || args.length !== 1) return undefined
   const arg = args[0]!
@@ -425,11 +426,11 @@ export const lowerNumberStaticCall = (method: string, args: readonly IrExpr[], c
 
   // Number predicates do not coerce null or undefined. Only test the payload
   // after checking presence, and preserve effects in the operand evaluation.
-  return evaluateSourceOnce(
+  return await evaluateSourceOnce(
     arg,
     ctx,
     "spNumber",
-    (observed) => ({
+    async (observed) => ({
       kind: "binop",
       op: "&&",
       left: { kind: "isVariant", target: observed, ctorName: "Some" },

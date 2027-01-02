@@ -1,17 +1,17 @@
 // Model settled promise values, aggregate joins, and represented callback ordering.
-import type ts from "typescript"
+import type * as ts from "../../lang/ts"
 import { invokeFunction } from "./execute"
 import { allocObject, freshInput } from "./expressions"
 import { isTrue, truth } from "./conditions"
 import { asEval, stop, UNDEFINED, type Evaluation, type FlowContext, type FlowState, type Value } from "./types"
 
-export const promiseOperation = (
+export const promiseOperation = async (
   ctx: FlowContext,
   state: FlowState,
   node: ts.CallExpression | ts.NewExpression,
   target: Value,
   args: readonly Value[]
-): readonly Evaluation[] | undefined => {
+): Promise<readonly Evaluation[] | undefined> => {
   if (target.kind !== "member") return undefined
   const { receiver, name } = target
   if (receiver.kind === "host" && receiver.id === "Promise" && name === "resolve") {
@@ -63,7 +63,7 @@ export const promiseOperation = (
   if (!handles || callback === undefined || (callback.kind === "literal" && callback.value === undefined)) return [asEval(state, receiver)]
   if (callback.kind !== "function") return [asEval(stop(state, node, "promise callback cannot be resolved to source"))]
   const settled = receiver.rejected || receiver.resolvedEvents === undefined ? state : { ...state, events: [...state.events, ...receiver.resolvedEvents] }
-  return invokeFunction(ctx, settled, callback.node, name === "finally" ? [] : [receiver.value], node, true).map((out) => {
+  return (await invokeFunction(ctx, settled, callback.node, name === "finally" ? [] : [receiver.value], node, true)).map((out) => {
     if (out.state.completion.kind === "incomplete") return out
     if (out.state.completion.kind === "throw")
       return asEval({ ...out.state, completion: { kind: "normal" } }, { kind: "promise", value: out.state.completion.value, rejected: true })

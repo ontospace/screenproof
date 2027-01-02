@@ -11,12 +11,12 @@ const project = (entries: Readonly<Record<string, string>>) => ({
   files: Object.keys(entries),
   readFile: (path: string) => entries[path],
 })
-const check = (css: string) =>
+const check = async (css: string) =>
   runAutoExtractAudit({
     project: project({ "paint.css": css }),
     enabledRuleIds: new Set([rule]),
   })
-const pluginCheck = (entries: Readonly<Record<string, string>>) =>
+const pluginCheck = async (entries: Readonly<Record<string, string>>) =>
   runRules({
     target: "stylesheet fixture",
     project: project(entries),

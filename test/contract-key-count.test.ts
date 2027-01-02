@@ -1,7 +1,7 @@
 import { describe, it, expect } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 const filePath = "lib/rows.ts"
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", timeoutMs: 15000 })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", timeoutMs: 15000 })
 const source = String.raw`interface Row{ label?:string; parts?:string[]; groups?:boolean[]; order?:number }
 interface Query{ rows?:Record<string,Row>; extra?:Record<string,string> }
 const fallback=<T>(entry:T|undefined,other:T):T=>entry===undefined?other:entry

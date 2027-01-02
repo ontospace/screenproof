@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import type { EffectBindings } from "./bindings"
 import type { EffectUiDefinition } from "./ui-extract"
 import { uiOption } from "./ui-extract"
@@ -33,23 +34,24 @@ export interface CommandModelReport {
   readonly maxRequests: number
 }
 
-export const commandIntent = (bindings: EffectBindings, def: EffectUiDefinition): EffectCommandConcurrency | undefined => {
-  const expected = bindings.key(uiOption(bindings, def, "concurrency"))
-  const mode = bindings.key(uiOption(bindings, def, "mode"))
+export const commandIntent = async (bindings: EffectBindings, def: EffectUiDefinition): Promise<EffectCommandConcurrency | undefined> => {
+  const expected = await bindings.key(uiOption(bindings, def, "concurrency"))
+  const mode = await bindings.key(uiOption(bindings, def, "mode"))
   if (expected === "queue" || expected === "drop" || expected === "exhaust" || expected === "switch") return expected
   return mode === "queue" || mode === "switch" ? mode : undefined
 }
 
-export const extractCommandMode = (bindings: EffectBindings, def: EffectUiDefinition): Omit<CommandModel, "intended"> | undefined => {
+export const extractCommandMode = async (bindings: EffectBindings, def: EffectUiDefinition): Promise<Omit<CommandModel, "intended"> | undefined> => {
   if (def.options === undefined) return undefined
   const modeOption = uiOption(bindings, def, "mode")
-  const mode = modeOption === undefined ? "concurrent" : bindings.key(modeOption)
+  const mode = modeOption === undefined ? "concurrent" : await bindings.key(modeOption)
   if (mode !== "queue" && mode !== "switch" && mode !== "concurrent") return undefined
   const groupProp = uiOption(bindings, def, "group")
   if (groupProp === undefined) return { mode, grouped: false, groupFields: [] }
-  const group = arrayElements(rootContext(bindings, def.node.getSourceFile()), groupProp)?.map(bindings.key)
+  const members = await arrayElements(rootContext(bindings, def.node.getSourceFile()), groupProp)
+  const group = members && (await mapAsync(members, bindings.key))
   if (group === undefined || group.some((field) => field === undefined)) return undefined
-  const args = extractQueryKey(bindings, def, false)
+  const args = await extractQueryKey(bindings, def, false)
   if (args === undefined) return undefined
   const fields = group.filter((name): name is string => name !== undefined)
   if (fields.some((name) => !args.fields.some((field) => field.path[0] === name))) return undefined

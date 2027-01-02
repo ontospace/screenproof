@@ -3,7 +3,7 @@ import { loadTypeScript } from "../src/verify/ast-utils"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
-const verify = (code: string, files?: ReadonlyMap<string, string>) =>
+const verify = async (code: string, files?: ReadonlyMap<string, string>) =>
   verifyTsModuleWithBayleaf(code, { ts, filePath: "src/main.ts", ...(files ? { files } : { resolveImports: false }), timeoutMs: 15_000, backend: "native" })
 
 const source = String.raw`

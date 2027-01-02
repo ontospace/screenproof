@@ -3,7 +3,7 @@ import { findBayleafBinary } from "../src/verify/bayleaf"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 
 const HAS_BAYLEAF = findBayleafBinary() !== undefined
-const verify = (code: string, name: string) => verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 15_000 })
+const verify = async (code: string, name: string) => verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 15_000 })
 
 describe("L4 ts-dafny full lowering — Arrays", () => {
   it("verifies and refutes reduce (and excludes helper from verifiedCount)", async () => {

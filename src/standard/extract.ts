@@ -17,7 +17,7 @@ export const statecharts = sourceBatch("statecharts", rules("core/statechart"), 
   if (enabledRuleIds.has("core/statechart")) {
     for (const f of codeFiles) {
       if (!inScope(f.path, onlyFiles)) continue
-      const charts = await extractReducers({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })
+      const charts = await extractReducers({ source: f.code, filePath: f.path, ts, sourceFile: await getAst(f.path, f.code) })
       for (const ec of charts) {
         coveredRuleIds.add("core/statechart")
         const report = checkDeclaredChart(ec.chart, maxStates)
@@ -67,7 +67,7 @@ export const timers = sourceBatch("timers", rules("core/timing-dbm", "core/strea
       if (!inScope(f.path, onlyFiles)) continue
       const matchTimer = needTiming
       const matchSse = needSse
-      const res = await extractTiming({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })
+      const res = await extractTiming({ source: f.code, filePath: f.path, ts, sourceFile: await getAst(f.path, f.code) })
       if (matchTimer) {
         for (const ta of res.automata) {
           timingCount += 1

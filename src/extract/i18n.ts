@@ -28,7 +28,7 @@ export const extractI18nCallSites = async (options: ExtractI18nCallsOptions): Pr
   const ts = await loadTypeScript(options.ts)
   const source = options.source ?? options.sourceFile?.text
   if (!ts || source === undefined) return []
-  const model = lowerI18nProgram({ files: [{ path: options.filePath, code: source }], ts, legacy: true })
+  const model = await lowerI18nProgram({ files: [{ path: options.filePath, code: source }], ts, legacy: true })
   return model.uses.flatMap((use) => (use.site ? use.keys.map((key) => ({ key, file: use.site!.file, line: use.site!.line, callee: use.site!.callee })) : []))
 }
 

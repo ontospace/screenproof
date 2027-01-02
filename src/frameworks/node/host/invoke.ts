@@ -1,6 +1,6 @@
 import { TextDecoder, TextEncoder } from "node:util"
 import { posix } from "node:path"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { eventPromise, invokeEmitter, targetEmitter } from "./emitter"
 import { fileHandle, filesystem } from "./filesystem"
 import { arrayOperation, callback, cleanNumber, constructHost, hostNamespace, pathMethods, resource, storage, stringOperation, timer } from "./host"
@@ -34,7 +34,7 @@ const bufferOperation = (vm: Vm, name: string, receiver: Value, args: readonly V
   return name === "byteLength" ? encoded.length : buffer(vm, encoded.length, new TextDecoder().decode(encoded))
 }
 
-export const invokeHost = function* (vm: Vm, target: Native, args: readonly Value[], receiver: Value, node: Node): Code<Value> {
+export const invokeHost = async function* (vm: Vm, target: Native, args: readonly Value[], receiver: Value, node: Node): Code<Value> {
   const r = vm.runtime
   const { module, name } = target
   if (module === "global") {
@@ -44,7 +44,7 @@ export const invokeHost = function* (vm: Vm, target: Native, args: readonly Valu
     }
     if (name === "require") {
       const path = textOf(args[0])
-      return path === undefined ? r.unsupported(node, "The required module path is not resolved.") : vm.requireModule(path, node)
+      return path === undefined ? r.unsupported(node, "The required module path is not resolved.") : await vm.requireModule(path, node)
     }
     if (name === "String") return args.length === 0 ? "" : isText(args[0]) ? args[0] : stringArgument(vm, args[0], node)
     if (name === "Number") return args.length === 0 ? 0 : cleanNumber(vm, args[0], node)

@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { RACE, WAIT, Opaque, seq, siteOf, type Projection } from "./model"
 import { View, detachedError, nativeSize, typedNumber, type Element, type Mode } from "./memory-values"
 import type { Memory } from "./memory"
@@ -40,7 +40,7 @@ export class AtomicWaits {
 
   constructor(readonly memory: Memory) {}
 
-  *call(target: Builtin, args: readonly Value[], node: Node, realm: Realm): Run<Value | Unhandled> {
+  async *call(target: Builtin, args: readonly Value[], node: Node, realm: Realm): Run<Value | Unhandled> {
     if (!target.name.startsWith("Atomics.")) return unhandled
     const name = target.name.slice("Atomics.".length)
     if (name === "isLockFree") {
@@ -84,7 +84,7 @@ export class AtomicWaits {
     )
   }
 
-  private *wait(view: View, index: number, asynchronous: boolean, expectedValue: Value, timeoutValue: Value, node: Node, realm: Realm): Run<Value> {
+  private async *wait(view: View, index: number, asynchronous: boolean, expectedValue: Value, timeoutValue: Value, node: Node, realm: Realm): Run<Value> {
     if ((isScalar(expectedValue) && expectedValue.weak) || (isScalar(timeoutValue) && timeoutValue.weak))
       throw new Opaque(node, "Wait eligibility depends on an unresolved weak-memory read.", WAIT)
     const input = typedNumber(view, expectedValue, node)

@@ -1,4 +1,6 @@
-import type { JsxAttribute, JsxChild, JsxElement, JsxFragment, JsxSelfClosingElement, Node } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import { parseSource } from "../../lang/ts/client"
+import type { JsxAttribute, JsxChild, JsxElement, JsxFragment, JsxSelfClosingElement, Node } from "../../lang/ts"
 import { literal } from "../hydration/terms"
 import type { Execution } from "./execution-types"
 import { bounded, builtin, copyFields, done, EMPTY_PROPS, opaque, path, scalar, setField, UNDEFINED, type Element, type Path, type Props, type State, type Value } from "./model"
@@ -6,7 +8,7 @@ import { recordFromArray, spreadProps } from "./properties"
 
 type Jsx = JsxElement | JsxSelfClosingElement | JsxFragment
 
-const jsxString = (ex: Execution, raw: string, text: string, attribute: boolean): string => {
+const jsxString = async (ex: Execution, raw: string, text: string, attribute: boolean): Promise<string> => {
   if (!text.includes("&") && (attribute || (!text.includes("\n") && !text.includes("\r")))) return text
   const cache = ex.model.jsxText
   const key = `${attribute}:${raw}`
@@ -14,13 +16,10 @@ const jsxString = (ex: Execution, raw: string, text: string, attribute: boolean)
   if (known !== undefined) return known
   const { ts } = ex.model.program
   const fixture = attribute ? `const p = <div x=${raw} />` : `const p = <div>${raw}</div>`
-  const emitted = ts.transpileModule(fixture, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, jsxFactory: "el" },
-    fileName: "literal.tsx",
-  }).outputText
-  const source = ts.createSourceFile("literal.js", emitted, ts.ScriptTarget.ES2024, false, ts.ScriptKind.JS)
-  const statement = source.statements[0]
-  const initializer = statement && ts.isVariableStatement(statement) ? statement.declarationList.declarations[0]?.initializer : undefined
+  const emitted = await ts.transpileModule(fixture, "literal.tsx", { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, jsxFactory: "el" })
+  const source = await parseSource("literal.js", emitted)
+  const statement = source.statements.find(ts.isVariableStatement)
+  const initializer = statement?.declarationList.declarations[0]?.initializer
   const call = initializer && ts.isCallExpression(initializer) ? initializer : undefined
   const props = call?.arguments[1]
   const field = props && ts.isObjectLiteralExpression(props) ? props.properties[0] : undefined
@@ -38,37 +37,38 @@ const jsxString = (ex: Execution, raw: string, text: string, attribute: boolean)
   return result
 }
 
-const jsxAttributeValue = (ex: Execution, state: State, attr: JsxAttribute): Path[] => {
+const jsxAttributeValue = async (ex: Execution, state: State, attr: JsxAttribute): Promise<Path[]> => {
   const { ts } = ex.model.program
   const init = attr.initializer
   if (!init) return done(state, scalar(literal(true)))
-  if (ts.isStringLiteral(init)) return done(state, scalar(literal(jsxString(ex, init.getText(), init.text, true))))
-  if (ts.isJsxExpression(init)) return init.expression ? ex.evaluate(state, init.expression) : done(state, UNDEFINED)
-  return ex.evaluate(state, init)
+  if (ts.isStringLiteral(init)) return done(state, scalar(literal(await jsxString(ex, init.getText(), init.text, true))))
+  if (ts.isJsxExpression(init)) return init.expression ? await ex.evaluate(state, init.expression) : done(state, UNDEFINED)
+  return await ex.evaluate(state, init)
 }
 
-export const sequence = <I, T>(ex: Execution, initial: Path<T[]>[], inputs: readonly I[], at: Node, append: (path: Path<T[]>, input: I) => Path<T[]>[]): Path<T[]>[] => {
+export const sequence = async <I, T>(
+  ex: Execution,
+  initial: Path<T[]>[],
+  inputs: readonly I[],
+  at: Node,
+  append: (path: Path<T[]>, input: I) => Path<T[]>[] | Promise<Path<T[]>[]>
+): Promise<Path<T[]>[]> => {
   let states = initial
-  for (const input of inputs)
-    states = bounded(
-      ex.model,
-      at,
-      states.flatMap((prior) => append(prior, input))
-    )
+  for (const input of inputs) states = bounded(ex.model, at, await flatMapAsync(states, async (prior) => await append(prior, input)))
   return states
 }
 
-const pushChildValues = (ex: Execution, children: readonly JsxChild[], at: Node, state: State): Path<Value[]>[] =>
-  sequence(ex, done<Value[]>(state, []), children, at, (prior, child) => {
+const pushChildValues = async (ex: Execution, children: readonly JsxChild[], at: Node, state: State): Promise<Path<Value[]>[]> =>
+  await sequence(ex, done<Value[]>(state, []), children, at, async (prior, child) => {
     if (prior.value.some((value) => value.kind === "throw")) return [prior]
     const { ts } = ex.model.program
     if (ts.isJsxText(child)) {
-      const text = jsxString(ex, child.text, child.text, false)
+      const text = await jsxString(ex, child.text, child.text, false)
       return text.length === 0 ? [prior] : done(prior.state, [...prior.value, scalar(literal(text))])
     }
     const expression = ts.isJsxExpression(child) ? child.expression : child
     if (!expression) return [prior]
-    return ex.evaluate(prior.state, expression).map((next) => path(next.state, [...prior.value, next.value]))
+    return (await ex.evaluate(prior.state, expression)).map((next) => path(next.state, [...prior.value, next.value]))
   })
 
 export const emitElement = (ex: Execution, state: State, target: Value, props: Props, children: readonly Value[], at: Node): Path => {
@@ -85,10 +85,10 @@ export const emitElement = (ex: Execution, state: State, target: Value, props: P
   return next
 }
 
-export const jsxElement = (ex: Execution, state: State, node: Jsx): Path[] => {
+export const jsxElement = async (ex: Execution, state: State, node: Jsx): Promise<Path[]> => {
   const { ts } = ex.model.program
   if (ts.isJsxFragment(node)) {
-    return pushChildValues(ex, node.children, node, state).map(({ state: next, value: children }) => {
+    return (await pushChildValues(ex, node.children, node, state)).map(({ state: next, value: children }) => {
       const failed = children.find((value) => value.kind === "throw")
       return failed ? path(next, failed) : emitElement(ex, next, builtin("fragment"), EMPTY_PROPS, children, node)
     })
@@ -102,37 +102,35 @@ export const jsxElement = (ex: Execution, state: State, node: Jsx): Path[] => {
     ? done(state, scalar(literal(spelling)))
     : ts.isJsxNamespacedName(tag)
       ? done(state, opaque("Namespaced JSX tags have no modeled host target."))
-      : ex.evaluate(state, tag)
-  return targets.flatMap((target) => {
+      : await ex.evaluate(state, tag)
+  return await flatMapAsync(targets, async (target) => {
     if (target.value.kind === "throw") return [target]
     let configs = done<Props | Value>(target.state, EMPTY_PROPS)
     for (const attr of open.attributes.properties) {
       configs = bounded(
         ex.model,
         attr,
-        configs.flatMap((item) => {
+        await flatMapAsync(configs, async (item) => {
           if ("kind" in item.value) return [item]
           const props = item.value
           if (ts.isJsxSpreadAttribute(attr)) {
-            return ex
-              .evaluate(item.state, attr.expression)
-              .flatMap<Path<Props | Value>>((read) =>
-                read.value.kind === "throw"
-                  ? [path(read.state, read.value)]
-                  : spreadProps(ex, read.state, read.value, attr).map((spread) => path(spread.state, copyFields(props, spread.value, attr)))
-              )
+            return await flatMapAsync(await ex.evaluate(item.state, attr.expression), async (read): Promise<Path<Props | Extract<Value, { kind: "throw" }>>[]> =>
+              read.value.kind === "throw"
+                ? [path(read.state, read.value)]
+                : (await spreadProps(ex, read.state, read.value, attr)).map((spread) => path(spread.state, copyFields(props, spread.value, attr)))
+            )
           }
-          return jsxAttributeValue(ex, item.state, attr).map(({ state: next, value }) =>
+          return (await jsxAttributeValue(ex, item.state, attr)).map(({ state: next, value }) =>
             path(next, value.kind === "throw" ? value : setField(props, attr.name.getText(), value, attr))
           )
         })
       )
     }
-    return configs.flatMap((config) => {
+    return await flatMapAsync(configs, async (config) => {
       if ("kind" in config.value) return [path(config.state, config.value)]
       const props = config.value
       const children = ts.isJsxElement(node) ? node.children : []
-      return pushChildValues(ex, children, node, config.state).map(({ state: next, value }) => {
+      return (await pushChildValues(ex, children, node, config.state)).map(({ state: next, value }) => {
         const thrown = value.find((child) => child.kind === "throw")
         if (thrown) return path(next, thrown)
         const field = props.fields.get("children")
@@ -144,11 +142,11 @@ export const jsxElement = (ex: Execution, state: State, node: Jsx): Path[] => {
   })
 }
 
-export const factoryElement = (ex: Execution, state: State, args: readonly Value[], at: Node, automatic: boolean): Path[] => {
+export const factoryElement = async (ex: Execution, state: State, args: readonly Value[], at: Node, automatic: boolean): Promise<Path[]> => {
   const { ts } = ex.model.program
   if (args[0] === undefined) return done(state, opaque("A React element factory call omits the element type."))
   const target = args[0]
-  return spreadProps(ex, state, args[1] ?? UNDEFINED, at).map((spread) => {
+  return (await spreadProps(ex, state, args[1] ?? UNDEFINED, at)).map((spread) => {
     const direct = ts.isCallExpression(at) ? at.arguments[1] : undefined
     const fields = new Map(
       [...spread.value.fields].map(([name, field]) => [

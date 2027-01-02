@@ -1,5 +1,6 @@
 // Cache-tag QF_SLIA SMT builders and Flight taint-reachability QF_LIA graph/SMT verifier helpers.
-import type tsModule from "typescript"
+import { readSmtModel, smtBoolean, smtInteger, smtString } from "../../smt-output"
+import type * as tsModule from "../../../lang/ts"
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache } from "../../ast-utils"
 
 export type TsModule = typeof tsModule
@@ -111,9 +112,9 @@ export const buildCacheSmt = (readTag: SymbolicTagPattern, invTags: readonly Sym
 }
 export const fmtSliaWitness = (model: string | undefined, readRaw: string, invRaw: readonly string[]): string => {
   const bindings: string[] = []
-  if (model) {
-    const re = /\(define-fun\s+(sym_\w+)\s+\(\)\s+String\s+"([^"]*)"\)/g
-    for (let m = re.exec(model); m !== null; m = re.exec(model)) bindings.push(`${m[1]}="${m[2]}"`)
+  for (const [name, { value }] of readSmtModel(model) ?? []) {
+    const text = name.startsWith("sym_") ? smtString(value) : undefined
+    if (text !== undefined) bindings.push(`${name}=${JSON.stringify(text)}`)
   }
   return bindings.length > 0
     ? `Z3 QF_SLIA counterexample: with ${bindings.join(", ")}, invalidated tags [${invRaw.join(", ")}] do not match ${readRaw}.`
@@ -145,7 +146,7 @@ const isRawUserQuery = (text: string): { readonly isDbUser: boolean; readonly le
   const sel = /\bselect\s*:\s*\{([^}]*)\}/.exec(text)
   return sel ? { isDbUser: true, leaksSecret: sel[1]!.split(",").some((p) => SECRET_FIELD_RE.test(p.split(":")[0]?.trim() ?? "")) } : { isDbUser: true, leaksSecret: true }
 }
-export const collectServerHelpers = (ts: TsModule, sources: readonly RscSource[], astCache: SharedAstCache | undefined): Map<string, HelperFlow> => {
+export const collectServerHelpers = async (ts: TsModule, sources: readonly RscSource[], astCache: SharedAstCache | undefined): Promise<Map<string, HelperFlow>> => {
   const map = new Map<string, HelperFlow>()
   const analyzeFn = (name: string, params: readonly tsModule.ParameterDeclaration[], body: TsNode, sf: TsSourceFile, path: string): void => {
     const pNames = params.map((p) => (ts.isIdentifier(p.name) ? p.name.text : ""))
@@ -190,7 +191,7 @@ export const collectServerHelpers = (ts: TsModule, sources: readonly RscSource[]
   }
   for (const src of sources) {
     if (USE_CLIENT_RE.test(src.code) || !/(?:prisma\.|db\.select|password|secret|token|apiKey|return\s+)/i.test(src.code)) continue
-    const sf = src.sourceFile ?? getCachedAst(ts, astCache, src.path, src.code)
+    const sf = src.sourceFile ?? (await getCachedAst(ts, astCache, src.path, src.code))
     if (hasDirective(ts, sf.statements, "use client")) continue
     for (const stmt of sf.statements) {
       if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) analyzeFn(stmt.name.text, stmt.parameters, stmt.body, sf, src.path)
@@ -340,9 +341,11 @@ export const buildTaintSmt = (graph: TaintGraph, sinkId: number): { readonly smt
 export const reconstructTaintPath = (graph: TaintGraph, sinkId: number, model: string | undefined): string => {
   const tainted = new Set<number>(),
     dist = new Map<number, number>()
-  if (model) {
-    for (let m = /\(define-fun\s+t_(\d+)\s+\(\)\s+Bool\s+true\)/g, r = m.exec(model); r !== null; r = m.exec(model)) tainted.add(Number(r[1]))
-    for (let m = /\(define-fun\s+d_(\d+)\s+\(\)\s+Int\s+(\d+)\)/g, r = m.exec(model); r !== null; r = m.exec(model)) dist.set(Number(r[1]), Number(r[2]))
+  for (const [name, { value }] of readSmtModel(model) ?? []) {
+    const id = Number(name.slice(2))
+    const distance = name.startsWith("d_") ? smtInteger(value) : undefined
+    if (name.startsWith("t_") && smtBoolean(value) === true) tainted.add(id)
+    if (distance !== undefined) dist.set(id, Number(distance))
   }
   const path = [sinkId],
     seen = new Set<number>([sinkId])

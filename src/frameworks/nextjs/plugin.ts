@@ -1,4 +1,5 @@
 // Built-in Next.js Server framework plugin wrapping AST extraction and batched Bayleaf kernel verification.
+import { flatMapAsync } from "../../lang/ts/async"
 import { emptyVerifyOutput, inScope, makePluginComposeOpts, readAuthFunctions } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasNextjsCue, NEXTJS_IMPORT_CUE, type NextjsObligation } from "./extract"
@@ -63,7 +64,7 @@ const uniqueSourceFiles = (ctx: FrameworkVerifyContext): readonly FrameworkSourc
   return out
 }
 
-const hasAnyNextjsCue = (ctx: FrameworkVerifyContext): boolean => {
+const hasAnyNextjsCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => {
   const files = uniqueSourceFiles(ctx)
   return (
     files.some((file) => hasNextjsCue(file.path, file.code)) &&
@@ -98,15 +99,21 @@ const combineSignalSites = (obligations: readonly NextjsObligation[]): NextjsObl
   return [...results, ...signals.values()]
 }
 
-const collectObligations = (ctx: FrameworkVerifyContext, ts: typeof import("typescript"), extract: typeof import("./extract").extractNextjsObligations): NextjsObligation[] => {
+const collectObligations = async (
+  ctx: FrameworkVerifyContext,
+  ts: typeof import("../../lang/ts"),
+  extract: typeof import("./extract").extractNextjsObligations
+): Promise<NextjsObligation[]> => {
   const allFiles = uniqueSourceFiles(ctx)
   const authFunctions = readAuthFunctions(ctx)
   const projectFiles = allFiles.map((f) => ({ path: f.path, code: f.code }))
   const authOpts = { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles }
-  const extracted = allFiles
-    .filter((f) => fileHasCue(f, ctx.onlyFiles) || (inScope(f.path, ctx.onlyFiles) && NEXTJS_IMPORT_CUE.test(f.code)))
-    .flatMap((f) => extract(ts, ctx.astCache, f.path, f.code, f.sourceFile, authOpts))
-    .filter((ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId))
+  const extracted = (
+    await flatMapAsync(
+      allFiles.filter((f) => fileHasCue(f, ctx.onlyFiles) || (inScope(f.path, ctx.onlyFiles) && NEXTJS_IMPORT_CUE.test(f.code))),
+      async (f) => await extract(ts, ctx.astCache, f.path, f.code, f.sourceFile, authOpts)
+    )
+  ).filter((ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId))
   return combineSignalSites(extracted)
 }
 
@@ -118,8 +125,8 @@ const verifyNextjs = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
     import("./compose"),
   ])
   const ts = await loadTypeScript()
-  if (ts === undefined || !hasAnyNextjsCue(ctx)) return emptyVerifyOutput()
-  const obligations = collectObligations(ctx, ts, extractNextjsObligations)
+  if (ts === undefined || !(await hasAnyNextjsCue(ctx))) return emptyVerifyOutput()
+  const obligations = await collectObligations(ctx, ts, extractNextjsObligations)
   if (obligations.length === 0) return emptyVerifyOutput()
   const batch = await verifyNextjsObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }

@@ -1,6 +1,9 @@
-// PostgreSQL statement fragment used by the DB workflow models. SQL names and
-// values remain separate, so strings, comments and nested clauses cannot
-// manufacture a transaction command, lock, or top-level predicate.
+// PostgreSQL statement fragment used by the DB workflow models, lowered from the
+// libpg-query tree. The lowering is an allow-list: a clause without a model
+// gives a reason, never a simplified statement.
+import { parseSql, type SqlAst } from "../../lang/sql/parser"
+import { dialectConflict, type SqlDialect } from "./sql-dialect"
+
 export type SqlScalar =
   | { readonly kind: "transaction-time" }
   | { readonly kind: "column"; readonly path: readonly string[] }
@@ -50,278 +53,371 @@ export interface SqlInsert {
 
 type Control = "begin" | "commit" | "rollback" | "serializable"
 export type SqlStatement = SqlSelect | SqlWrite | SqlInsert | { readonly kind: Control }
-type Token = { readonly kind: "word" | "identifier" | "string" | "number" | "parameter" | "symbol"; readonly text: string }
-const COMPARISONS = new Set<string>(["=", "<>", "!=", "<", "<=", ">", ">="])
-const COLUMN_BOUNDARIES = new Set(["set", "where", "for", "returning", "on", "values", "join", "order", "limit", "group", "having"])
-
-const lex = (sql: string): readonly Token[] => {
-  const tokens: Token[] = []
-  let cursor = 0
-  let positional = 0
-  while (cursor < sql.length) {
-    const rest = sql.slice(cursor)
-    const skip = /^(?:\s+|--[^\r\n]*)/.exec(rest)
-    if (skip !== null) {
-      cursor += skip[0].length
-      continue
-    }
-    if (rest.startsWith("/*")) {
-      cursor += 2
-      let depth = 1
-      while (cursor < sql.length && depth > 0) {
-        const pair = sql.slice(cursor, cursor + 2)
-        if (pair === "/*" || pair === "*/") {
-          depth += pair === "/*" ? 1 : -1
-          cursor += 2
-        } else cursor += 1
-      }
-      if (depth !== 0) throw new Error("Unterminated SQL comment")
-      continue
-    }
-    const dollar = /^\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\$/.exec(rest)
-    if (dollar !== null) {
-      const end = rest.indexOf(dollar[0], dollar[0].length)
-      if (end < 0) throw new Error("Unterminated SQL dollar quote")
-      tokens.push({ kind: "string", text: rest.slice(dollar[0].length, end) })
-      cursor += end + dollar[0].length
-      continue
-    }
-    const string = /^'(?:''|[^'])*'/.exec(rest)
-    const identifier = /^"(?:""|[^"])*"/.exec(rest)
-    const parameter = /^\$[1-9][0-9]*/.exec(rest)
-    const number = /^[0-9]+/.exec(rest)
-    const word = /^[a-zA-Z_][a-zA-Z_0-9$]*/.exec(rest)
-    const symbol = /^(?:<=|>=|<>|!=|[?*(),.;=<>+-])/.exec(rest)
-    const match = string ?? identifier ?? parameter ?? number ?? word ?? symbol
-    if (match === null) throw new Error(`Unsupported SQL token at offset ${cursor}`)
-    const raw = match[0]
-    const token =
-      string !== null
-        ? ({ kind: "string", text: raw.slice(1, -1).replaceAll("''", "'") } as const)
-        : identifier !== null
-          ? ({ kind: "identifier", text: raw.slice(1, -1).replaceAll('""', '"') } as const)
-          : parameter !== null || raw === "?"
-            ? ({ kind: "parameter", text: raw === "?" ? String(++positional) : raw.slice(1) } as const)
-            : number !== null
-              ? ({ kind: "number", text: raw } as const)
-              : word !== null
-                ? ({ kind: "word", text: raw.toLowerCase() } as const)
-                : ({ kind: "symbol", text: raw } as const)
-    tokens.push(token)
-    cursor += raw.length
-  }
-  return tokens
+/** One data change anywhere in the text, including inside a CTE or an ON CONFLICT clause. */
+export interface SqlWriteFact {
+  readonly kind: "insert" | "update" | "delete" | "merge"
+  readonly table: SqlTable
+  /** Assigned columns. The value is undefined when its expression has no model. */
+  readonly assignments: ReadonlyMap<string, SqlScalar | undefined>
+  /** Top-level AND operands of the WHERE clause that have a model. */
+  readonly conjuncts: readonly SqlPredicate[]
 }
 
-class Parser {
-  private cursor = 0
-  constructor(private readonly tokens: readonly Token[]) {}
-  private token(): Token | undefined {
-    return this.tokens[this.cursor]
-  }
-  private take(text: string): boolean {
-    const token = this.token()
-    if ((token?.kind !== "word" && token?.kind !== "symbol") || token.text !== text) return false
-    this.cursor += 1
-    return true
-  }
-  private require(text: string): void {
-    if (!this.take(text)) throw new Error(`Expected SQL ${text}`)
-  }
-  private name(): string {
-    const token = this.token()
-    if (token?.kind !== "word" && token?.kind !== "identifier") throw new Error("Expected SQL name")
-    this.cursor += 1
-    return token.text
-  }
-  private path(): readonly string[] {
-    const out = [this.name()]
-    while (this.take(".")) out.push(this.name())
-    return out
-  }
-  private list<T>(read: () => T): readonly T[] {
-    const out = [read()]
-    while (this.take(",")) out.push(read())
-    return out
-  }
-  private table(): SqlTable {
-    const name = this.path().join(".")
-    const token = this.token()
-    if (this.take("as") || token?.kind === "identifier" || (token?.kind === "word" && !COLUMN_BOUNDARIES.has(token.text))) {
-      return { name, alias: this.name() }
+export type SqlLowering =
+  | { readonly status: "statement"; readonly statement: SqlStatement; readonly writes: readonly SqlWriteFact[] }
+  /** Valid PostgreSQL that the IR does not model. */
+  | {
+      readonly status: "unsupported"
+      readonly reason: string
+      readonly writes: readonly SqlWriteFact[]
+      readonly selects: boolean
+      readonly control: boolean
+      /** The client can read the text in another way than PostgreSQL. */
+      readonly ambiguous?: boolean
+      /** The only relation in the text, or undefined when there are several or none. */
+      readonly table?: string
     }
-    return { name }
+  /** An SQL expression from a `sql` tag that other code embeds in a statement. */
+  | { readonly status: "fragment"; readonly expression?: SqlScalar }
+  /** The PostgreSQL parser rejects the text, so its effects are unknown. */
+  | { readonly status: "unparsed"; readonly reason: string }
+
+export interface SqlText {
+  readonly sql: string
+  /** Number of template substitutions, when the text comes from a template. */
+  readonly holes?: number
+  readonly isFragment?: boolean
+  /** Dialect of the client that runs the text. The default is an unresolved client. */
+  readonly dialect?: SqlDialect
+}
+
+const unsupported = (what: string): never => {
+  throw new Error(`unsupported SQL ${what}`)
+}
+const asAst = (value: unknown): SqlAst => (typeof value === "object" && value !== null ? (value as SqlAst) : {})
+const listOf = (value: unknown): readonly SqlAst[] => (Array.isArray(value) ? value.map(asAst) : [])
+const textOf = (value: unknown): string => (typeof value === "string" ? value : unsupported("name"))
+const nodeOf = (value: unknown): readonly [string, SqlAst] => {
+  const entry = Object.entries(asAst(value))[0]
+  return entry === undefined ? unsupported("empty node") : [entry[0], asAst(entry[1])]
+}
+const bodyOf = (value: unknown, kind: string): SqlAst => {
+  const [actual, body] = nodeOf(value)
+  return actual === kind ? body : unsupported(actual)
+}
+/** Reject each key that the lowering does not read, and each defaulted key with another value. */
+const only = (kind: string, body: SqlAst, read: readonly string[], defaults: SqlAst = {}): void => {
+  for (const [key, value] of Object.entries(body)) {
+    if (key.endsWith("location") || read.includes(key) || (key in defaults && defaults[key] === value)) continue
+    unsupported(`${kind} ${key}`)
   }
-  private atom(): SqlScalar {
-    if (this.take("(")) {
-      const inner = this.scalar()
-      this.require(")")
-      return inner
-    }
-    const negative = this.take("-")
-    const token = this.token()
-    if (token?.kind === "number") {
-      this.cursor += 1
-      const value = Number(token.text) * (negative ? -1 : 1)
-      if (!Number.isSafeInteger(value)) throw new Error("SQL number is outside the safe-integer model")
-      return { kind: "integer", value }
-    }
-    if (negative) throw new Error("Unsupported SQL unary arithmetic")
-    if (token?.kind === "parameter" || token?.kind === "string") {
-      this.cursor += 1
-      return token.kind === "parameter" ? { kind: "parameter", index: Number(token.text) - 1 } : { kind: "string", value: token.text }
-    }
-    if (this.take("current_timestamp")) return { kind: "transaction-time" }
-    if (this.tokens[this.cursor + 1]?.text === "(" && (this.take("now") || this.take("transaction_timestamp"))) {
-      this.require("(")
-      this.require(")")
+}
+const stringOf = (value: unknown): string => textOf(bodyOf(value, "String").sval ?? "")
+
+const tableOf = (body: SqlAst): SqlTable => {
+  only("relation", body, ["catalogname", "schemaname", "relname", "alias", "inh"], { relpersistence: "p" })
+  if (body.inh !== true) unsupported("ONLY")
+  const name = [body.catalogname, body.schemaname, body.relname].filter((part) => part !== undefined).join(".")
+  if (body.alias === undefined) return { name }
+  const alias = asAst(body.alias)
+  only("alias", alias, ["aliasname"])
+  return { name, alias: textOf(alias.aliasname) }
+}
+
+const constantOf = (body: SqlAst): SqlScalar => {
+  only("constant", body, ["isnull", "ival", "fval", "sval", "boolval"])
+  if (body.isnull === true) return { kind: "null" }
+  if (body.sval !== undefined) return { kind: "string", value: textOf(asAst(body.sval).sval ?? "") }
+  if (body.boolval !== undefined) return { kind: "boolean", value: asAst(body.boolval).boolval === true }
+  // A zero value has no field in the protobuf JSON. Integers above 32 bits arrive as decimal text.
+  const raw = body.ival !== undefined ? (asAst(body.ival).ival ?? 0) : asAst(body.fval).fval
+  const value = Number(raw)
+  return Number.isSafeInteger(value) && String(value) === String(raw) ? { kind: "integer", value } : unsupported("number outside the safe-integer model")
+}
+
+const operatorOf = (body: SqlAst): string => {
+  only("operator", body, ["name", "lexpr", "rexpr"], { kind: "AEXPR_OP" })
+  const names = listOf(body.name)
+  return names.length === 1 && body.lexpr !== undefined && body.rexpr !== undefined ? stringOf(names[0]) : unsupported("operator")
+}
+
+const scalarOf = (value: unknown): SqlScalar => {
+  const [kind, body] = nodeOf(value)
+  switch (kind) {
+    case "A_Const":
+      return constantOf(body)
+    case "ParamRef":
+      only("parameter", body, ["number"])
+      return { kind: "parameter", index: Number(body.number ?? 0) - 1 }
+    case "ColumnRef":
+      only("column", body, ["fields"])
+      return { kind: "column", path: listOf(body.fields).map(stringOf) }
+    case "SQLValueFunction":
+      only("value function", body, [], { op: "SVFOP_CURRENT_TIMESTAMP", typmod: -1 })
       return { kind: "transaction-time" }
+    case "FuncCall": {
+      only("function call", body, ["funcname"], { funcformat: "COERCE_EXPLICIT_CALL" })
+      const name = listOf(body.funcname).map(stringOf).join(".")
+      return name === "now" || name === "transaction_timestamp" ? { kind: "transaction-time" } : unsupported(`function ${name}`)
     }
-    if (this.take("null")) return { kind: "null" }
-    if (this.take("true")) return { kind: "boolean", value: true }
-    if (this.take("false")) return { kind: "boolean", value: false }
-    return { kind: "column", path: this.path() }
-  }
-  private scalar(): SqlScalar {
-    let out = this.atom()
-    while (this.token()?.kind === "symbol" && (this.token()?.text === "+" || this.token()?.text === "-")) {
-      const op = this.take("+") ? "+" : "-"
-      if (op === "-") this.require("-")
-      out = { kind: "arithmetic", op, left: out, right: this.atom() }
+    case "A_Expr": {
+      const op = operatorOf(body)
+      return op === "+" || op === "-" ? { kind: "arithmetic", op, left: scalarOf(body.lexpr), right: scalarOf(body.rexpr) } : unsupported(`operator ${op}`)
     }
-    return out
-  }
-  private notExpr(): SqlPredicate {
-    if (this.take("not")) return { kind: "not", inner: this.notExpr() }
-    if (this.take("exists")) {
-      this.require("(")
-      this.require("select")
-      const select = this.select()
-      this.require(")")
-      return { kind: "exists", select }
-    }
-    const before = this.cursor
-    if (this.take("(")) {
-      const inner = this.predicate()
-      this.require(")")
-      const next = this.token()
-      if (!(next?.kind === "symbol" && (COMPARISONS.has(next.text) || next.text === "+" || next.text === "-")) && next?.text !== "is") return inner
-      this.cursor = before
-    }
-    const left = this.scalar()
-    const cmp = this.token()
-    if (cmp?.kind === "symbol" && COMPARISONS.has(cmp.text)) {
-      this.cursor += 1
-      const op = (cmp.text === "<>" ? "!=" : cmp.text) as SqlComparison
-      return { kind: "compare", op, left, right: this.scalar() }
-    }
-    if (this.take("is")) {
-      const negated = this.take("not")
-      this.require("null")
-      const inner = { kind: "is-null", value: left } as const
-      return negated ? { kind: "not", inner } : inner
-    }
-    return { kind: "truth", value: left }
-  }
-  private conjunction(): SqlPredicate {
-    let out = this.notExpr()
-    while (this.take("and")) out = { kind: "and", left: out, right: this.notExpr() }
-    return out
-  }
-  private predicate(): SqlPredicate {
-    let out = this.conjunction()
-    while (this.take("or")) out = { kind: "or", left: out, right: this.conjunction() }
-    return out
-  }
-  private select(): SqlSelect {
-    const fields = this.take("*") ? [] : this.list(() => this.scalar())
-    this.require("from")
-    const table = this.table()
-    const where = this.take("where") ? this.predicate() : undefined
-    const lock = this.take("for")
-    if (lock) {
-      if (this.take("no")) this.require("key")
-      this.require("update")
-    }
-    return { kind: "select", table, fields, ...(where === undefined ? {} : { where }), lock }
-  }
-  private write(kind: "update" | "delete"): SqlWrite {
-    if (kind === "delete") this.require("from")
-    const table = this.table()
-    const assignments = new Map<string, SqlScalar>()
-    if (kind === "update") {
-      this.require("set")
-      for (const [field, value] of this.list(() => {
-        const field = this.name()
-        this.require("=")
-        return [field, this.scalar()] as const
-      }))
-        assignments.set(field, value)
-    }
-    const where = this.take("where") ? this.predicate() : undefined
-    if (this.take("returning") && !this.take("*")) this.list(() => this.scalar())
-    return { kind, table, assignments, ...(where === undefined ? {} : { where }) }
-  }
-  private insert(): SqlInsert {
-    this.require("into")
-    const table = this.table()
-    this.require("(")
-    const columns = this.list(() => this.name())
-    this.require(")")
-    this.require("values")
-    this.require("(")
-    const items = this.list(() => this.scalar())
-    this.require(")")
-    if (columns.length !== items.length) throw new Error("SQL INSERT column/value mismatch")
-    const values = new Map(columns.map((col, index) => [col, items[index]!]))
-    let conflict: SqlInsert["conflict"]
-    if (this.take("on")) {
-      this.require("conflict")
-      const keys = this.take("(") ? this.list(() => this.name()) : []
-      if (keys.length > 0) this.require(")")
-      this.require("do")
-      this.require("nothing")
-      conflict = { columns: keys, action: "nothing" }
-    }
-    const returnsRows = this.take("returning")
-    if (returnsRows && !this.take("*")) this.list(() => this.scalar())
-    return { kind: "insert", table, values, returnsRows, ...(conflict === undefined ? {} : { conflict }) }
-  }
-  private statement(): SqlStatement {
-    if (this.take("select")) return this.select()
-    if (this.take("update")) return this.write("update")
-    if (this.take("delete")) return this.write("delete")
-    if (this.take("insert")) return this.insert()
-    for (const kind of ["begin", "commit", "rollback"] as const) {
-      if (this.take(kind)) {
-        if (!this.take("transaction")) this.take("work")
-        return { kind }
-      }
-    }
-    if (this.take("set")) {
-      this.take("local")
-      this.require("transaction")
-      this.require("isolation")
-      this.require("level")
-      this.require("serializable")
-      return { kind: "serializable" }
-    }
-    throw new Error("Unsupported SQL statement")
-  }
-  parse(): SqlStatement {
-    const stmt = this.statement()
-    this.take(";")
-    if (this.token() !== undefined) throw new Error("Unsupported trailing SQL clause or multiple statements")
-    return stmt
+    default:
+      return unsupported(`expression ${kind}`)
   }
 }
 
-export const parseSqlStatement = (sql: string): SqlStatement | undefined => {
+const COMPARISONS: Readonly<Record<string, SqlComparison>> = { "=": "=", "<>": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=" }
+
+const predicateOf = (value: unknown): SqlPredicate => {
+  const [kind, body] = nodeOf(value)
+  if (kind === "BoolExpr") {
+    only("boolean expression", body, ["boolop", "args"])
+    const args = listOf(body.args).map(predicateOf)
+    if (body.boolop === "NOT_EXPR" && args.length === 1) return { kind: "not", inner: args[0]! }
+    const op = body.boolop === "AND_EXPR" ? "and" : body.boolop === "OR_EXPR" ? "or" : unsupported("boolean operator")
+    return args.reduce((left, right) => ({ kind: op, left, right }))
+  }
+  if (kind === "NullTest") {
+    only("null test", body, ["arg", "nulltesttype"])
+    const inner = { kind: "is-null", value: scalarOf(body.arg) } as const
+    return body.nulltesttype === "IS_NULL" ? inner : body.nulltesttype === "IS_NOT_NULL" ? { kind: "not", inner } : unsupported("null test")
+  }
+  if (kind === "SubLink") {
+    only("subquery", body, ["subselect"], { subLinkType: "EXISTS_SUBLINK" })
+    if (body.subLinkType !== "EXISTS_SUBLINK") unsupported("subquery")
+    return { kind: "exists", select: selectOf(bodyOf(body.subselect, "SelectStmt")) }
+  }
+  if (kind === "A_Expr") {
+    const op = COMPARISONS[operatorOf(body)]
+    if (op !== undefined) return { kind: "compare", op, left: scalarOf(body.lexpr), right: scalarOf(body.rexpr) }
+  }
+  return { kind: "truth", value: scalarOf(value) }
+}
+
+/** Unaliased output columns. `*` alone gives an empty list. */
+const outputOf = (value: unknown): readonly SqlScalar[] => {
+  const targets = listOf(value).map((target) => {
+    const body = bodyOf(target, "ResTarget")
+    only("output column", body, ["val"])
+    return body.val
+  })
+  const [kind, first] = nodeOf(targets[0])
+  const fields = listOf(first.fields)
+  if (targets.length === 1 && kind === "ColumnRef" && fields.length === 1 && "A_Star" in fields[0]!) return []
+  return targets.map(scalarOf)
+}
+
+const whereOf = (body: SqlAst): { readonly where?: SqlPredicate } => (body.whereClause === undefined ? {} : { where: predicateOf(body.whereClause) })
+const PLAIN_SELECT = { limitOption: "LIMIT_OPTION_DEFAULT", op: "SETOP_NONE" }
+
+const lockOf = (value: unknown): boolean => {
+  const clauses = listOf(value)
+  if (clauses.length === 0) return false
+  const body = bodyOf(clauses[0], "LockingClause")
+  only("locking clause", body, ["strength"], { waitPolicy: "LockWaitBlock" })
+  if (clauses.length !== 1 || (body.strength !== "LCS_FORUPDATE" && body.strength !== "LCS_FORNOKEYUPDATE")) unsupported("lock strength")
+  return true
+}
+
+const selectOf = (body: SqlAst): SqlSelect => {
+  only("SELECT", body, ["targetList", "fromClause", "whereClause", "lockingClause"], PLAIN_SELECT)
+  const from = listOf(body.fromClause)
+  if (from.length !== 1) unsupported("FROM clause")
+  return { kind: "select", table: tableOf(bodyOf(from[0], "RangeVar")), fields: outputOf(body.targetList), ...whereOf(body), lock: lockOf(body.lockingClause) }
+}
+
+const returningOf = (value: unknown): boolean => {
+  if (value === undefined) return false
+  const clause = asAst(value)
+  only("RETURNING", clause, ["exprs"])
+  outputOf(clause.exprs)
+  return true
+}
+
+const columnOf = (target: SqlAst): readonly [string, unknown] => {
+  const body = bodyOf(target, "ResTarget")
+  only("target column", body, ["name", "val"])
+  return [textOf(body.name), body.val]
+}
+
+const writeOf = (kind: "update" | "delete", body: SqlAst): SqlWrite => {
+  only(kind.toUpperCase(), body, ["relation", "whereClause", "returningClause", ...(kind === "update" ? ["targetList"] : [])])
+  returningOf(body.returningClause)
+  const assignments = new Map(listOf(body.targetList).map((target) => [columnOf(target)[0], scalarOf(columnOf(target)[1])] as const))
+  return { kind, table: tableOf(asAst(body.relation)), assignments, ...whereOf(body) }
+}
+
+const conflictOf = (value: unknown): SqlInsert["conflict"] => {
+  if (value === undefined) return undefined
+  const clause = asAst(value)
+  only("ON CONFLICT", clause, ["infer"], { action: "ONCONFLICT_NOTHING" })
+  const infer = asAst(clause.infer)
+  only("conflict target", infer, ["indexElems"])
+  const columns = listOf(infer.indexElems).map((element) => {
+    const body = bodyOf(element, "IndexElem")
+    only("conflict column", body, ["name"], { ordering: "SORTBY_DEFAULT", nulls_ordering: "SORTBY_NULLS_DEFAULT" })
+    return textOf(body.name)
+  })
+  return { columns, action: "nothing" }
+}
+
+const insertOf = (body: SqlAst): SqlInsert => {
+  only("INSERT", body, ["relation", "cols", "selectStmt", "onConflictClause", "returningClause"], { override: "OVERRIDING_NOT_SET" })
+  const source = bodyOf(body.selectStmt, "SelectStmt")
+  only("INSERT source", source, ["valuesLists"], PLAIN_SELECT)
+  const rows = listOf(source.valuesLists)
+  const items = rows.length === 1 ? listOf(bodyOf(rows[0], "List").items) : unsupported("multi-row INSERT")
+  const columns = listOf(body.cols).map((target) => columnOf(target)[0])
+  if (columns.length === 0 || columns.length !== items.length) unsupported("INSERT column list")
+  const conflict = conflictOf(body.onConflictClause)
+  return {
+    kind: "insert",
+    table: tableOf(asAst(body.relation)),
+    values: new Map(columns.map((column, index) => [column, scalarOf(items[index])])),
+    returnsRows: returningOf(body.returningClause),
+    ...(conflict === undefined ? {} : { conflict }),
+  }
+}
+
+const TRANSACTION_KINDS: Readonly<Record<string, Control>> = {
+  TRANS_STMT_BEGIN: "begin",
+  TRANS_STMT_START: "begin",
+  TRANS_STMT_COMMIT: "commit",
+  TRANS_STMT_ROLLBACK: "rollback",
+}
+
+const isolationOf = (body: SqlAst): SqlStatement => {
+  only("SET", body, ["args", "is_local", "jumble_args"], { kind: "VAR_SET_MULTI", name: "TRANSACTION" })
+  const args = listOf(body.args)
+  const option = args.length === 1 ? bodyOf(args[0], "DefElem") : unsupported("SET TRANSACTION options")
+  only("SET TRANSACTION", option, ["arg"], { defname: "transaction_isolation", defaction: "DEFELEM_UNSPEC" })
+  const level = constantOf(bodyOf(option.arg, "A_Const"))
+  return level.kind === "string" && level.value === "serializable" ? { kind: "serializable" } : unsupported("isolation level")
+}
+
+const statementOf = (ast: SqlAst): SqlStatement => {
+  const [kind, body] = nodeOf(ast)
+  switch (kind) {
+    case "SelectStmt":
+      return selectOf(body)
+    case "UpdateStmt":
+      return writeOf("update", body)
+    case "DeleteStmt":
+      return writeOf("delete", body)
+    case "InsertStmt":
+      return insertOf(body)
+    case "TransactionStmt": {
+      only("transaction command", body, ["kind"])
+      const control = TRANSACTION_KINDS[textOf(body.kind)]
+      return control === undefined ? unsupported("transaction command") : { kind: control }
+    }
+    case "VariableSetStmt":
+      return isolationOf(body)
+    default:
+      return unsupported(`statement ${kind}`)
+  }
+}
+
+const attempt = <T>(read: () => T): T | undefined => {
   try {
-    return new Parser(lex(sql)).parse()
+    return read()
   } catch {
     return undefined
   }
+}
+
+const WRITE_KINDS: Readonly<Record<string, SqlWriteFact["kind"]>> = { InsertStmt: "insert", UpdateStmt: "update", DeleteStmt: "delete", MergeStmt: "merge" }
+
+const writeFactOf = (kind: SqlWriteFact["kind"], body: SqlAst): SqlWriteFact => {
+  const relation = asAst(body.relation)
+  const source = kind === "insert" ? asAst(body.onConflictClause) : body
+  const assignments = new Map<string, SqlScalar | undefined>()
+  for (const target of listOf(source.targetList)) {
+    const { name } = asAst(target.ResTarget)
+    if (typeof name === "string")
+      assignments.set(
+        name,
+        attempt(() => scalarOf(columnOf(target)[1]))
+      )
+  }
+  const where = asAst(source.whereClause)
+  const and = asAst(where.BoolExpr)
+  const operands = source.whereClause === undefined ? [] : and.boolop === "AND_EXPR" ? listOf(and.args) : [where]
+  return {
+    kind,
+    table: attempt(() => tableOf(relation)) ?? { name: String(relation.relname ?? "") },
+    assignments,
+    conjuncts: operands.flatMap((operand) => attempt(() => [predicateOf(operand)]) ?? []),
+  }
+}
+
+interface SqlEffects {
+  readonly writes: SqlWriteFact[]
+  readonly tables: Set<string>
+  selects: boolean
+  control: boolean
+}
+
+const collectEffects = (value: unknown, out: SqlEffects): void => {
+  if (Array.isArray(value)) {
+    for (const item of value) collectEffects(item, out)
+    return
+  }
+  for (const [kind, child] of Object.entries(asAst(value))) {
+    const write = WRITE_KINDS[kind]
+    if (write !== undefined) out.writes.push(writeFactOf(write, asAst(child)))
+    if (kind === "SelectStmt") out.selects = true
+    if (kind === "TransactionStmt") out.control = true
+    if (kind === "RangeVar" || kind === "relation") out.tables.add(attempt(() => tableOf(asAst(child)).name) ?? String(asAst(child).relname ?? ""))
+    collectEffects(child, out)
+  }
+}
+
+const fragmentOf = (text: SqlText): SqlLowering | undefined => {
+  const parsed = parseSql(`SELECT ${text.sql}`, text.holes)
+  if (!parsed.ok || parsed.statements.length !== 1) return undefined
+  return attempt(() => {
+    const body = bodyOf(parsed.statements[0], "SelectStmt")
+    only("fragment", body, ["targetList"], PLAIN_SELECT)
+    if (dialectConflict(parsed.statements, parsed.tokens, text.dialect ?? "unresolved") !== undefined) return { status: "fragment" }
+    const expression = attempt(() => outputOf(body.targetList))
+    return { status: "fragment", ...(expression?.length === 1 ? { expression: expression[0]! } : {}) }
+  })
+}
+
+const lower = (text: SqlText): SqlLowering => {
+  const parsed = parseSql(text.sql, text.holes)
+  if (!parsed.ok) return (text.isFragment === true ? fragmentOf(text) : undefined) ?? { status: "unparsed", reason: parsed.reason }
+  const effects: SqlEffects = { writes: [], tables: new Set(), selects: false, control: false }
+  collectEffects(parsed.statements, effects)
+  const { writes, selects, control, tables } = effects
+  const conflict = dialectConflict(parsed.statements, parsed.tokens, text.dialect ?? "unresolved")
+  const table = tables.size === 1 ? [...tables][0] : undefined
+  const known = { writes, selects, ...(table === undefined ? {} : { table }) }
+  if (conflict !== undefined) return { status: "unsupported", reason: conflict.reason, ...known, control: control || conflict.hidden, ambiguous: true }
+  try {
+    const statement = parsed.statements.length === 1 ? statementOf(parsed.statements[0]!) : unsupported("multiple statements")
+    return { status: "statement", statement, writes }
+  } catch (error) {
+    return { status: "unsupported", reason: (error as Error).message, ...known, control }
+  }
+}
+
+const CACHE_LIMIT = 4096
+const cache = new Map<string, SqlLowering>()
+
+/** Lower SQL text to the workflow IR. `loadSqlParser()` must have settled. */
+export const lowerSql = (text: SqlText): SqlLowering => {
+  const key = `${text.dialect ?? ""}:${text.holes ?? ""}:${text.isFragment === true}:${text.sql}`
+  const hit = cache.get(key)
+  if (hit !== undefined) return hit
+  const lowered = lower(text)
+  if (cache.size >= CACHE_LIMIT) cache.clear()
+  cache.set(key, lowered)
+  return lowered
 }
 
 export const sqlColumnIn = (value: SqlScalar, table: SqlTable): string | undefined =>

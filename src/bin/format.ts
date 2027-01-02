@@ -201,9 +201,9 @@ const formatPrettyHeader = (opts: Omit<FormatOptions, "format">, p: Palette): st
   return parts.length > 0 ? p.dim(`screenproof (${parts.join(" | ")})`) : undefined
 }
 
-const formatFixHintLine = (findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">, p: Palette): string | undefined => {
+const formatFixHintLine = async (findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">, p: Palette): Promise<string | undefined> => {
   if (opts.suppressFixHint === true) return undefined
-  const keys = opts.fixableKeys ?? plannedKeys(findings, opts.baseDir)
+  const keys = opts.fixableKeys ?? (await plannedKeys(findings, opts.baseDir))
   const fixable = findings.filter((f) => keys.has(autofixFindingKey(f)))
   if (fixable.length === 0) return undefined
   const ruleCount = new Set(fixable.map((f) => f.code)).size
@@ -211,7 +211,7 @@ const formatFixHintLine = (findings: readonly ReceiptFinding[], opts: Omit<Forma
 }
 
 /** Format a `VerificationReceipt` as rich terminal `pretty` output with code frames and trace boxes. */
-export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">): string => {
+export const formatPrettyReceipt = async (receipt: VerificationReceipt, findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">): Promise<string> => {
   const p = makePalette(shouldUseColor(opts.color))
   const baseDir = opts.baseDir ?? process.cwd()
   const fileCache = new Map<string, readonly string[] | null>()
@@ -287,13 +287,13 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
   const warnText = warnings > 0 ? p.yellow(`${warnings} warning(s)`) : `${warnings} warning(s)`
   const incText = inconclusive > 0 ? `, ${p.cyan(`${inconclusive} inconclusive`)}` : ""
   out.push(`${errText}, ${warnText}${incText}, ${receipt.proved.length} proved across ${fileCount} file(s) in ${elapsed}s`)
-  const fixHint = formatFixHintLine(findings, opts, p)
+  const fixHint = await formatFixHintLine(findings, opts, p)
   if (fixHint !== undefined && !opts.quiet) out.push(fixHint)
   return `${out.join("\n")}\n`
 }
 
 /** Dispatch formatting across all 5 supported `--format` values, honoring `--quiet`. */
-export const formatReceiptOutput = (receipt: VerificationReceipt, opts: FormatOptions): string => {
+export const formatReceiptOutput = async (receipt: VerificationReceipt, opts: FormatOptions): Promise<string> => {
   const visibleFindings = opts.quiet ? receipt.findings.filter((f) => f.severity === "error") : receipt.findings
   switch (opts.format) {
     case "json":
@@ -306,6 +306,6 @@ export const formatReceiptOutput = (receipt: VerificationReceipt, opts: FormatOp
       return formatCompactReceipt(visibleFindings, receipt)
     case "pretty":
     default:
-      return formatPrettyReceipt(receipt, visibleFindings, opts)
+      return await formatPrettyReceipt(receipt, visibleFindings, opts)
   }
 }

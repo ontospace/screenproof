@@ -1,3 +1,4 @@
+import { mapAsync } from "../lang/ts/async"
 import { runSourceBatch, type LowerSources } from "../kernel/source-batch"
 import { compilerAnalysis } from "../kernel/analysis-evidence"
 import type { Analysis } from "../kernel/analysis"
@@ -14,7 +15,7 @@ import { documentPolicies } from "./policy-documents"
 const analyze = (phase: Analysis["phase"], lower: LowerSources, html?: "core/postmessage-sandbox" | "security/trusted-types") =>
   compilerAnalysis({
     phase,
-    run: (opts) =>
+    run: async (opts) =>
       runSourceBatch(opts, async (ctx) => {
         if (html) documentPolicies(ctx, html)
         await lower(ctx)
@@ -31,10 +32,10 @@ export const hostAnalyses = (solve?: ProtoClobberOptions["solve"]) => {
         const coFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles))
         if (coFiles.length > 0) {
           const policy = opts.allowedOrigins ?? originPolicy(opts.options?.get("core/postmessage-sandbox"))
-          const report = await verifyCrossOrigin(
-            coFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-            { ...(policy === undefined ? {} : { allowedOrigins: policy }), ...(astCache instanceof Map ? { astCache } : {}) }
-          )
+          const report = await verifyCrossOrigin(await mapAsync(coFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), {
+            ...(policy === undefined ? {} : { allowedOrigins: policy }),
+            ...(astCache instanceof Map ? { astCache } : {}),
+          })
           if (report.obligations > 0) coveredRuleIds.add("core/postmessage-sandbox")
           for (const f of report.findings) {
             findings.push({
@@ -70,19 +71,16 @@ export const hostAnalyses = (solve?: ProtoClobberOptions["solve"]) => {
     if (enabledRuleIds.has("core/proto-clobber")) {
       const pcFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles))
       if (pcFiles.length > 0) {
-        const report = await verifyPortableObjectFlow(
-          codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-          {
-            ...(onlyFiles ? { onlyFiles } : {}),
-            solve,
-            signal: opts.signal,
-            useSmt: opts.skipSmt !== true,
-            skipSmt: opts.skipSmt === true,
-            ...(opts.timeoutMs !== undefined ? { smtTimeoutMs: opts.timeoutMs } : {}),
-            astCache,
-            ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-          }
-        )
+        const report = await verifyPortableObjectFlow(await mapAsync(codeFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), {
+          ...(onlyFiles ? { onlyFiles } : {}),
+          solve,
+          signal: opts.signal,
+          useSmt: opts.skipSmt !== true,
+          skipSmt: opts.skipSmt === true,
+          ...(opts.timeoutMs !== undefined ? { smtTimeoutMs: opts.timeoutMs } : {}),
+          astCache,
+          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+        })
         if (report.obligations || report.findings.length) coveredRuleIds.add("core/proto-clobber")
         for (const f of report.findings) {
           findings.push({
@@ -116,10 +114,7 @@ export const hostAnalyses = (solve?: ProtoClobberOptions["solve"]) => {
       if (enabledRuleIds.has("core/sanitizer-safety") || enabledRuleIds.has("security/trusted-types")) {
         const sanFiles = codeFiles
         if (sanFiles.some((f) => hasSanitizerCue(f.code))) {
-          const report = await verifySanitizerDominance(
-            sanFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-            { astCache }
-          )
+          const report = await verifySanitizerDominance(await mapAsync(sanFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), { astCache })
           if (enabledRuleIds.has("core/sanitizer-safety")) coveredRuleIds.add("core/sanitizer-safety")
           for (const f of report.findings) {
             const targetRule = f.code.includes("trusted-type") && enabledRuleIds.has("security/trusted-types") ? "security/trusted-types" : "core/sanitizer-safety"
@@ -154,10 +149,7 @@ export const hostAnalyses = (solve?: ProtoClobberOptions["solve"]) => {
       const taintFiles = codeFiles
       coveredRuleIds.add("security/pii-taint")
       if (taintFiles.some((f) => TAINT_CUE_RE.test(f.code))) {
-        const report = await verifyTaintHygiene(
-          taintFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-          { astCache }
-        )
+        const report = await verifyTaintHygiene(await mapAsync(taintFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), { astCache })
         for (const f of report.findings) {
           if (!shouldIncludeFile(stripLoc(f.location), onlyFiles)) continue
           findings.push({

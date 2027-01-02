@@ -6,6 +6,8 @@ const ROOT = resolve(import.meta.dir, "..")
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".cache", ".claude", "fixtures"])
 const BAD_EXT = /\.(js|jsx|mjs|cjs)$/
 
+const ENFORCED_ROOTS = new Set(["src", "scripts"])
+const isEnforced = (relPath: string): boolean => ENFORCED_ROOTS.has(relPath.split(/[\\/]/)[0] ?? "")
 const isSkipped = (relPath: string): boolean => relPath.split(/[\\/]/).some((part) => SKIP_DIRS.has(part))
 
 const walk = (dir: string, out: string[]): void => {
@@ -24,7 +26,7 @@ const found: string[] = []
 if (args.length > 0) {
   for (const raw of args) {
     const rel = relative(ROOT, resolve(ROOT, raw)).replaceAll("\\", "/")
-    if (isSkipped(rel)) continue
+    if (isSkipped(rel) || !isEnforced(rel)) continue
     if (BAD_EXT.test(rel)) found.push(rel)
   }
 } else {

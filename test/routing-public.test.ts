@@ -13,7 +13,7 @@ const asProject = (files: Record<string, string>) => ({ rootDir: ".", files: Obj
 
 describe("public routing proof scope", () => {
   test("source diagnostics carry a DFA refutation and physical locations through runRules", async () => {
-    const run = (second: string) =>
+    const run = async (second: string) =>
       runRules({
         target: "frontend",
         project: asProject({ "frontend/app/users/[name]/page.tsx": "export default () => null", [second]: "export default () => null" }),
@@ -33,7 +33,7 @@ describe("public routing proof scope", () => {
   })
 
   test("declared model receipts bind the URL witness to the reachability analysis", async () => {
-    const run = (pattern: string) =>
+    const run = async (pattern: string) =>
       runRules({
         target: "model",
         project: asProject({
@@ -78,7 +78,7 @@ describe("public routing proof scope", () => {
   })
 
   test("a navigation action sees only its Expo application, including src/app", async () => {
-    const verify = (file: string, url: string) => {
+    const verify = async (file: string, url: string) => {
       const code = `import { router } from "expo-router"; export function open() {router.push("${url}")}`
       const routes = {
         "apps/one/src/app/index.tsx": "export default () => null",

@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { ElementValue } from "./elements"
 import { EventSignal, EventValue, type Events } from "./events"
 import { Boundary, type Site } from "./model"
@@ -61,23 +61,23 @@ export class Resources {
     element.image = request
     if (value === "") return
     const cached = this.cached.has(value)
-    const result = (loaded: boolean): void => {
+    const result = async (loaded: boolean): Promise<void> => {
       if (element.imageGeneration !== version) return
       if (loaded) this.cached.add(value)
       this.queue.settle(request, undefined, !loaded)
-      this.events.dispatch(element, new EventValue(loaded ? "load" : "error", false, false), node)
+      await this.events.dispatch(element, new EventValue(loaded ? "load" : "error", false, false), node)
     }
     if (cached) {
-      this.queue.task("dom", 0, "cached image load event", () => result(true))
+      this.queue.task("dom", 0, "cached image load event", async () => await result(true))
       return
     }
-    this.queue.microtask("eager image source selection and request", () => {
+    this.queue.microtask("eager image source selection and request", async () => {
       if (element.imageGeneration !== version) return
       const tracked = this.blobs.tracks(value)
       const captured = tracked && this.blobs.acquire(value, "eager image request", site, this.queue.now)
-      this.queue.task("network", 0, "image completion", () => {
+      this.queue.task("network", 0, "image completion", async () => {
         const canLoad = !tracked || captured
-        result(canLoad && this.queue.decisions.select(2, "image decode succeeds or fails") === 0)
+        await result(canLoad && this.queue.decisions.select(2, "image decode succeeds or fails") === 0)
       })
     })
   }
@@ -143,7 +143,7 @@ export class Resources {
       this.queue.settle(promise, signal?.fields.get("reason"), true)
     }
     signal?.subscribers.add(abort)
-    this.queue.task("network", 0, `${name} completion`, () => {
+    this.queue.task("network", 0, `${name} completion`, async () => {
       signal?.subscribers.delete(abort)
       if (promise.state !== "pending") return
       finish?.(this.queue.now)
@@ -152,16 +152,16 @@ export class Resources {
       response.fields.set("ok", outcome === 0)
       if (tracked) response.fields.set("status", 200)
       response.fields.set("url", url.href)
-      response.fields.set("blob", new Native("Response.blob", () => this.queue.fulfilled(new RecordValue("FetchedBlob"))))
+      response.fields.set("blob", new Native("Response.blob", async () => this.queue.fulfilled(new RecordValue("FetchedBlob"))))
       response.fields.set(
         "text",
-        new Native("Response.text", (_args, from) => {
+        new Native("Response.text", async (_args, from) => {
           throw new Boundary("The response text is outside the projected transport body.", from)
         })
       )
       response.fields.set(
         "json",
-        new Native("Response.json", (_args, from) => {
+        new Native("Response.json", async (_args, from) => {
           throw new Boundary("The response JSON is outside the projected transport body.", from)
         })
       )

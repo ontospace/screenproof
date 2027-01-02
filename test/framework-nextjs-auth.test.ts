@@ -1,12 +1,13 @@
 // Tests three-valued Next.js auth semantics, transitive helper guards, known auth packages, strict inequality guards, and cache key shadowing.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { extractNextjsObligations } from "../src/frameworks/nextjs/extract"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
 import { classifyAuthFnBody, hasDominatingAuthGuard } from "../src/verify/auth-guard-analysis"
 
 const STORE = "/** @screenproof-persistence */ declare const db: any"
-const verifyFiles = (files: readonly { readonly path: string; readonly code: string }[], authFunctions?: readonly string[]) =>
+const verifyFiles = async (files: readonly { readonly path: string; readonly code: string }[], authFunctions?: readonly string[]) =>
   nextjsFrameworkPlugin.verify({
     codeFiles: files,
     tsxFiles: [],
@@ -191,7 +192,7 @@ describe("Next.js three-valued auth semantics and guard soundness", () => {
     expect(bad.every((f) => f.severity === "error" && f.level === "smt-proved")).toBe(true)
   }, 45_000)
 
-  test("known auth package imports are recognized as known auth sources without authFunctions config", () => {
+  test("known auth package imports are recognized as known auth sources without authFunctions config", async () => {
     const cases = [
       ["next-auth", "getServerSession", "loadIdentity", "safe"],
       ["@clerk/nextjs/server", "currentUser", "loadIdentity", "safe"],
@@ -205,7 +206,7 @@ describe("Next.js three-valued auth semantics and guard soundness", () => {
         `import { ${actualExport} as ${alias} } from "${pkg}"`,
         `export async function act() { const who = await ${alias}(); if (!who) return; await db.invoice.update({}) }`,
       ].join("\n")
-      const obs = extractNextjsObligations(ts, undefined, "app/pkg.ts", code).filter((o) => o.ruleId === "nextjs/server-action-auth")
+      const obs = (await extractNextjsObligations(ts, undefined, "app/pkg.ts", code)).filter((o) => o.ruleId === "nextjs/server-action-auth")
       expect(obs.length).toBe(1)
       expect(obs[0]?.authVerdict).toBe(verdict)
     }
@@ -333,7 +334,7 @@ describe("Next.js three-valued auth semantics and guard soundness", () => {
       "}",
     ].join("\n")
 
-    const obs = extractNextjsObligations(ts, undefined, "app/df.ts", code).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const obs = (await extractNextjsObligations(ts, undefined, "app/df.ts", code)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     const byName = new Map(obs.map((o) => [o.subject, o]))
 
     // Note: reassignedNull kills the fallthrough after `if (!s) throw` when `s = null` is unconditionally thrown?
@@ -369,38 +370,38 @@ describe("Next.js three-valued auth semantics and guard soundness", () => {
     expect(verified.proved.filter((p) => p.ruleId === "nextjs/server-action-auth").length).toBe(3)
   }, 45_000)
 
-  test("auth-guard-analysis shares ts-dataflow semantics (un-awaited Promise, Promise.all, unmodeled -> unknown)", () => {
-    const parseFn = (code: string): { sf: ts.SourceFile; fn: ts.FunctionDeclaration } => {
-      const sf = ts.createSourceFile("m.ts", code, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS)
+  test("auth-guard-analysis shares ts-dataflow semantics (un-awaited Promise, Promise.all, unmodeled -> unknown)", async () => {
+    const parseFn = async (code: string): Promise<{ sf: ts.SourceFile; fn: ts.FunctionDeclaration }> => {
+      const sf = await parseSource("m.ts", code)
       const fn = sf.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.body !== undefined)!
       return { sf, fn }
     }
     const isWrite = (n: ts.Node): boolean => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "write"
 
-    const unawaited = parseFn(
+    const unawaited = await parseFn(
       `/** @screenproof-identity */ declare function getSession(): Promise<{ id: string } | null>\nasync function mw(req: any, res: any, next: any) { const s = getSession(); if (!s) return res.status(401).end(); next() }`
     )
-    expect(classifyAuthFnBody(ts, unawaited.sf, unawaited.fn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, unawaited.sf, unawaited.fn.body!, new Map())).toBe("noop-stub")
 
-    const unmod = parseFn(
+    const unmod = await parseFn(
       `/** @screenproof-identity */ declare function getSession(): Promise<{ id: string } | null>\nasync function mw(req: any, res: any, next: any) { const s = await getSession(); if (!s) return res.status(401).end(); eval("1"); next() }`
     )
-    expect(classifyAuthFnBody(ts, unmod.sf, unmod.fn.body!, new Map())).toBe("unknown")
+    expect(await classifyAuthFnBody(ts, unmod.sf, unmod.fn.body!, new Map())).toBe("unknown")
 
-    const conc = parseFn(
+    const conc = await parseFn(
       `/** @screenproof-identity */ declare function getSession(): Promise<{ id: string } | null>\nasync function h(db: any) { await Promise.all([getSession(), db.write()]) }`
     )
-    expect(hasDominatingAuthGuard(ts, conc.sf, conc.fn.body!, new Map(), isWrite)).toBe(false)
+    expect(await hasDominatingAuthGuard(ts, conc.sf, conc.fn.body!, new Map(), isWrite)).toBe(false)
 
-    const evalGuard = parseFn(
+    const evalGuard = await parseFn(
       `/** @screenproof-identity */ declare function getSession(): Promise<{ id: string } | null>\nasync function h(db: any) { const s = await getSession(); if (!s) throw new Error("no"); eval("1"); await db.write() }`
     )
-    expect(hasDominatingAuthGuard(ts, evalGuard.sf, evalGuard.fn.body!, new Map(), isWrite)).toBe(false)
+    expect(await hasDominatingAuthGuard(ts, evalGuard.sf, evalGuard.fn.body!, new Map(), isWrite)).toBe(false)
 
-    const ok = parseFn(
+    const ok = await parseFn(
       `/** @screenproof-identity */ declare function getSession(): Promise<{ id: string } | null>\nasync function h(db: any) { const s = await getSession(); if (!s) throw new Error("no"); await db.write() }`
     )
-    expect(hasDominatingAuthGuard(ts, ok.sf, ok.fn.body!, new Map(), isWrite)).toBe(true)
+    expect(await hasDominatingAuthGuard(ts, ok.sf, ok.fn.body!, new Map(), isWrite)).toBe(true)
   })
 
   test("unstable_cache rejects shadowed tenant identifier matching an outer keyPart variable (P1-2)", async () => {

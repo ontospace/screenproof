@@ -1,9 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { scanProjectFiles } from "../src/bin/fs-scan"
 import { runAutoProofs } from "../src/verify/auto-proof/index"
 import { findBayleafBinary } from "../src/verify/bayleaf"
@@ -23,7 +24,7 @@ const SRC_CLI = join(ROOT, "src/bin/screenproof.ts")
 const hasBayleaf = findBayleafBinary() !== undefined
 
 describe("v2.2.0 regressions", () => {
-  test("ts-dafny scans //@ directives past template literals and supports //@ verify, sp_ temps, reserved fields, forall types, Math.floor, continue step, push, Date, undefined, and destructured params", () => {
+  test("ts-dafny scans //@ directives past template literals and supports //@ verify, sp_ temps, reserved fields, forall types, Math.floor, continue step, push, Date, undefined, and destructured params", async () => {
     const code = [
       "const fmt = (a: number, b: number) => `${a}-${b}`",
       "type Ev = { type: string; match: number; at: Date }",
@@ -63,13 +64,13 @@ describe("v2.2.0 regressions", () => {
       "}",
     ].join("\n")
 
-    const sf = ts.createSourceFile("sample.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+    const sf = await parseSource("sample.ts", code)
     const parsed = parseContracts(ts, sf)
     expect(parsed.directives.length).toBeGreaterThanOrEqual(7)
     expect(parsed.findings.filter((f) => f.message.includes('Unknown //@ directive "verify"'))).toEqual([])
 
-    const mod = lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod)
+    const mod = await lowerTsModule(ts, sf)
+    const emitted = await emitTsModuleDafny(mod)
     expect(emitted.dfySource).not.toContain("__sp_")
     expect(emitted.dfySource).toContain("type_: string")
     expect(emitted.dfySource).toContain("match_: int")

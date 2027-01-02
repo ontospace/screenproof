@@ -60,32 +60,32 @@ export const VUE_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
   },
 ]
 
-const hasVueCue = (ctx: FrameworkVerifyContext): boolean =>
+const hasVueCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
   ctx.allProjectPaths.some((p) => inScope(p, ctx.onlyFiles) && isVueFile(p)) || ctx.codeFiles.some((f) => inScope(f.path, ctx.onlyFiles) && isVueImportText(f.code))
 
-const collectFromSfcFiles = (
+const collectFromSfcFiles = async (
   ctx: FrameworkVerifyContext,
-  ts: typeof import("typescript"),
+  ts: typeof import("../../lang/ts"),
   extractSfc: typeof import("./extract").extractVueObligationsFromSfc
-): VueObligation[] => {
+): Promise<VueObligation[]> => {
   const out: VueObligation[] = []
   const byPath = new Map(ctx.codeFiles.filter((f) => isVueFile(f.path)).map((f) => [f.path, f.code]))
   for (const rel of new Set([...ctx.allProjectPaths, ...byPath.keys()])) {
     if (!inScope(rel, ctx.onlyFiles) || !isVueFile(rel)) continue
     const content = byPath.get(rel) ?? ctx.project?.readFile(rel)
-    if (content !== undefined) out.push(...extractSfc(ts, ctx.astCache, rel, content))
+    if (content !== undefined) out.push(...(await extractSfc(ts, ctx.astCache, rel, content, ctx.project?.rootDir)))
   }
   return out
 }
 
-const collectFromCodeFiles = (
+const collectFromCodeFiles = async (
   ctx: FrameworkVerifyContext,
-  ts: typeof import("typescript"),
+  ts: typeof import("../../lang/ts"),
   extractCode: typeof import("./extract").extractVueObligationsFromCodeFile
-): VueObligation[] => {
+): Promise<VueObligation[]> => {
   const out: VueObligation[] = []
   for (const f of ctx.codeFiles.filter((file: FrameworkSourceFile) => inScope(file.path, ctx.onlyFiles) && !isVueFile(file.path) && isVueImportText(file.code))) {
-    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile))
+    out.push(...(await extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile)))
   }
   return out
 }
@@ -96,7 +96,7 @@ const verifyVue = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOu
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyVerifyOutput()
   const { extractVueObligationsFromCodeFile, extractVueObligationsFromSfc } = await import("./extract")
-  const obligations = [...collectFromSfcFiles(ctx, ts, extractVueObligationsFromSfc), ...collectFromCodeFiles(ctx, ts, extractVueObligationsFromCodeFile)]
+  const obligations = [...(await collectFromSfcFiles(ctx, ts, extractVueObligationsFromSfc)), ...(await collectFromCodeFiles(ctx, ts, extractVueObligationsFromCodeFile))]
   if (obligations.length === 0) return emptyVerifyOutput()
   const { verifyVueObligationsWithBayleaf } = await import("./compose")
   const batch = await verifyVueObligationsWithBayleaf(

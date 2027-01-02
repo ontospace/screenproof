@@ -145,9 +145,9 @@ describe("SMT-LIB2 numeric formatting and signed vs unsigned shift separation", 
     }
     const ts = await loadTypeScript()
     expect(ts).toBeDefined()
-    const sf = parseSourceFile(ts!, "sci.ts", "const f = (x: number) => x + 1e300 < 1e-10")
-    const st = sf.statements[0]! as import("typescript").VariableStatement
-    const body = (st.declarationList.declarations[0]!.initializer as import("typescript").ArrowFunction).body as import("typescript").Expression
+    const sf = await parseSourceFile(ts!, "sci.ts", "const f = (x: number) => x + 1e300 < 1e-10")
+    const st = sf.statements[0]! as import("../src/lang/ts").VariableStatement
+    const body = (st.declarationList.declarations[0]!.initializer as import("../src/lang/ts").ArrowFunction).body as import("../src/lang/ts").Expression
     const env = createSmtEnv()
     const smt = exprToSmt(ts!, body, env)
     expect(smt).toBeDefined()

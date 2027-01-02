@@ -26,7 +26,7 @@ const defaults: Readonly<Record<Rule, Readonly<Record<string, unknown>>>> = {
   [BFCACHE]: { restore: true, unloadBlocksBfcache: true, webSocketBlocksBfcache: false, socketNeedsReconnect: true },
 }
 
-const run = (
+const run = async (
   rule: Rule,
   source: string | Readonly<Record<string, string>>,
   configuration: Readonly<Record<string, unknown>> = {},
@@ -390,6 +390,10 @@ describe("Web policy conformance at browser boundaries", () => {
     pass(await run(BFCACHE, source), BFCACHE, "AdvanceUnload")
     const html = { "page.html": '<!doctype html><html><head></head><body onunload=""><p>Toy page</p></body></html>' }
     expect(fail(await run(BFCACHE, html), BFCACHE, "UnloadRegistrationConforms").model.target).toBe("Window")
+    const commented = '<!doctype html><html><head></head><!--><body onunload=""><p>Toy page</p></body></html>'
+    const located = await run(BFCACHE, { "page.html": commented })
+    fail(located, BFCACHE, "UnloadRegistrationConforms")
+    expect(located.findings.map(({ location }) => location)).toEqual([`page.html:1:${commented.indexOf("<body") + 1}`])
     const missing = await run(ACTIVATION, `addEventListener("click", () => window.open("", "_blank", "noopener"));`, { inputEvents: undefined })
     expect(missing.proved).toEqual([])
     expect(missing.findings.some(({ severity, message }) => severity === "inconclusive" && message.includes("inputEvents"))).toBe(true)

@@ -92,13 +92,17 @@ const inferRanking = async (rt: Runtime, opts: DecisionOptions, checkpoint: Comm
   seed.updates = []
   const rank = atom(`rank:${slot}`, "current effect state", "input", "number")
   seed.stateSlots.set(slot, rank)
-  const rows = chain(render(rt, seed, checkpoint.commit.args), (s, rendered) =>
-    chain(commit(rt, s, rendered), (a) =>
-      chain(applyBatch(rt, a, false), (b, result) => {
-        const next = b.stateSlots.get(slot)
-        return [{ kind: "done", state: b, value: { next, changed: result.changed.includes(slot) } }]
-      })
-    )
+  const rows = await chain(
+    await render(rt, seed, checkpoint.commit.args),
+    async (s, rendered) =>
+      await chain(
+        await commit(rt, s, rendered),
+        async (a) =>
+          await chain(await applyBatch(rt, a, false), async (b, result) => {
+            const next = b.stateSlots.get(slot)
+            return [{ kind: "done", state: b, value: { next, changed: result.changed.includes(slot) } }]
+          })
+      )
   )
   const transitions: Transition[] = []
   for (const row of rows) {
@@ -208,7 +212,7 @@ export const checkTermination = async (
         continue
       }
       for (const task of tasks)
-        for (const b of withTask(a, task, "callback")) {
+        for (const b of await withTask(a, task, "callback")) {
           if (b.kind !== "done" && b.kind !== "throw") {
             unresolved ??= "unresolved asynchronous continuation"
             continue
@@ -222,7 +226,7 @@ export const checkTermination = async (
     }
 
     a.phase = "updater"
-    for (const out of applyBatch(rt, a, false)) {
+    for (const out of await applyBatch(rt, a, false)) {
       if (out.kind !== "done") {
         unresolved ??= "state updater did not complete normally"
         continue
@@ -274,13 +278,13 @@ export const checkTermination = async (
         )
         continue
       }
-      for (const next of renderUntilCommit(rt, state, work.commit.args)) {
+      for (const next of await renderUntilCommit(rt, state, work.commit.args)) {
         renders.push({ ...next, state: fork(next.state) })
         if (next.kind !== "done") {
           unresolved ??= "rerender did not return normally"
           continue
         }
-        for (const installed of commit(rt, next.state, next.value, work.commit.installed)) {
+        for (const installed of await commit(rt, next.state, next.value, work.commit.installed)) {
           if (installed.kind !== "done") {
             unresolved ??= "effect setup or cleanup did not complete normally"
             continue

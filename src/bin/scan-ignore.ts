@@ -1,62 +1,30 @@
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join, relative } from "node:path"
-import { collapseDoubleStars } from "../kernel/define"
+import ignore, { type Ignore } from "ignore"
 
+/** The rules of one .gitignore file, and where its paths start relative to the scan root. */
 export interface IgnoreMatcher {
-  readonly regex: RegExp
-  readonly negated: boolean
-  readonly dirOnly: boolean
+  readonly rules: Ignore
+  /** Path from the directory of the file to the scan root. Empty when the file is in the scan. */
   readonly baseRel: string
+  /** Path from the scan root to the directory of the file, with a slash at the end. */
   readonly localPrefix?: string
 }
 
-const globToRegex = (rawPattern: string): RegExp => {
-  const pattern = collapseDoubleStars(rawPattern)
-  let out = ""
-  const anchored = pattern.startsWith("/")
-  const clean = anchored ? pattern.slice(1) : pattern
-  for (let i = 0; i < clean.length; i += 1) {
-    const ch = clean[i] ?? ""
-    if (ch === "*") {
-      if (clean[i + 1] === "*") {
-        out += clean[i + 2] === "/" ? "(?:.*/)?" : ".*"
-        i += clean[i + 2] === "/" ? 2 : 1
-      } else {
-        out += "[^/]*"
-      }
-    } else if (ch === "?") {
-      out += "[^/]"
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      out += `\\${ch}`
-    } else {
-      out += ch
-    }
-  }
-  const hasSlash = clean.includes("/")
-  const prefix = anchored || hasSlash ? "^" : "(?:^|/)"
-  return new RegExp(`${prefix}${out}(?:/.*)?$`)
-}
+// Git compares the exact case on a case-sensitive file system. Use one result on every platform.
+const createRules = (): Ignore => ignore({ ignorecase: false })
 
 export const parseGitignoreFile = (filePath: string, baseRel: string): readonly IgnoreMatcher[] => {
   if (!existsSync(filePath)) return []
-  let raw: string
+  let lines: readonly string[]
   try {
-    raw = readFileSync(filePath, "utf8")
+    lines = readFileSync(filePath, "utf8").split(/\r?\n/)
   } catch {
     return []
   }
-  const matchers: IgnoreMatcher[] = []
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (trimmed.length === 0 || trimmed.startsWith("#")) continue
-    const negated = trimmed.startsWith("!")
-    const body = negated ? trimmed.slice(1) : trimmed
-    const dirOnly = body.endsWith("/")
-    const pat = dirOnly ? body.slice(0, -1) : body
-    if (pat.length === 0) continue
-    matchers.push({ regex: globToRegex(pat), negated, dirOnly, baseRel })
-  }
-  return matchers
+  // Do not let an ancestor .gitignore rule that excludes the explicit scan root itself (e.g. `.claude/worktrees/`) wipe out the entire scan.
+  const applies = (line: string): boolean => baseRel.length === 0 || !createRules().add(line).ignores(`${baseRel}/`)
+  return [{ rules: createRules().add(lines.filter(applies)), baseRel }]
 }
 
 export const collectAncestorMatchers = (scanRoot: string): readonly IgnoreMatcher[] => {
@@ -70,34 +38,26 @@ export const collectAncestorMatchers = (scanRoot: string): readonly IgnoreMatche
     if (parent === cur) break
     cur = parent
   }
-  const out: IgnoreMatcher[] = []
-  for (let i = dirs.length - 1; i >= 0; i -= 1) {
-    const dir = dirs[i]!
-    const gi = join(dir, ".gitignore")
-    if (existsSync(gi)) {
-      out.push(...parseGitignoreFile(gi, relative(dir, scanRoot).replaceAll("\\", "/")))
-    }
-  }
-  return out
+  return dirs.toReversed().flatMap((dir) => parseGitignoreFile(join(dir, ".gitignore"), relative(dir, scanRoot).replaceAll("\\", "/")))
 }
 
+/** The last rule that matches decides. Call this from the top down and do not enter an ignored directory. */
 export const isIgnored = (relPath: string, isDir: boolean, matchers: readonly IgnoreMatcher[]): boolean => {
   let ignored = false
-  for (const m of matchers) {
-    // Do not let an ancestor .gitignore rule that excludes the explicit scan root itself (e.g. `.claude/worktrees/`) wipe out the entire scan.
-    if (m.baseRel.length > 0 && !m.baseRel.startsWith("..") && m.regex.test(`${m.baseRel}/`)) continue
-    if (m.dirOnly && !isDir) continue
-    // Match relative to the directory that owns this ignore file. Do not
-    // rewrite the glob regexp: RegExp.source also escapes path separators.
-    if (m.localPrefix && !relPath.startsWith(m.localPrefix)) continue
-    const target = m.localPrefix ? relPath.slice(m.localPrefix.length) : m.baseRel.length === 0 ? relPath : `${m.baseRel}/${relPath}`
-    if (m.regex.test(target)) ignored = !m.negated
+  for (const { rules, baseRel, localPrefix } of matchers) {
+    if (localPrefix !== undefined && !relPath.startsWith(localPrefix)) continue
+    const target = localPrefix !== undefined ? relPath.slice(localPrefix.length) : baseRel.length === 0 ? relPath : `${baseRel}/${relPath}`
+    // A deeper file included this parent again. Then the rule on the parent does not decide for its entries.
+    const parent = dirname(target)
+    if (parent !== "." && rules.ignores(`${parent}/`)) continue
+    const result = rules.test(isDir ? `${target}/` : target)
+    if (result.ignored) ignored = true
+    else if (result.unignored) ignored = false
   }
   return ignored
 }
 
-export const parseLocalMatchers = (dir: string, relDir: string, parent: readonly IgnoreMatcher[]): readonly IgnoreMatcher[] => {
-  const local = parseGitignoreFile(join(dir, ".gitignore"), "")
-  if (local.length === 0) return parent
-  return [...parent, ...local.map((m) => ({ ...m, localPrefix: `${relDir}/` }))]
-}
+export const parseLocalMatchers = (dir: string, relDir: string, parent: readonly IgnoreMatcher[]): readonly IgnoreMatcher[] => [
+  ...parent,
+  ...parseGitignoreFile(join(dir, ".gitignore"), "").map((matcher) => ({ ...matcher, localPrefix: `${relDir}/` })),
+]

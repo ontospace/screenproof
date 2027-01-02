@@ -1,4 +1,5 @@
 // Graph edge types and Z3 QF_LIA/QF_S/QF_UF joint SCC termination checks for inter-component ping-pong verification.
+import { readSmtModel, smtScalarText, smtString } from "../../smt-output"
 import { runZ3Smt2 } from "../../smt"
 import { buildSmtOpts, type ReactTreeDeepOptions } from "./index"
 import type { Guard, StateUpd } from "./ping-pong-helpers"
@@ -116,26 +117,16 @@ const findGuardMatches = (e: Edge, uOverride?: StateUpd, canonicalField?: string
   return out
 }
 
-const parseModelStates = (model: string | undefined, sort: JointSort, count: number): string[] | undefined => {
-  if (!model) return undefined
-  const found = new Map<number, string>()
-  const re =
-    sort === "Int"
-      ? /\(define-fun\s+x(\d+)\s*\(\s*\)\s*Int\s+(?:\(\s*-\s+(\d+)\s*\)|(\d+))\s*\)/g
-      : sort === "Bool"
-        ? /\(define-fun\s+x(\d+)\s*\(\s*\)\s*Bool\s+(true|false)\s*\)/g
-        : /\(define-fun\s+x(\d+)\s*\(\s*\)\s*String\s+"((?:[^"]|"")*)"\s*\)/g
-  for (let m = re.exec(model); m !== null; m = re.exec(model)) {
-    const [, idx, g2, g3] = m
-    if (idx === undefined) continue
-    const val = sort === "Int" ? (g2 !== undefined ? `-${g2}` : g3) : sort === "Bool" ? g2 : g2 !== undefined ? JSON.stringify(g2.replace(/""/g, '"')) : undefined
-    if (val !== undefined) found.set(Number(idx), val)
-  }
+const parseModelStates = (source: string | undefined, count: number): string[] | undefined => {
+  const model = readSmtModel(source)
+  if (model === undefined) return undefined
   const vals: string[] = []
   for (let i = 0; i < count; i += 1) {
-    const v = found.get(i)
-    if (v === undefined) return undefined
-    vals.push(v)
+    const value = model.get(`x${i}`)?.value
+    const text = smtString(value)
+    const state = text === undefined ? smtScalarText(value) : JSON.stringify(text)
+    if (state === undefined) return undefined
+    vals.push(state)
   }
   return vals
 }
@@ -266,7 +257,7 @@ const checkJointTransitions = async (field: string, entries: readonly GroupEntry
   )
   const lassoRes = await runZ3Smt2(lassoQuery, buildSmtOpts(logic, ruleId, opts))
   if (lassoRes.status === "sat")
-    return { diverges: true, level: "smt-proved" as const, reason: `joint SCC cycle detected (${field}: ${formatLasso(parseModelStates(lassoRes.model, sort, steps + 1))})` }
+    return { diverges: true, level: "smt-proved" as const, reason: `joint SCC cycle detected (${field}: ${formatLasso(parseModelStates(lassoRes.model, steps + 1))})` }
   return undefined
 }
 

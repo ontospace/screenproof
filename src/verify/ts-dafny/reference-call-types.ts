@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { resolveTypeAlias, substituteType, typeBindings } from "./lower-type-aliases"
 import { typeKey } from "./lower-type-shapes"
 import { functionExpressions, mapOperands } from "./reference-call-ir"
@@ -91,12 +92,12 @@ export const callTypeBindings = (
   return !incompatible && bindings.size === params.length ? bindings : undefined
 }
 
-export const instantiateReferenceFunction = (fn: IrFunction, bindings: ReadonlyMap<string, IrType>): IrFunction => {
+export const instantiateReferenceFunction = async (fn: IrFunction, bindings: ReadonlyMap<string, IrType>): Promise<IrFunction> => {
   if (!bindings.size) return fn
   const type = (t: IrType): IrType => substituteType(t, bindings)
-  const expression = (expr: IrExpr, replace?: { readonly from: IrExpr; readonly to: IrExpr }): IrExpr => {
+  const expression = async (expr: IrExpr, replace?: { readonly from: IrExpr; readonly to: IrExpr }): Promise<IrExpr> => {
     if (replace && expr === replace.from) return replace.to
-    const e = mapOperands(expr, (part) => expression(part, replace))
+    const e = await mapOperands(expr, async (part) => await expression(part, replace))
     switch (e.kind) {
       case "let":
         return {
@@ -121,37 +122,37 @@ export const instantiateReferenceFunction = (fn: IrFunction, bindings: ReadonlyM
         return e
     }
   }
-  const statements = (body: readonly IrStmt[]): readonly IrStmt[] =>
-    body.map((s) => {
+  const statements = async (body: readonly IrStmt[]): Promise<readonly IrStmt[]> =>
+    await mapAsync(body, async (s) => {
       switch (s.kind) {
         case "varDecl":
-          return { ...s, ...(s.type ? { type: type(s.type) } : {}), ...(s.init ? { init: expression(s.init) } : {}) }
+          return { ...s, ...(s.type ? { type: type(s.type) } : {}), ...(s.init ? { init: await expression(s.init) } : {}) }
         case "havoc":
           return s.type ? { ...s, type: type(s.type) } : s
         case "return":
-          return s.value ? { ...s, value: expression(s.value) } : s
+          return s.value ? { ...s, value: await expression(s.value) } : s
         case "assign": {
-          const receiver = s.referenceTarget && expression(s.referenceTarget)
-          const value = expression(s.value, s.referenceTarget && receiver ? { from: s.referenceTarget, to: receiver } : undefined)
-          return { ...s, ...(receiver ? { referenceTarget: receiver } : {}), ...(s.index ? { index: expression(s.index) } : {}), value }
+          const receiver = s.referenceTarget && (await expression(s.referenceTarget))
+          const value = await expression(s.value, s.referenceTarget && receiver ? { from: s.referenceTarget, to: receiver } : undefined)
+          return { ...s, ...(receiver ? { referenceTarget: receiver } : {}), ...(s.index ? { index: await expression(s.index) } : {}), value }
         }
         case "assert":
         case "expr":
         case "ghost":
-          return { ...s, expr: expression(s.expr) }
+          return { ...s, expr: await expression(s.expr) }
         case "if":
-          return { ...s, cond: expression(s.cond), thenBranch: statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: statements(s.elseBranch) } : {}) }
+          return { ...s, cond: await expression(s.cond), thenBranch: await statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: await statements(s.elseBranch) } : {}) }
         case "while":
           return {
             ...s,
-            cond: expression(s.cond),
-            invariants: s.invariants.map((e) => expression(e)),
-            decreases: s.decreases.map((e) => expression(e)),
-            body: statements(s.body),
-            ...(s.step ? { step: statements(s.step) } : {}),
+            cond: await expression(s.cond),
+            invariants: await mapAsync(s.invariants, async (e) => await expression(e)),
+            decreases: await mapAsync(s.decreases, async (e) => await expression(e)),
+            body: await statements(s.body),
+            ...(s.step ? { step: await statements(s.step) } : {}),
           }
         case "block":
-          return { ...s, stmts: statements(s.stmts) }
+          return { ...s, stmts: await statements(s.stmts) }
         case "break":
         case "continue":
           return s
@@ -162,10 +163,10 @@ export const instantiateReferenceFunction = (fn: IrFunction, bindings: ReadonlyM
     params: fn.params.map((p) => ({ ...p, type: type(p.type) })),
     returnType: type(fn.returnType),
     typeParams: [],
-    requires: fn.requires.map((e) => expression(e)),
-    ensures: fn.ensures.map((e) => expression(e)),
-    decreases: fn.decreases.map((e) => expression(e)),
-    body: statements(fn.body),
-    ...(fn.bodyExpr ? { bodyExpr: expression(fn.bodyExpr) } : {}),
+    requires: await mapAsync(fn.requires, async (e) => await expression(e)),
+    ensures: await mapAsync(fn.ensures, async (e) => await expression(e)),
+    decreases: await mapAsync(fn.decreases, async (e) => await expression(e)),
+    body: await statements(fn.body),
+    ...(fn.bodyExpr ? { bodyExpr: await expression(fn.bodyExpr) } : {}),
   }
 }

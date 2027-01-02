@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { resolveCrossModuleUnit, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const code = String.raw`import {discount} from "@studio/shared/price"
@@ -20,7 +20,7 @@ const sources = (body = price) =>
     ["work/shared/lib/private.ts", body],
   ])
 const entryPath = "work/app/main.ts"
-const verify = (body: string) => verifyTsModuleWithBayleaf(code, { ts, files: sources(body), filePath: entryPath, timeoutMs: 12000 })
+const verify = async (body: string) => verifyTsModuleWithBayleaf(code, { ts, files: sources(body), filePath: entryPath, timeoutMs: 12000 })
 test("checks a workspace export through its real arithmetic and replays a bad implementation", async () => {
   const proved = await verify(price)
   expect(proved.status, proved.reason).toBe("verified")
@@ -29,17 +29,18 @@ test("checks a workspace export through its real arithmetic and replays a bad im
   expect(mutant.status, mutant.reason).toBe("sat")
   expect(mutant.counterexamples.some((c) => c.replayed)).toBeTrue()
 }, 30000)
-test("respects exports, name identity, nearest package installs, and duplicate names", () => {
+test("respects exports, name identity, nearest package installs, and duplicate names", async () => {
   const files = sources()
-  const paths = (spec: string) => resolveCrossModuleUnit({ ts, entryPath, entryCode: code.replace("@studio/shared/price", spec), files }).dependencies.map((s) => s.fileName)
-  expect(paths("@studio/shared/price")).toEqual(["work/shared/lib/price.ts"])
-  expect(paths("@studio/shared/lib/private")).toEqual([])
-  expect(paths("@studio/other/price")).toEqual([])
+  const paths = async (spec: string) =>
+    (await resolveCrossModuleUnit({ ts, entryPath, entryCode: code.replace("@studio/shared/price", spec), files })).dependencies.map((s): string => s.fileName)
+  expect(await paths("@studio/shared/price")).toEqual(["work/shared/lib/price.ts"])
+  expect(await paths("@studio/shared/lib/private")).toEqual([])
+  expect(await paths("@studio/other/price")).toEqual([])
   files.set("work/app/node_modules/@studio/shared/package.json", "{}")
-  expect(paths("@studio/shared/price")).toEqual([])
+  expect(await paths("@studio/shared/price")).toEqual([])
   files.delete("work/app/node_modules/@studio/shared/package.json")
   files.set("work/conflict/package.json", files.get("work/shared/package.json")!)
-  expect(paths("@studio/shared/price")).toEqual([])
+  expect(await paths("@studio/shared/price")).toEqual([])
 })
 test("a product that overflows the safe integral range cannot use the exact-product bound", async () => {
   const mutant = await verify(`export function discount(n:number,p:number){return n*100/100}`)

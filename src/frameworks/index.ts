@@ -4,7 +4,6 @@ import { webFrameworkPlugin } from "./web/plugin"
 import { angularFrameworkPlugin } from "./angular/plugin"
 import { dbFrameworkPlugin } from "./db/plugin"
 import { effectFrameworkPlugin } from "./effect/plugin"
-import { exactFrameworkPlugin } from "./exact/plugin"
 import { expoFrameworkPlugin } from "./expo/plugin"
 import { httpFrameworkPlugin } from "./http/plugin"
 import { nextjsFrameworkPlugin } from "./nextjs/plugin"
@@ -20,7 +19,6 @@ export const BUILTIN_FRAMEWORK_PLUGINS: readonly FrameworkPlugin[] = [
   reactFrameworkPlugin,
   effectFrameworkPlugin,
   expoFrameworkPlugin,
-  exactFrameworkPlugin,
   vueFrameworkPlugin,
   svelteFrameworkPlugin,
   solidFrameworkPlugin,
@@ -42,7 +40,6 @@ export {
   angularFrameworkPlugin,
   dbFrameworkPlugin,
   effectFrameworkPlugin,
-  exactFrameworkPlugin,
   expoFrameworkPlugin,
   httpFrameworkPlugin,
   nextjsFrameworkPlugin,
@@ -62,6 +59,7 @@ export {
   unregisterFrameworkPlugin,
 } from "./registry"
 export type {
+  FrameworkAuthorContext,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,

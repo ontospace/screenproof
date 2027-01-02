@@ -4,7 +4,7 @@ import { runAutoProofs } from "../src/verify/auto-proof"
 const div = "ts/div-by-zero"
 const bounds = "ts/bounds-out-of-range"
 const dead = "ts/unreachable-or-assertion-fail"
-const inspect = (...lines: string[]) => runAutoProofs([{ path: "calls.ts", code: lines.join("\n") }], { enabledRuleIds: new Set([div, bounds, dead]) })
+const inspect = async (...lines: string[]) => runAutoProofs([{ path: "calls.ts", code: lines.join("\n") }], { enabledRuleIds: new Set([div, bounds, dead]) })
 
 test("exclusively local helpers receive their callers' arguments and path conditions", async () => {
   const safe = await inspect(

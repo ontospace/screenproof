@@ -1,9 +1,11 @@
+import { flatMapAsync } from "../../lang/ts/async"
 import { retainClassResult } from "./float-class-projection"
 import { fromCharCodes, repeatText, stringCall } from "./float-string-code"
 import { initializeError } from "./float-error"
 import { fromIteration } from "./float-cardinality"
 import { bindFunction, applyFunction } from "./float-functions"
 import { capturedValue } from "./float-class-scope"
+import { commonJsBinding, importedCommonJs, requireCall } from "./float-commonjs"
 import { classAt, propertyKey } from "./float-classes"
 import { symbolicClassMethod } from "./float-class-keys"
 import { literalKey } from "./float-records"
@@ -23,19 +25,19 @@ import { allocateArray, callPrimitive, isAllocationName, liveBuiltin } from "./f
 import { callSymbol, nonNullSymbol, type JsPropertyKey } from "./float-symbols"
 import { not } from "./float-terms"
 
-const resolvedLocal = (host: ExprHost, node: import("typescript").CallExpression, v: Value) => {
+const resolvedLocal = async (host: ExprHost, node: import("../../lang/ts").CallExpression, v: Value) => {
   if (v.kind === "fn") return v.fn
   // Resolve hoisted declarations and direct imports. A variable or property read may
   // have been reassigned and must use the actual value in the store.
   const { prog, ts } = host.model
   const expr = unwrapExpr(ts, node.expression)
-  if (!ts.isIdentifier(expr)) return undefined
-  const decl = prog.symbolOf(expr)?.valueDeclaration
+  if (!ts.isIdentifier(expr) || (await prog.isRequireBinding(expr))) return undefined
+  const decl = (await prog.symbolOf(expr))?.valueDeclaration
   if (decl && ts.isExportAssignment(decl)) {
     const body = unwrapExpr(ts, decl.expression)
     if (ts.isArrowFunction(body) || ts.isFunctionExpression(body)) return body
   }
-  const fn = prog.resolveCalleeDecl(node)
+  const fn = await prog.resolveCalleeDecl(node)
   return fn !== undefined && ts.isFunctionDeclaration(fn) && fn.body !== undefined ? fn : undefined
 }
 
@@ -63,101 +65,103 @@ export const readOnlyCallback = (host: ExprHost, arg: Value): boolean => {
   return pure
 }
 
-export const lowerCall = (host: ExprHost, node: import("typescript").CallExpression, state: FlowState, frame?: Frame): ExprFlow[] => {
+export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").CallExpression, state: FlowState, frame?: Frame): Promise<ExprFlow[]> => {
   const { model: m } = host
   const { ts } = m
   const expr = unwrapExpr(ts, node.expression)
   if (expr.kind === ts.SyntaxKind.SuperKeyword) {
-    const initialized = initializeError(host, node, state, frame)
+    const initialized = await initializeError(host, node, state, frame)
     if (initialized) return initialized
   }
+  const loaded = await requireCall(host, node, state, frame)
+  if (loaded) return loaded
   const member = ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr) ? expr : undefined
   const receiver = member?.expression
   const scope = host.lexical?.scope ?? frame?.scope
 
-  const perform = (s: FlowState, target: Value, recv?: Value, method?: string): ExprFlow[] =>
-    argumentsOf(host, node.arguments, s, frame).flatMap((r): ExprFlow[] => {
+  const perform = async (s: FlowState, target: Value, recv?: Value, method?: string): Promise<ExprFlow[]> =>
+    await flatMapAsync(await argumentsOf(host, node.arguments, s, frame), async (r): Promise<ExprFlow[]> => {
       const st = r.state
       if (r.thrown) return [{ state: st, value: r.values.at(-1) ?? UNDEF, thrown: true }]
       if (r.tail) {
-        const fn = resolvedLocal(host, node, target)
+        const fn = await resolvedLocal(host, node, target)
         if (fn) {
           const binding = target.kind === "fn" ? target.binding : undefined
-          const args = parameterValues(m, st, fn, binding ? [...binding.head, ...r.values] : r.values, r.tail)
-          if (args) return [...host.invoke(fn, node, args, st, frame, binding?.receiver ?? recv, true, target.kind === "fn" ? target.scope : undefined)]
+          const args = await parameterValues(m, st, fn, binding ? [...binding.head, ...r.values] : r.values, r.tail)
+          if (args) return [...(await host.invoke(fn, node, args, st, frame, binding?.receiver ?? recv, true, target.kind === "fn" ? target.scope : undefined))]
         }
         if (recv && method) {
-          const edit = insertSequence(m, st, recv, method, r.values, r.tail)
+          const edit = await insertSequence(m, st, recv, method, r.values, r.tail)
           if (edit) return edit
         }
         st.gaps.add("external call with variadic arguments")
-        m.opaqueEffects(st, "variadic call", [...r.values, r.tail], false)
-        return one(st, m.unknown("variadic result"))
+        await m.opaqueEffects(st, "variadic call", [...r.values, r.tail], false)
+        return await one(st, m.unknown("variadic result"))
       }
-      if (ts.isIdentifier(expr) && isAllocationName(expr.text) && liveBuiltin(m, expr, expr.text)) {
+      if (ts.isIdentifier(expr) && isAllocationName(expr.text) && (await liveBuiltin(m, expr, expr.text))) {
         const allocated = allocateArray(m, st, node, expr.text, r.values, frame)
-        return choosePath(
+        return await choosePath(
           st,
           allocated.valid,
-          (ok) => one(ok, allocated.result),
-          (err) => [{ state: err, value: OBJECT, thrown: true }]
+          async (ok) => await one(ok, allocated.result),
+          async (err) => [{ state: err, value: OBJECT, thrown: true }]
         )
       }
       if (node.questionDotToken !== undefined) observe(target)
       else demand(st, target)
-      const symbolic = callSymbol(m, st, target, r.values[0])
+      const symbolic = await callSymbol(m, st, target, r.values[0])
       if (symbolic) return symbolic
       if (
         r.values[0] &&
         nonNullSymbol(r.values[0]) &&
-        (liveBuiltin(m, expr, "Number") ||
-          liveBuiltin(m, expr, "parseFloat") ||
-          liveBuiltin(m, expr, "parseInt") ||
-          liveBuiltin(m, expr, "isNaN") ||
-          liveBuiltin(m, expr, "isFinite"))
+        ((await liveBuiltin(m, expr, "Number")) ||
+          (await liveBuiltin(m, expr, "parseFloat")) ||
+          (await liveBuiltin(m, expr, "parseInt")) ||
+          (await liveBuiltin(m, expr, "isNaN")) ||
+          (await liveBuiltin(m, expr, "isFinite")))
       )
         return [{ state: st, value: OBJECT, thrown: true }]
-      const primitive = callPrimitive(m, st, node, r.values, frame)
-      if (primitive !== undefined) return one(st, primitive)
+      const primitive = await callPrimitive(m, st, node, r.values, frame)
+      if (primitive !== undefined) return await one(st, primitive)
 
       const first = r.values[0]
       if (classAt(st, target)?.role === "constructor" || (recv && classAt(st, recv) && target.kind === "nil")) return [{ state: st, value: OBJECT, thrown: true }]
       if (target.kind === "settler") {
-        callSettler(m, st, node, target, first ?? UNDEF)
-        return one(st, UNDEF)
+        await callSettler(m, st, node, target, first ?? UNDEF)
+        return await one(st, UNDEF)
       }
-      if (target.kind === "fn") return [...applyFunction(host, target, node, r.values, st, frame, recv)]
+      if (target.kind === "fn") return [...(await applyFunction(host, target, node, r.values, st, frame, recv))]
       if (recv?.kind === "fn") {
         const self = m.ts.isArrowFunction(recv.fn) ? (recv.binding?.receiver ?? UNDEF) : (first ?? UNDEF)
-        if (method === "bind") return one(st, value(bindFunction(recv, self, r.values.slice(1))))
-        if (method === "call") return [...applyFunction(host, recv, node, r.values.slice(1), st, frame, self)]
+        if (method === "bind") return await one(st, value(bindFunction(recv, self, r.values.slice(1))))
+        if (method === "call") return [...(await applyFunction(host, recv, node, r.values.slice(1), st, frame, self))]
         if (method === "apply") {
           const tail = r.values[1] ?? UNDEF
-          return choosePath(
+          return await choosePath(
             st,
             nullish(tail),
-            (empty) => applyFunction(host, recv, node, [], empty, frame, self),
-            (full) => {
+            async (empty) => await applyFunction(host, recv, node, [], empty, frame, self),
+            async (full) => {
               if (tail.kind !== "ref" || full.heap.get(tail.id)?.kind !== "array") {
                 full.gaps.add("apply with unresolved array-like argument")
-                m.opaqueEffects(full, "apply", [recv, tail], false)
-                return one(full, m.unknown("apply result"))
+                await m.opaqueEffects(full, "apply", [recv, tail], false)
+                return await one(full, m.unknown("apply result"))
               }
-              const args = parameterValues(m, full, recv.fn, recv.binding?.head ?? [], tail)
+              const args = await parameterValues(m, full, recv.fn, recv.binding?.head ?? [], tail)
               if (!args) {
                 full.gaps.add("unresolved apply length")
-                return one(full, m.unknown("apply result"))
+                return await one(full, m.unknown("apply result"))
               }
-              return host.invoke(recv.fn, node, args, full, frame, recv.binding?.receiver ?? self, true, recv.scope)
+              return await host.invoke(recv.fn, node, args, full, frame, recv.binding?.receiver ?? self, true, recv.scope)
             }
           )
         }
       }
-      const local = resolvedLocal(host, node, target)
-      if (local !== undefined) return [...host.invoke(local, node, r.values, st, frame, recv)]
+      const local = await resolvedLocal(host, node, target)
+      if (local !== undefined) return [...(await host.invoke(local, node, r.values, st, frame, recv))]
 
-      if (receiver && liveBuiltin(m, receiver, "String") && method === "fromCharCode") return one(st, fromCharCodes(m, st, r.values))
-      const consoleMethod = receiver !== undefined && liveBuiltin(m, receiver, "console")
+      if (receiver && (await liveBuiltin(m, receiver, "String")) && method === "fromCharCode") return await one(st, fromCharCodes(m, st, r.values))
+      const consoleMethod = receiver !== undefined && (await liveBuiltin(m, receiver, "console"))
       const assertion = (ts.isIdentifier(expr) && (expr.text === "assert" || expr.text === "invariant")) || (consoleMethod && method === "assert")
       if (assertion && first !== undefined) {
         const condition = truthOf(first)
@@ -174,157 +178,160 @@ export const lowerCall = (host: ExprHost, node: import("typescript").CallExpress
           },
           frame
         )
-        if (consoleMethod) return one(st, UNDEF)
-        return choosePath(
+        if (consoleMethod) return await one(st, UNDEF)
+        return await choosePath(
           st,
           condition,
-          (ok) => one(ok, UNDEF),
-          (err) => [{ state: err, value: OBJECT, thrown: true }]
+          async (ok) => await one(ok, UNDEF),
+          async (err) => [{ state: err, value: OBJECT, thrown: true }]
         )
       }
-      if (consoleMethod && method !== undefined && ["log", "warn", "error", "debug", "info", "trace"].includes(method)) return one(st, UNDEF)
+      if (consoleMethod && method !== undefined && ["log", "warn", "error", "debug", "info", "trace"].includes(method)) return await one(st, UNDEF)
       if (
         receiver &&
         method &&
-        ((liveBuiltin(m, receiver, "Reflect") && method === "ownKeys") ||
-          (liveBuiltin(m, receiver, "Object") && (method === "getOwnPropertyNames" || method === "getOwnPropertySymbols")))
+        (((await liveBuiltin(m, receiver, "Reflect")) && method === "ownKeys") ||
+          ((await liveBuiltin(m, receiver, "Object")) && (method === "getOwnPropertyNames" || method === "getOwnPropertySymbols")))
       ) {
         const source = first ?? UNDEF
         if (method === "ownKeys" && ["number", "string", "bool", "symbol"].includes(source.kind)) return [{ state: st, thrown: true, value: OBJECT }]
-        return choosePath(
+        return await choosePath(
           st,
           nullish(source),
-          (err) => [{ state: err, value: OBJECT, thrown: true }],
-          (ok) => one(ok, enumerateOwn(m, ok, source, method, node.getText()))
+          async (err) => [{ state: err, value: OBJECT, thrown: true }],
+          async (ok) => await one(ok, enumerateOwn(m, ok, source, method, node.getText()))
         )
       }
-      if (receiver && liveBuiltin(m, receiver, "Object") && (method === "keys" || method === "values" || method === "entries")) {
+      if (receiver && (await liveBuiltin(m, receiver, "Object")) && (method === "keys" || method === "values" || method === "entries")) {
         const source = first ?? UNDEF
-        return choosePath(
+        return await choosePath(
           st,
           nullish(source),
-          (err) => [{ state: err, value: OBJECT, thrown: true }],
-          (ok) => one(ok, enumerateObject(m, ok, source, method, node.getText()))
+          async (err) => [{ state: err, value: OBJECT, thrown: true }],
+          async (ok) => await one(ok, enumerateObject(m, ok, source, method, node.getText()))
         )
       }
-      if (receiver !== undefined && liveBuiltin(m, receiver, "Map") && method === "groupBy") {
+      if (receiver !== undefined && (await liveBuiltin(m, receiver, "Map")) && method === "groupBy") {
         const callback = r.values[1]
         if (first?.kind === "ref" && callback?.kind === "fn" && readOnlyCallback(host, callback)) {
           const source = st.heap.get(first.id)
           if (source?.kind === "array") {
             const groups = m.allocate(st, "map", node.getText(), { grouping: { source: first.id, epoch: source.epoch, callback } })
             if (groups.kind === "ref" && source.length) fromIteration(m, st, st.heap.edit(groups.id), source.length)
-            return one(st, groups)
+            return await one(st, groups)
           }
         }
-        return one(st, m.unknown("Map.groupBy input or key projection"))
+        return await one(st, m.unknown("Map.groupBy input or key projection"))
       }
-      if (receiver && method && (recv?.kind === "promise" || liveBuiltin(m, receiver, "Promise"))) {
-        const p = promiseCall(m, st, node, method, recv, r.values)
-        if (p) return one(st, p)
+      if (receiver && method && (recv?.kind === "promise" || (await liveBuiltin(m, receiver, "Promise")))) {
+        const p = await promiseCall(m, st, node, method, recv, r.values)
+        if (p) return await one(st, p)
       }
-      if (liveBuiltin(m, expr, "queueMicrotask")) return one(st, promiseCall(m, st, node, "queueMicrotask", undefined, r.values)!)
+      if (await liveBuiltin(m, expr, "queueMicrotask")) return await one(st, (await promiseCall(m, st, node, "queueMicrotask", undefined, r.values))!)
 
       if (recv !== undefined && method !== undefined) {
         if (recv.kind === "ref" && target.kind === "known-object" && target.dateTime) {
           const date = st.heap.get(recv.id)
-          if (date?.dateValue !== undefined && date.epoch === 0) return one(st, num(date.dateValue))
+          if (date?.dateValue !== undefined && date.epoch === 0) return await one(st, num(date.dateValue))
         }
         if (recv.kind === "ref" && ["indexOf", "lastIndexOf", "includes"].includes(method)) {
           const object = st.heap.get(recv.id)
           if (object?.kind === "array" && object.length) {
-            const found = arraySearch(m, st, recv, method, object.length, r.values, node.getText())
+            const found = await arraySearch(m, st, recv, method, object.length, r.values, node.getText())
             if (found) return found
           }
         }
         const iter = collectionIterator(m, st, recv, method)
         const length = iter && lengthsOf(iter, st)
-        if (iter && length) return one(st, value({ kind: "iterator", snapshot: iter, length, sample: m.unknown("iteration value") }))
+        if (iter && length) return await one(st, value({ kind: "iterator", snapshot: iter, length, sample: m.unknown("iteration value") }))
         const regular = regexMethod(m, st, recv, method, r.values, node.getText())
-        if (regular !== undefined) return one(st, regular)
+        if (regular !== undefined) return await one(st, regular)
         const validMutation = mutationCanContinue(st, recv, method, r.values)
         if (validMutation !== undefined) {
-          return choosePath(
+          return await choosePath(
             st,
             validMutation,
-            (ok) => one(ok, collectionCall(m, ok, node, recv, method, r.values, frame) ?? UNDEF),
-            (err) => [{ state: err, value: OBJECT, thrown: true }]
+            async (ok) => await one(ok, (await collectionCall(m, ok, node, recv, method, r.values, frame)) ?? UNDEF),
+            async (err) => [{ state: err, value: OBJECT, thrown: true }]
           )
         }
         if (first && iterates.has(method) && recv.kind === "ref" && st.heap.get(recv.id)?.kind === "array" && lengthsOf(recv, st)) {
-          if (first.kind === "fn") return runIteration(host, node, recv, method, first, r.values, st, readOnlyCallback(host, first), frame)
-          m.opaqueEffects(st, method + " callback", [recv, first], false)
+          if (first.kind === "fn") return await runIteration(host, node, recv, method, first, r.values, st, readOnlyCallback(host, first), frame)
+          await m.opaqueEffects(st, method + " callback", [recv, first], false)
         } else if (method === "sort" && first && !readOnlyCallback(host, first)) {
-          m.opaqueEffects(st, "sort comparator", [recv, first], false)
+          await m.opaqueEffects(st, "sort comparator", [recv, first], false)
         }
         if (recv.kind === "string" && method === "repeat") {
           const result = repeatText(st, recv, first)
           if (result !== undefined) return result
         }
-        const result = collectionCall(m, st, node, recv, method, r.values, frame)
-        if (result !== undefined) return one(st, result)
+        const result = await collectionCall(m, st, node, recv, method, r.values, frame)
+        if (result !== undefined) return await one(st, result)
         if (
           recv.kind === "string" &&
           ["toLowerCase", "toUpperCase", "trim", "trimStart", "trimEnd", "startsWith", "endsWith", "includes", "charCodeAt", "codePointAt", "charAt"].includes(method)
         ) {
-          return one(st, stringCall(m, st, recv, method, r.values) ?? m.unknown(`string.${method}`))
+          return await one(st, stringCall(m, st, recv, method, r.values) ?? m.unknown(`string.${method}`))
         }
       }
       for (const item of r.values) demand(st, item)
       const callback = target.kind === "known-object" && receiver === undefined && ts.isIdentifier(expr)
-      m.opaqueEffects(st, node.getText(), recv === undefined ? r.values : [recv, ...r.values], callback)
+      await m.opaqueEffects(st, node.getText(), recv === undefined ? r.values : [recv, ...r.values], callback)
       const out = m.unknown(`return of ${node.expression.getText()}`)
-      if (method) retainClassResult(m, st, node, recv, out)
-      const result = one(st, out)
+      if (method) await retainClassResult(m, st, node, recv, out)
+      const result = await one(st, out)
       return st.catchDepth > 0 ? [...result, { state: cloneFlow(st), value: OBJECT, thrown: true }] : result
     })
 
-  const invokeTarget = (s: FlowState, target: Value, recv?: Value, method?: string) =>
+  const invokeTarget = async (s: FlowState, target: Value, recv?: Value, method?: string) =>
     node.questionDotToken === undefined
-      ? perform(s, target, recv, method)
-      : choosePath(
+      ? await perform(s, target, recv, method)
+      : await choosePath(
           s,
           nullish(observe(target)),
-          (short) => one(short, UNDEF),
-          (at) => perform(at, target, recv, method)
+          async (short) => await one(short, UNDEF),
+          async (at) => await perform(at, target, recv, method)
         )
   if (receiver !== undefined && member !== undefined) {
-    return step(evaluate(host, receiver, state, frame), (s, recv) => {
-      const callable = (st: FlowState) => {
-        const get = (at: FlowState, method: JsPropertyKey, privateName = false) => {
+    return await step(await evaluate(host, receiver, state, frame), async (s, recv) => {
+      const callable = async (st: FlowState) => {
+        const get = async (at: FlowState, method: JsPropertyKey, privateName = false) => {
           const base = recv.kind === "ref" ? at.heap.get(recv.id) : undefined
           // Prototype lookup must not insert a method into the element map.
           const found =
             !privateName && base && (base.kind === "array" || base.kind === "map")
-              ? one(at, base.fields.get(method) ?? OBJECT)
-              : readProperty(host, at, recv, method, member, frame, privateName)
-          return step(found, (ready, fn) => invokeTarget(ready, fn, recv, typeof method === "string" ? method : undefined))
+              ? await one(at, base.fields.get(method) ?? OBJECT)
+              : await readProperty(host, at, recv, method, member, frame, privateName)
+          return await step(found, async (ready, fn) => await invokeTarget(ready, fn, recv, typeof method === "string" ? method : undefined))
         }
-        if (ts.isPropertyAccessExpression(member)) return get(st, propertyKey(m, member.name, scope), ts.isPrivateIdentifier(member.name))
-        return step(evaluate(host, member.argumentExpression, st, frame), (at, key) => {
+        if (ts.isPropertyAccessExpression(member)) return await get(st, await propertyKey(m, member.name, scope), ts.isPrivateIdentifier(member.name))
+        return await step(await evaluate(host, member.argumentExpression, st, frame), async (at, key) => {
           const name = literalKey(observe(key))
-          if (name !== undefined) return get(at, name)
+          if (name !== undefined) return await get(at, name)
           const symbolic = symbolicClassMethod(at, recv, key)
-          if (symbolic) return invokeTarget(at, value(symbolic), recv)
+          if (symbolic) return await invokeTarget(at, value(symbolic), recv)
           if (classAt(at, recv)) at.gaps.add("class call has an unresolved method key")
-          return invokeTarget(at, m.unknown("computed call target"), recv)
+          return await invokeTarget(at, m.unknown("computed call target"), recv)
         })
       }
-      return choosePath(
+      return await choosePath(
         s,
         nullish(member.questionDotToken !== undefined ? observe(recv) : demand(s, recv)),
-        (short) => (member.questionDotToken !== undefined ? one(short, UNDEF) : [{ state: short, value: OBJECT, thrown: true }]),
+        async (short) => (member.questionDotToken !== undefined ? await one(short, UNDEF) : [{ state: short, value: OBJECT, thrown: true }]),
         callable
       )
     })
   }
 
   if (ts.isIdentifier(expr) && node.questionDotToken === undefined) {
-    const id = m.prog.symbolId(expr)
-    const bound = id !== undefined ? (capturedValue(m, state, scope, id) ?? state.cells.get(id) ?? m.moduleCells.get(id)) : undefined
+    const id = await m.prog.symbolId(expr)
+    const bound =
+      (await importedCommonJs(m, state, expr)) ??
+      (id !== undefined ? (capturedValue(m, state, scope, id) ?? state.cells.get(id) ?? m.moduleCells.get(id)) : undefined) ??
+      (await commonJsBinding(m, state, expr))
     // Built-ins and declared/local functions are resolved in perform; no evaluation
     // of an unresolved symbol is needed before argument evaluation in this fragment.
-    return perform(state, bound ?? m.unknown(`callee ${expr.text}`))
+    return await perform(state, bound ?? m.unknown(`callee ${expr.text}`))
   }
-  return step(evaluate(host, node.expression, state, frame), (s, target) => invokeTarget(s, target))
+  return await step(await evaluate(host, node.expression, state, frame), async (s, target) => await invokeTarget(s, target))
 }

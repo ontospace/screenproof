@@ -11,6 +11,7 @@ const STEPS: readonly (readonly [string, string])[] = [
   ["check:solver", "bun run check:solver"],
   ["loc:check", "bun run loc:check"],
   ["check:ts-lemmascript", "bun run check:ts-lemmascript"],
+  ["check:parsers", "bun run check:parsers"],
   ["verify", "bun run verify"],
   ["check:docs", "bun run check:docs"],
   ["build", "bun run build"],

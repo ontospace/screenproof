@@ -5,9 +5,9 @@ import { nativeValueType } from "./native-float"
 import type { IrExpr, IrType } from "./types"
 
 type Quant = Extract<IrExpr, { kind: "quant" }>
-type Scope = (name: string, binding: { form: Form; type: IrType }, body: () => Term) => Term
+type Scope = (name: string, binding: { form: Form; type: IrType }, body: () => Term | Promise<Term>) => Promise<Term>
 
-export const orderQuantifier = (e: Quant, ctx: NumericContext, scoped: Scope, numberIn: (t: IrType) => boolean): Term => {
+export const orderQuantifier = async (e: Quant, ctx: NumericContext, scoped: Scope, numberIn: (t: IrType) => boolean): Promise<Term> => {
   const vars = e.vars.map((v) => {
     const type = v.type ?? PRIM_INT
     // Sequence indices and user `int` binders range over mathematical
@@ -19,11 +19,11 @@ export const orderQuantifier = (e: Quant, ctx: NumericContext, scoped: Scope, nu
     const decl = ctx.fp ? { ...v, type: nativeValueType(type, form) } : v
     return { form, type, decl }
   })
-  const bind = (i: number): Term => {
+  const bind = async (i: number): Promise<Term> => {
     const item = vars[i]
-    return item ? scoped(item.decl.name, { form: item.form, type: item.type }, () => bind(i + 1)) : ctx.value(e.body)
+    return item ? await scoped(item.decl.name, { form: item.form, type: item.type }, async () => await bind(i + 1)) : await ctx.value(e.body)
   }
-  const body = bind(0)
+  const body = await bind(0)
   if (body.form !== "other") return cannotEncode()
   return term({ ...boundQuantifier(e, body.expr, ctx), vars: vars.map((v) => v.decl) }, "other", PRIM_BOOL)
 }

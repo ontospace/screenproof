@@ -1,3 +1,4 @@
+import { reduceAsync } from "../../lang/ts/async"
 import type { TsNode } from "../ast-utils"
 import { arrayValue, heapAlloc, HOOKS, knownArray, readMember } from "./bindings"
 import { invoke } from "./calls"
@@ -21,9 +22,9 @@ export const hookSite = (rt: Runtime, frame: Frame, n: TsNode): { readonly site:
   return { site: span.reverse().join("/"), ...(helper !== undefined ? { helper } : {}) }
 }
 
-const depsMatch = (s: RunState, before: readonly Value[], current: readonly Value[]): readonly Outcome<boolean>[] => {
+const depsMatch = async (s: RunState, before: readonly Value[], current: readonly Value[]): Promise<readonly Outcome<boolean>[]> => {
   if (before.length !== current.length) return done(s, false)
-  return current.reduce<readonly Outcome<boolean>[]>((out, v, i) => chain(out, (a, equal) => (equal ? choose(a, calc("same", before[i]!, v)) : done(a, false))), done(s, true))
+  return await reduceAsync(current, async (out, v, i) => await chain(out, async (a, equal) => (equal ? choose(a, calc("same", before[i]!, v)) : done(a, false))), done(s, true))
 }
 export { depsMatch }
 
@@ -34,7 +35,7 @@ const readDeps = (s: RunState, n: TsNode, name: string, raw: Value | undefined):
   return deps
 }
 
-export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, name: string, args: readonly Value[]): readonly Outcome<Value>[] => {
+export const executeHook = async (rt: Runtime, s: RunState, frame: Frame, n: TsNode, name: string, args: readonly Value[]): Promise<readonly Outcome<Value>[]> => {
   const [arg, second, third] = args
   const { site, helper } = hookSite(rt, frame, n)
   if (s.phase !== "render") {
@@ -47,7 +48,7 @@ export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, n
   if (name === "useState" || name === "useReducer") {
     s.effectsUsed.add("reactState")
     const isReducer = name === "useReducer"
-    const writeSlot = (a: RunState, value: Value) => {
+    const writeSlot = async (a: RunState, value: Value) => {
       a.stateSlots.set(slot, value)
       if (isReducer && arg !== undefined) a.stateReducers.set(slot, arg)
       return done(
@@ -59,10 +60,10 @@ export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, n
       )
     }
     const present = s.stateSlots.get(slot)
-    if (present !== undefined) return writeSlot(s, present)
-    if (isReducer && third !== undefined) return chain(invoke(rt, s, frame, n, third, [second ?? UNDEFINED]), writeSlot)
-    if (!isReducer && (arg?.kind === "function" || arg?.kind === "api")) return chain(invoke(rt, s, frame, n, arg, []), writeSlot)
-    return writeSlot(s, (isReducer ? second : arg) ?? UNDEFINED)
+    if (present !== undefined) return await writeSlot(s, present)
+    if (isReducer && third !== undefined) return await chain(await invoke(rt, s, frame, n, third, [second ?? UNDEFINED]), writeSlot)
+    if (!isReducer && (arg?.kind === "function" || arg?.kind === "api")) return await chain(await invoke(rt, s, frame, n, arg, []), writeSlot)
+    return await writeSlot(s, (isReducer ? second : arg) ?? UNDEFINED)
   }
   if (name === "useRef") {
     s.effectsUsed.add("refSlots")
@@ -80,7 +81,7 @@ export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, n
       const supplied = s.contextValues.get(identity)
       if (supplied !== undefined) return done(s, { kind: "context-read", context: identity, current: supplied })
       if (value.kind === "heap" && value.type === "context") {
-        return done(s, { kind: "context-read", context: identity, current: readMember(rt, s, value, "defaultValue", n) })
+        return done(s, { kind: "context-read", context: identity, current: await readMember(rt, s, value, "defaultValue", n) })
       }
     }
     return done(s, atom(`context:${valueKey(context)}:${s.inputRevision ?? 0}`, n.getText(), "reactive"))
@@ -93,11 +94,11 @@ export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, n
     const index = s.effects.length
     s.effects.push({ node: n, slot, callback, deps, frame, role, timing })
     if (role === "effect") return done(s, UNDEFINED)
-    const computeValue = (a: RunState): readonly Outcome<Value>[] => {
+    const computeValue = async (a: RunState): Promise<readonly Outcome<Value>[]> => {
       const phase = a.phase
       const start = a.observed.length
       if (role === "memo") a.phase = "memo"
-      return chain(role === "memo" ? invoke(rt, a, frame, n, callback, []) : done(a, callback), (b, value) => {
+      return await chain(role === "memo" ? await invoke(rt, a, frame, n, callback, []) : done(a, callback), async (b, value) => {
         b.phase = phase
         if (deps !== undefined) {
           if (rt.captureDependencies && role === "memo") {
@@ -109,9 +110,9 @@ export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, n
       })
     }
     const before = s.memoSlots.get(slot)
-    if (before === undefined || deps === undefined) return computeValue(s)
-    return chain(depsMatch(s, before.deps, deps), (a, matches) => {
-      if (!matches) return computeValue(a)
+    if (before === undefined || deps === undefined) return await computeValue(s)
+    return await chain(await depsMatch(s, before.deps, deps), async (a, matches) => {
+      if (!matches) return await computeValue(a)
       if (rt.captureDependencies) {
         // A memo factory runs at the hook, before subsequent writes in the
         // component. A saved callback instead observes the invocation heap.

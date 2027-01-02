@@ -2,7 +2,7 @@ import { expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "src/walk.ts"
-const run = (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", resolveImports: false })
+const run = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", resolveImports: false })
 const source = String.raw`type State = { i:number; far:number; marks:Map<number,string>; history:number[] }
 function mark(s:State,next:number):State {
   let update:State={...s,i:next}

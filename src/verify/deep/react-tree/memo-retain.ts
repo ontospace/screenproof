@@ -38,16 +38,16 @@ const normalizedRef = (value: Value | undefined): Value => {
   return ref.kind === "literal" && ref.value == null ? UNDEFINED : ref
 }
 
-const retainProps = (
+const retainProps = async (
   rt: Runtime,
   s: RunState,
   old: Fiber,
   args: readonly Value[] | undefined,
   element: Fiber["element"],
   wrapper: NonNullable<Fiber["wrapper"]>
-): readonly Outcome<boolean>[] => {
+): Promise<readonly Outcome<boolean>[]> => {
   const before = old.view.args[0] ?? heapAlloc(s, "object")
-  const next = (args ?? componentArguments(rt, (s.inputRevision ?? 0) + 1))[0] ?? heapAlloc(s, "object")
+  const next = (args ?? (await componentArguments(rt, (s.inputRevision ?? 0) + 1)))[0] ?? heapAlloc(s, "object")
   const site = wrapper.wrapper ?? rt.component.node
   const refMatches = calc("same", normalizedRef(old.element?.props.get("ref")), normalizedRef(element?.props.get("ref")))
   const comparator = wrapper.comparator === undefined ? UNDEFINED : concrete(wrapper.comparator)
@@ -63,7 +63,7 @@ const retainProps = (
   }
   const phase = s.phase
   s.phase = "memo"
-  return chain(invoke(rt, s, rt.global, site, comparator, [before, next]), (after, comparison) => {
+  return await chain(await invoke(rt, s, rt.global, site, comparator, [before, next]), async (after, comparison) => {
     after.phase = phase
     return choose(after, calc("and", calc("truth", comparison), refMatches))
   })
@@ -73,7 +73,7 @@ type RenderMode = "reuse-output" | "render-previous" | "render-next"
 /** Memo compares the parent's prop update. An accepted comparison keeps
  * the previous props even when state or context still schedules the inner
  * component. Descendants have their own scheduling decisions. */
-export const selectRender = (
+export const selectRender = async (
   rt: Runtime,
   state: RunState,
   old: Fiber | undefined,
@@ -82,13 +82,13 @@ export const selectRender = (
   wrapper: Fiber["wrapper"],
   dirty: ReadonlySet<string> | undefined,
   parentRendered: boolean | undefined
-): readonly Outcome<RenderMode>[] => {
+): Promise<readonly Outcome<RenderMode>[]> => {
   if (!old) return done<RenderMode>(state, "render-next")
   const sameElement = (dirty !== undefined && !parentRendered) || (element !== undefined && old.element === element)
-  const comparison = sameElement || !wrapper ? done(state, sameElement) : retainProps(rt, state, old, args, element, wrapper)
-  return chain(comparison, (next, equal) => {
+  const comparison = sameElement || !wrapper ? done(state, sameElement) : await retainProps(rt, state, old, args, element, wrapper)
+  return await chain(comparison, async (next, equal) => {
     if (!equal) return done<RenderMode>(next, "render-next")
     if (dirty?.has(old.id)) return done<RenderMode>(next, "render-previous")
-    return chain(choose(next, sameContext(old, next)), (path, unchanged) => done<RenderMode>(path, unchanged ? "reuse-output" : "render-previous"))
+    return await chain(choose(next, sameContext(old, next)), async (path, unchanged) => done<RenderMode>(path, unchanged ? "reuse-output" : "render-previous"))
   })
 }

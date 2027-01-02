@@ -3,7 +3,7 @@ import { runAutoProofs } from "../src/verify/auto-proof"
 
 const path = "src/command.ts"
 const code = "ts/unreachable-or-assertion-fail"
-const inspect = (source: string, line: number) => runAutoProofs([{ path, code: source }], { enabledRuleIds: new Set([code]), explainBranches: new Set([path + ":" + line]) })
+const inspect = async (source: string, line: number) => runAutoProofs([{ path, code: source }], { enabledRuleIds: new Set([code]), explainBranches: new Set([path + ":" + line]) })
 
 const compile = (source: string, name: string): ((raw: string) => unknown) => {
   const body = new Bun.Transpiler({ loader: "ts" }).transformSync(source.replace("export ", ""))

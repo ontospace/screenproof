@@ -1,26 +1,26 @@
-import type { Statement, VariableDeclarationList } from "typescript"
+import type { Statement, VariableDeclarationList } from "../../../lang/ts"
 import { Boundary } from "./model"
 import { bindingMode, type Frame, type VM } from "./vm"
 import { JavaScriptThrow, Scope, normal, type Evaluation, type Flow } from "./values"
 
-const declarations = function* (vm: VM, list: VariableDeclarationList, frame: Frame): Evaluation<void> {
+const declarations = async function* (vm: VM, list: VariableDeclarationList, frame: Frame): Evaluation<void> {
   const mode = bindingMode(vm, list.flags)
   if ((list.flags & vm.ts.NodeFlags.Using) !== 0) throw new Boundary("Disposable binding lifetime is outside this browser projection.", list)
   for (const decl of list.declarations) {
-    vm.predeclare(decl.name, frame.scope, mode)
+    await vm.predeclare(decl.name, frame.scope, mode)
     if (decl.initializer === undefined && mode === "var") continue
     yield* vm.bind(decl.name, decl.initializer === undefined ? undefined : yield* vm.eval(decl.initializer, frame), frame, mode === "var" ? frame.scope.varScope() : frame.scope)
   }
 }
 
-export const statements = function* (vm: VM, lines: readonly Statement[], frame: Frame): Evaluation<Flow> {
+export const statements = async function* (vm: VM, lines: readonly Statement[], frame: Frame): Evaluation<Flow> {
   for (const line of lines) {
     if (vm.ts.isVariableStatement(line) && !line.modifiers?.some((modifier) => modifier.kind === vm.ts.SyntaxKind.DeclareKeyword)) {
       const mode = bindingMode(vm, line.declarationList.flags)
-      for (const decl of line.declarationList.declarations) vm.predeclare(decl.name, frame.scope, mode)
+      for (const decl of line.declarationList.declarations) await vm.predeclare(decl.name, frame.scope, mode)
     }
   }
-  vm.installFunctions(lines, frame)
+  await vm.installFunctions(lines, frame)
   for (const node of lines) {
     const flow = yield* vm.runStatement(node, frame)
     if (flow.kind !== "normal") return flow
@@ -28,9 +28,9 @@ export const statements = function* (vm: VM, lines: readonly Statement[], frame:
   return normal
 }
 
-export const execute = function* (vm: VM, node: Statement, frame: Frame): Evaluation<Flow> {
+export const execute = async function* (vm: VM, node: Statement, frame: Frame): Evaluation<Flow> {
   const { ts } = vm
-  vm.step(node)
+  await vm.step(node)
   if (ts.isBlock(node)) return yield* statements(vm, node.statements, { ...frame, scope: new Scope(frame.scope) })
   if (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return normal
   if (ts.isExportAssignment(node) && !node.isExportEquals) {
@@ -91,9 +91,9 @@ export const execute = function* (vm: VM, node: Statement, frame: Frame): Evalua
     const name = node.initializer.declarations[0]!.name
     const mode = bindingMode(vm, node.initializer.flags)
     for (const item of collection) {
-      vm.step(node)
+      await vm.step(node)
       const loop = { ...frame, scope: new Scope(frame.scope) }
-      vm.predeclare(name, loop.scope, mode)
+      await vm.predeclare(name, loop.scope, mode)
       yield* vm.bind(name, item, loop, mode === "var" ? loop.scope.varScope() : loop.scope)
       const flow = yield* vm.runStatement(node.statement, loop)
       if (flow.kind === "break") return normal
@@ -109,7 +109,7 @@ export const execute = function* (vm: VM, node: Statement, frame: Frame): Evalua
       if (ts.isVariableDeclarationList(initializer)) {
         yield* declarations(vm, initializer, loop)
         if ((initializer.flags & ts.NodeFlags.BlockScoped) !== 0) {
-          for (const decl of initializer.declarations) yield* vm.bindings(decl.name, (id) => loopKeys.push(vm.key(id)))
+          for (const decl of initializer.declarations) yield* vm.bindings(decl.name, async (id) => void loopKeys.push(await vm.key(id)))
         }
       } else yield* vm.eval(initializer, loop)
     }
@@ -117,7 +117,7 @@ export const execute = function* (vm: VM, node: Statement, frame: Frame): Evalua
     let first = true
     while ((first && ts.isDoStatement(node)) || condition === undefined || vm.truth(yield* vm.eval(condition, loop), condition)) {
       first = false
-      vm.step(node)
+      await vm.step(node)
       const flow = yield* vm.runStatement(node.statement, loop)
       if (flow.kind === "break") return normal
       if (flow.kind === "return") return flow

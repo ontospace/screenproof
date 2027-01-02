@@ -1,10 +1,11 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { sourceWitness } from "../src/verify/ts-dafny/contract-findings"
 import type { IrExpr } from "../src/verify/ts-dafny/types"
 
-const verify = (source: string, name: string) => verifyTsModuleWithBayleaf(source, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 15_000 })
+const verify = async (source: string, name: string) => verifyTsModuleWithBayleaf(source, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 15_000 })
 
 const labeled = String.raw`
 function mark(stop: boolean): boolean {
@@ -80,8 +81,8 @@ function select(): number {
 }
 `
 
-const run = (source: string, name: string, ...args: unknown[]): unknown => {
-  const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText
+const run = async (source: string, name: string, ...args: unknown[]): Promise<unknown> => {
+  const js = await ts.transpileModule(source, "sample.ts", { target: ts.ScriptTarget.ESNext })
   return new Function("args", `${js}\nreturn ${name}(...args)`)(args)
 }
 
@@ -97,7 +98,7 @@ describe("imperative contract transfers", () => {
     const bad = await verify(source, "label_block_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples[0]).toMatchObject({ functionName: "mark", bindings: "stop = true, result = false", replayed: true })
-    expect(run(source, "mark", true)).toBe(false)
+    expect(await run(source, "mark", true)).toBe(false)
   })
 
   it("continues the named outer loop through its own step", async () => {
@@ -117,7 +118,7 @@ describe("imperative contract transfers", () => {
     const bad = await verify(source, "outer_step_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples[0]).toMatchObject({ functionName: "last", bindings: "result = true", replayed: true })
-    expect(run(source, "last")).toBe(true)
+    expect(await run(source, "last")).toBe(true)
   })
 
   it("breaks through a nested switch and loop without executing either step", async () => {
@@ -143,13 +144,13 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "nested_break")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["stopEarly"])
-    expect(run(source, "stopEarly", true)).toBe(false)
+    expect(await run(source, "stopEarly", true)).toBe(false)
 
     const modified = source.replace("case true: break done", "case true: break")
     const bad = await verify(modified, "nested_break_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "stopEarly", bindings: "flag = true", replayed: true }))
-    expect(run(modified, "stopEarly", true)).toBe(true)
+    expect(await run(modified, "stopEarly", true)).toBe(true)
   })
 
   it("tests the do-while guard after a continue and skips it after break", async () => {
@@ -173,8 +174,8 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "do_transfer")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["once"])
-    expect(run(source, "once", true)).toBe(false)
-    expect(run(source, "once", false)).toBe(false)
+    expect(await run(source, "once", true)).toBe(false)
+    expect(await run(source, "once", false)).toBe(false)
   })
 
   it("evaluates an effectful do-while guard only after the first body and a continued iteration", async () => {
@@ -203,13 +204,13 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "do_effectful_guard")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["runGuard"])
-    expect(run(source, "runGuard", false, { visited: false })).toBe(false)
-    expect(run(source, "runGuard", true, { visited: false })).toBe(true)
+    expect(await run(source, "runGuard", false, { visited: false })).toBe(false)
+    expect(await run(source, "runGuard", true, { visited: false })).toBe(true)
     const modified = source.replace("case true: continue dispatch", "case true: break dispatch")
     const bad = await verify(modified, "do_effectful_guard_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples[0]).toMatchObject({ functionName: "runGuard", bindings: 'advance = true, cell = {"visited": false}, result = false', replayed: true })
-    expect(run(modified, "runGuard", true, { visited: false })).toBe(false)
+    expect(await run(modified, "runGuard", true, { visited: false })).toBe(false)
   })
 
   it("uses one body per clause across a middle default and conditional break", async () => {
@@ -226,20 +227,20 @@ describe("imperative contract transfers", () => {
     expect(witness).toMatchObject({ functionName: "route", replayed: true })
     const match = witness?.bindings?.match(/key = "([^"]+)", stop = (true|false), result = (\d+)/)
     expect(match).toBeDefined()
-    expect(run(source, "route", match?.[1], match?.[2] === "true")).toBe(Number(match?.[3]))
+    expect(await run(source, "route", match?.[1], match?.[2] === "true")).toBe(Number(match?.[3]))
   })
 
   it("snapshots the switch value and evaluates only selectors before a match", async () => {
     const good = await verify(ordered, "ordered_switch")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["select"])
-    expect(run(ordered, "select")).toBe(10)
+    expect(await run(ordered, "select")).toBe(10)
 
     const source = ordered.replace("observed += 10", "observed += 11")
     const bad = await verify(source, "ordered_switch_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples[0]).toMatchObject({ functionName: "select", bindings: "result = 11", replayed: true })
-    expect(run(source, "select")).toBe(11)
+    expect(await run(source, "select")).toBe(11)
   })
 
   it("uses strict identity for equal-shaped records in a switch", async () => {
@@ -257,8 +258,8 @@ describe("imperative contract transfers", () => {
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["same"])
     const cell = { visible: true }
-    expect(run(source, "same", cell, cell)).toBe(true)
-    expect(run(source, "same", cell, { visible: true })).toBe(false)
+    expect(await run(source, "same", cell, cell)).toBe(true)
+    expect(await run(source, "same", cell, { visible: true })).toBe(false)
   })
 
   it("preserves the Float64 case comparison for NaN and signed zero", async () => {
@@ -280,8 +281,8 @@ describe("imperative contract transfers", () => {
     const bad = await verify(changed, "switch_float_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples.find((example) => example.replayed)).toMatchObject({ functionName: "classifies", replayed: true })
-    expect(run(source, "classifies", NaN)).toBe(false)
-    expect(run(changed, "classifies", -0)).toBe(false)
+    expect(await run(source, "classifies", NaN)).toBe(false)
+    expect(await run(changed, "classifies", -0)).toBe(false)
   })
 
   it("keeps an unsupported statement out of the proved set alongside a proved sibling", async () => {
@@ -317,8 +318,8 @@ describe("imperative contract transfers", () => {
         return value
       }
     `
-    expect(run(source, "finish", true)).toBe(true)
-    expect(run(source, "finish", false)).toBe(false)
+    expect(await run(source, "finish", true)).toBe(true)
+    expect(await run(source, "finish", false)).toBe(false)
     const good = await verify(source, "finally_transfer")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["finish"])
@@ -326,7 +327,7 @@ describe("imperative contract transfers", () => {
     const bad = await verify(modified, "finally_transfer_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples[0]).toMatchObject({ functionName: "finish", bindings: "skip = true, result = false", replayed: true })
-    expect(run(modified, "finish", true)).toBe(false)
+    expect(await run(modified, "finish", true)).toBe(false)
   })
 
   it("compares each call result with the value captured before selector effects", async () => {
@@ -346,8 +347,8 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "selector_calls")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["select"])
-    expect(run(source, "select", { flag: false })).toBe(true)
-    expect(run(source, "select", { flag: true })).toBe(true)
+    expect(await run(source, "select", { flag: false })).toBe(true)
+    expect(await run(source, "select", { flag: true })).toBe(true)
   })
 
   it("shares a lexical binding only after the declaring case has run", async () => {
@@ -363,20 +364,20 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "case_binding")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["readRoute"])
-    expect(run(source, "readRoute", "init")).toBe(true)
-    expect(run(source, "readRoute", "skip")).toBe(false)
+    expect(await run(source, "readRoute", "init")).toBe(true)
+    expect(await run(source, "readRoute", "skip")).toBe(false)
 
     const unguarded = source.replace('choice === "init" && saved', 'typeof saved === "boolean"')
     const bad = await verify(unguarded, "case_binding_before_init")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "readRoute", bindings: 'choice = "skip"', replayed: true }))
-    expect(() => run(unguarded, "readRoute", "skip")).toThrow(ReferenceError)
+    await expect(run(unguarded, "readRoute", "skip")).rejects.toThrow(ReferenceError)
 
     const nullish = source.replace('choice === "init" && saved', "saved !== null")
     const nullishResult = await verify(nullish, "case_binding_nullish_before_init")
     expect(nullishResult.status).toBe("sat")
     expect(nullishResult.counterexamples).toContainEqual(expect.objectContaining({ functionName: "readRoute", bindings: 'choice = "skip"', replayed: true }))
-    expect(() => run(nullish, "readRoute", "skip")).toThrow(ReferenceError)
+    await expect(run(nullish, "readRoute", "skip")).rejects.toThrow(ReferenceError)
   })
 
   it("keeps the discriminant outside the switch lexical scope and selectors inside it", async () => {
@@ -396,12 +397,12 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "case_binding_scope")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["dispatch"])
-    expect(run(source, "dispatch", "start")).toBe(true)
+    expect(await run(source, "dispatch", "start")).toBe(true)
     const modified = source.replace('requires mode === "start"', 'requires mode === "next"')
     const bad = await verify(modified, "case_binding_scope_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "dispatch", bindings: 'mode = "next"', replayed: true }))
-    expect(() => run(modified, "dispatch", "next")).toThrow(ReferenceError)
+    await expect(run(modified, "dispatch", "next")).rejects.toThrow(ReferenceError)
   })
 
   it("does not redirect a shadowed assignment to a shared slot", async () => {
@@ -425,7 +426,7 @@ describe("imperative contract transfers", () => {
     expect(result.findings).toContainEqual(
       expect.objectContaining({ functionName: "shadow", severity: "inconclusive", message: expect.stringContaining("shadows the switch local") })
     )
-    expect(() => run(source, "shadow", "init")).toThrow(ReferenceError)
+    await expect(run(source, "shadow", "init")).rejects.toThrow(ReferenceError)
   })
 
   it("resumes a labeled array iterator and leaves it without doing another step on break", async () => {
@@ -448,7 +449,7 @@ describe("imperative contract transfers", () => {
     const good = await verify(source, "iterator_transfers")
     expect(good.status).toBe("verified")
     expect(good.verifiedFunctions).toEqual(["traverse"])
-    expect(run(source, "traverse", [true, false])).toBe(true)
+    expect(await run(source, "traverse", [true, false])).toBe(true)
   })
 
   it("does not report a proof when Bayleaf is unavailable or interrupted", async () => {
@@ -472,9 +473,9 @@ describe("imperative contract transfers", () => {
     expect(interrupted.receipt).toBeUndefined()
   })
 
-  it("does not use a failed binding check as a source feasibility witness", () => {
+  it("does not use a failed binding check as a source feasibility witness", async () => {
     const source = "function entered(): boolean { return true }"
-    const mod = lowerTsModule(ts, ts.createSourceFile("requires_binding.ts", source, ts.ScriptTarget.ESNext, true))
+    const mod = await lowerTsModule(ts, await parseSource("requires_binding.ts", source))
     const fn = mod.sourceFunctions!.get("entered")!
     const checked = (value: boolean): IrExpr => ({
       kind: "let",
@@ -483,11 +484,11 @@ describe("imperative contract transfers", () => {
       checks: [{ kind: "bool", value }],
       body: { kind: "var", name: "checked" },
     })
-    const witness = (value: boolean) => {
+    const witness = async (value: boolean) => {
       const variant = { ...fn, requires: [checked(value)] }
-      return sourceWitness({ ...mod, sourceFunctions: new Map([[fn.dafnyName, variant]]) }, variant)
+      return await sourceWitness({ ...mod, sourceFunctions: new Map([[fn.dafnyName, variant]]) }, variant)
     }
-    expect(witness(true)).toEqual([])
-    expect(witness(false)).toBeUndefined()
+    expect(await witness(true)).toEqual([])
+    expect(await witness(false)).toBeUndefined()
   })
 })

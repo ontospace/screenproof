@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { vueFrameworkPlugin } from "../src/frameworks/vue/plugin"
 
 const rule = "vue/reactive-destructure-loss"
-const run = (body: string) =>
+const run = async (body: string) =>
   vueFrameworkPlugin.verify({
     allProjectPaths: ["panel.ts"],
     codeFiles: [{ path: "panel.ts", code: 'import { reactive, computed, watchEffect, toRefs } from "vue";const state=reactive({start:0,end:1})\n' + body }],

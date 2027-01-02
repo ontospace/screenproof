@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../../lang/ts/async"
 import type { EngineReceipt, ProofLevel, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { lineOf, loadTypeScript, unwrapExpr, type SharedAstCache, type TsExpression, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -71,18 +72,18 @@ const PAYLOAD_TOTAL = /^(?:total|amount|price|totalCents|amountCents|checkoutTot
 const KEY_NAME = /^(?:x-)?idempotency(?:-?key)?$/i
 
 type Expr = TsExpression
-type Property = import("typescript").PropertyAssignment | import("typescript").ShorthandPropertyAssignment
-type Call = import("typescript").CallExpression
+type Property = import("../../../lang/ts").PropertyAssignment | import("../../../lang/ts").ShorthandPropertyAssignment
+type Call = import("../../../lang/ts").CallExpression
 type Scope = ReturnType<typeof owningFunction>
 
-const objectFields = (prog: DataflowProgram, expr: Expr): Map<string, Property> | undefined => {
+const objectFields = async (prog: DataflowProgram, expr: Expr): Promise<Map<string, Property> | undefined> => {
   const { ts } = prog
   const props = new Map<string, Property>()
-  const object = resolveConst(prog, expr)
+  const object = await resolveConst(prog, expr)
   if (!ts.isObjectLiteralExpression(object)) return undefined
   for (const p of object.properties) {
     if (ts.isSpreadAssignment(p)) {
-      const nested = objectFields(prog, p.expression)
+      const nested = await objectFields(prog, p.expression)
       if (!nested) return undefined
       for (const [key, value] of nested) props.set(key, value)
       continue
@@ -94,18 +95,18 @@ const objectFields = (prog: DataflowProgram, expr: Expr): Map<string, Property> 
 }
 const propValue = (prog: DataflowProgram, property: Property): Expr => (prog.ts.isPropertyAssignment(property) ? property.initializer : property.name)
 
-const constDecl = (prog: DataflowProgram, expr: import("typescript").Identifier) => {
+const constDecl = async (prog: DataflowProgram, expr: import("../../../lang/ts").Identifier) => {
   const { ts } = prog
   const parent = expr.parent
-  const sym = parent && ts.isShorthandPropertyAssignment(parent) ? prog.checker.getShorthandAssignmentValueSymbol(parent) : prog.symbolOf(expr)
+  const sym = parent && ts.isShorthandPropertyAssignment(parent) ? await prog.checker.getShorthandAssignmentValueSymbol(parent) : await prog.symbolOf(expr)
   const dec = sym?.valueDeclaration
   return dec && ts.isVariableDeclaration(dec) && dec.initializer && dec.getEnd() <= expr.getStart() && (dec.parent.flags & ts.NodeFlags.Const) !== 0 ? dec : undefined
 }
-const resolveConst = (prog: DataflowProgram, raw: Expr, depth = 0): Expr => {
+const resolveConst = async (prog: DataflowProgram, raw: Expr, depth = 0): Promise<Expr> => {
   const expr = unwrapExpr(prog.ts, raw)
   if (depth >= 32 || !prog.ts.isIdentifier(expr)) return expr
-  const dec = constDecl(prog, expr)
-  return dec?.initializer ? resolveConst(prog, dec.initializer, depth + 1) : expr
+  const dec = await constDecl(prog, expr)
+  return dec?.initializer ? await resolveConst(prog, dec.initializer, depth + 1) : expr
 }
 
 const ancestorScope = (prog: DataflowProgram, node: Scope, target: Scope): boolean => {
@@ -113,21 +114,21 @@ const ancestorScope = (prog: DataflowProgram, node: Scope, target: Scope): boole
   return node === undefined && target === undefined
 }
 
-const stableKey = (prog: DataflowProgram, raw: Expr, sender: Scope): "fresh" | "caller" | "module" | "unknown" => {
+const stableKey = async (prog: DataflowProgram, raw: Expr, sender: Scope): Promise<"fresh" | "caller" | "module" | "unknown"> => {
   const { ts } = prog
-  const expr = resolveConst(prog, raw)
+  const expr = await resolveConst(prog, raw)
   if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return "module"
   if (ts.isIdentifier(expr)) {
-    const dec = prog.symbolOf(expr)?.valueDeclaration
+    const dec = (await prog.symbolOf(expr))?.valueDeclaration
     return dec && ts.isParameter(dec) ? "caller" : "unknown"
   }
   if (!ts.isCallExpression(expr)) return "unknown"
-  const callee = resolveConst(prog, expr.expression)
+  const callee = await resolveConst(prog, expr.expression)
   const cryptoMethod =
-    ts.isPropertyAccessExpression(callee) && callee.name.text === "randomUUID" && ts.isIdentifier(callee.expression) && knownGlobal(prog, callee.expression, "crypto")
+    ts.isPropertyAccessExpression(callee) && callee.name.text === "randomUUID" && ts.isIdentifier(callee.expression) && (await knownGlobal(prog, callee.expression, "crypto"))
   const imported =
     ts.isIdentifier(callee) &&
-    (prog.symbolOf(callee)?.declarations ?? []).some(
+    ((await prog.symbolOf(callee))?.declarations ?? []).some(
       (decl) =>
         ts.isImportSpecifier(decl) &&
         ts.isImportDeclaration(decl.parent.parent.parent) &&
@@ -144,7 +145,7 @@ const stableKey = (prog: DataflowProgram, raw: Expr, sender: Scope): "fresh" | "
 
 const straightline = (prog: DataflowProgram, point: TsNode, scope: Scope): boolean => {
   const { ts } = prog
-  const plain = (s: import("typescript").Statement): boolean =>
+  const plain = (s: import("../../../lang/ts").Statement): boolean =>
     ts.isVariableStatement(s) ||
     ts.isExpressionStatement(s) ||
     ts.isFunctionDeclaration(s) ||
@@ -164,37 +165,37 @@ const straightline = (prog: DataflowProgram, point: TsNode, scope: Scope): boole
       ts.isDoStatement(parent)
     )
       return false
-    if (ts.isBlock(parent) && !parent.statements.slice(0, parent.statements.indexOf(node as import("typescript").Statement)).every(plain)) return false
+    if (ts.isBlock(parent) && !parent.statements.slice(0, parent.statements.indexOf(node as import("../../../lang/ts").Statement)).every(plain)) return false
   }
   return true
 }
 
-const fetchOptions = (prog: DataflowProgram, call: Call): Map<string, Property> | undefined => {
-  const endpoint = call.arguments[0] && resolveConst(prog, call.arguments[0])
-  const callee = resolveConst(prog, call.expression)
+const fetchOptions = async (prog: DataflowProgram, call: Call): Promise<Map<string, Property> | undefined> => {
+  const endpoint = call.arguments[0] && (await resolveConst(prog, call.arguments[0]))
+  const callee = await resolveConst(prog, call.expression)
   return endpoint &&
     prog.ts.isStringLiteral(endpoint) &&
     CHECKOUT_ENDPOINT.test(endpoint.text) &&
     prog.ts.isIdentifier(callee) &&
-    knownGlobal(prog, callee, "fetch") &&
+    (await knownGlobal(prog, callee, "fetch")) &&
     call.arguments[1]
-    ? objectFields(prog, call.arguments[1])
+    ? await objectFields(prog, call.arguments[1])
     : undefined
 }
 
-const payloadFields = (prog: DataflowProgram, body: Property): Map<string, Property> | undefined => {
-  const expr = resolveConst(prog, propValue(prog, body))
+const payloadFields = async (prog: DataflowProgram, body: Property): Promise<Map<string, Property> | undefined> => {
+  const expr = await resolveConst(prog, propValue(prog, body))
   const { ts } = prog
   if (
     !ts.isCallExpression(expr) ||
     !ts.isPropertyAccessExpression(expr.expression) ||
     expr.expression.name.text !== "stringify" ||
     !ts.isIdentifier(expr.expression.expression) ||
-    !knownGlobal(prog, expr.expression.expression, "JSON") ||
+    !(await knownGlobal(prog, expr.expression.expression, "JSON")) ||
     expr.arguments.length !== 1
   )
     return undefined
-  return objectFields(prog, expr.arguments[0]!)
+  return await objectFields(prog, expr.arguments[0]!)
 }
 
 /** Verify pricing, posted totals, merge commutativity, and undo on values lowered from TypeScript. */
@@ -222,18 +223,18 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     for (const code of CODES) problem(code, 1, "TypeScript source parser is unavailable.")
     return report()
   }
-  const program = createDataflowProgram(ts, [{ path: fileName, code: input.source }])
+  const program = await createDataflowProgram(ts, [{ path: fileName, code: input.source }])
   const sf = program.getSourceFile(fileName)
   if (!sf) return report()
   const functions: { name: string; fn: FinancialFunction }[] = []
   const displays: Expr[] = []
   const calls: Call[] = []
-  const visit = (node: TsNode): void => {
+  const visit = async (node: TsNode): Promise<void> => {
     if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name)) functions.push({ name: node.name.text, fn: node })
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       if (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) functions.push({ name: node.name.text, fn: node.initializer })
       else if (PRICE_VAR.test(node.name.text) && (MONEY_CONTEXT.test(node.name.text) || MONEY_CONTEXT.test(owningFunction(program, node)?.getText(sf) ?? ""))) {
-        const rounding = checkRoundingWitness(program, node.initializer)
+        const rounding = await checkRoundingWitness(program, node.initializer)
         if (rounding.applicable) {
           const line = lineOf(sf, node)
           if (!straightline(program, node, owningFunction(program, node))) {
@@ -256,9 +257,9 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     }
     if (ts.isJsxExpression(node) && node.expression && ts.isJsxElement(node.parent)) displays.push(node.expression)
     if (ts.isCallExpression(node)) calls.push(node)
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(sf)
+  await visit(sf)
   const solve = async (
     code: FinancialBmcFindingCode,
     node: TsNode,
@@ -316,17 +317,17 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
       (!ts.isBlock(fn.body) || !fn.body.statements.some((stmt) => ts.isReturnStatement(stmt) && stmt.expression && ts.isJsxElement(unwrapExpr(ts, stmt.expression))))
     ) {
       const model = createFinancialModel(program)
-      const args = model.params(fn)
-      const v = args && model.fnValue(fn, args)
+      const args = await model.params(fn)
+      const v = args && (await model.fnValue(fn, args))
       if (v && v.sort !== "number" && v.sort !== "bigint") continue
       const bad = v?.sort === "number" ? `(fp.lt ${v.term} ${ZERO})` : v?.sort === "bigint" ? `(< ${v.term} 0)` : undefined
       await solve("financial-negative-total", fn, name, `Pricing function '${name}' can return a negative amount.`, model, bad, true)
     }
     if (/merge/i.test(name) && fn.parameters.length === 2) {
       const model = createFinancialModel(program)
-      const args = model.params(fn)
-      const ab = args && model.fnValue(fn, args)
-      const ba = args && model.fnValue(fn, [...args].reverse())
+      const args = await model.params(fn)
+      const ab = args && (await model.fnValue(fn, args))
+      const ba = args && (await model.fnValue(fn, [...args].reverse()))
       const equals = ab && ba ? dataEquals(ab, ba) : undefined
       await solve(
         "crdt-merge-non-commutative",
@@ -343,9 +344,9 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
   const undo = functions.find(({ name }) => /^(?:undo|undoAction)$/.test(name))
   if (doAction && undo) {
     const model = createFinancialModel(program)
-    const args = model.params(doAction.fn)
-    const applied = args && model.fnValue(doAction.fn, args)
-    const reversed = args && applied && model.fnValue(undo.fn, [applied, ...args.slice(1, undo.fn.parameters.length)])
+    const args = await model.params(doAction.fn)
+    const applied = args && (await model.fnValue(doAction.fn, args))
+    const reversed = args && applied && (await model.fnValue(undo.fn, [applied, ...args.slice(1, undo.fn.parameters.length)]))
     const equal = reversed && args?.[0] ? dataEquals(reversed, args[0]) : undefined
     await solve(
       "reducer-lossy-undo",
@@ -358,14 +359,14 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     )
   }
   for (const call of calls) {
-    const options = fetchOptions(program, call)
+    const options = await fetchOptions(program, call)
     if (!options) continue
     const sender = owningFunction(program, call)
     const headers = options.get("headers")
-    const entries = headers && objectFields(program, propValue(program, headers))
+    const entries = headers && (await objectFields(program, propValue(program, headers)))
     const key = entries && [...entries].find(([name]) => KEY_NAME.test(name))
     if (key) {
-      const stability = stableKey(program, propValue(program, key[1]), sender)
+      const stability = await stableKey(program, propValue(program, key[1]), sender)
       const line = lineOf(sf, key[1])
       if (stability === "caller")
         problem("checkout-non-stable-idempotency-key", line, "The caller supplies the transmitted idempotency key; reuse across retries is outside this source model.")
@@ -387,14 +388,14 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
       }
     }
     const body = options.get("body")
-    const payload = body && payloadFields(program, body)
+    const payload = body && (await payloadFields(program, body))
     for (const [name, property] of payload ?? []) {
       if (!PAYLOAD_TOTAL.test(name)) continue
       for (const display of displays) {
         if (!ancestorScope(program, sender, owningFunction(program, display))) continue
         const model = createFinancialModel(program)
-        const ui = model.lower(display)
-        const dto = ts.isShorthandPropertyAssignment(property) ? model.shorthand(property, new Map()) : model.lower(property.initializer)
+        const ui = await model.lower(display)
+        const dto = ts.isShorthandPropertyAssignment(property) ? await model.shorthand(property, new Map()) : await model.lower(property.initializer)
         if (ui?.sort !== "number" || dto?.sort !== "number") continue
         const uiArgs = new Set(ui.term.match(/input_[\w]+/g))
         const dtoArgs = new Set(dto.term.match(/input_[\w]+/g))

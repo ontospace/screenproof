@@ -1,9 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { lowerTsModule } from "../src/verify/ts-dafny/lower-stmt"
 
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "sequences.ts", resolveImports: false, timeoutMs: 15000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "sequences.ts", resolveImports: false, timeoutMs: 15000 })
 const constant = 'const first = "up"; const directions = [first,"down"] as const;'
 
 describe("closed sequence frames", () => {
@@ -39,12 +40,12 @@ describe("closed sequence frames", () => {
   it("does not treat aliases, mutation, exports or dynamic method calls as read-only frames", async () => {
     const ts = await loadTypeScript()
     if (!ts) throw new Error("TypeScript is required to check binding frames")
-    const arrays = (src: string) => {
-      const sf = ts.createSourceFile("frames.ts", src + "\nexport {}", ts.ScriptTarget.ESNext, true)
-      return lowerTsModule(ts, sf).consts.filter((c) => c.type.kind === "seq")
+    const arrays = async (src: string) => {
+      const sf = await parseSource("frames.ts", src + "\nexport {}")
+      return (await lowerTsModule(ts, sf)).consts.filter((c) => c.type.kind === "seq")
     }
     const base = 'const items=["a","b"];'
-    expect(arrays(base + 'function f(items:string[]){items[0]="x"}')).toHaveLength(1)
+    expect(await arrays(base + 'function f(items:string[]){items[0]="x"}')).toHaveLength(1)
     for (const use of [
       'items[1]="c"',
       "items.length=0",
@@ -60,9 +61,9 @@ describe("closed sequence frames", () => {
       'eval("items.reverse()")',
       'for(items[1] of ["z"]){}',
     ])
-      expect(arrays(base + use), use).toHaveLength(0)
-    expect(arrays("export " + base)).toHaveLength(0)
-    expect(arrays("const list=[1,,3]")).toHaveLength(0)
+      expect(await arrays(base + use), use).toHaveLength(0)
+    expect(await arrays("export " + base)).toHaveLength(0)
+    expect(await arrays("const list=[1,,3]")).toHaveLength(0)
   }, 20000)
 })
 

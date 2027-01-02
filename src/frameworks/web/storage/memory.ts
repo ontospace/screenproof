@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { RACE, TRANSFER, Opaque, seq, siteOf, type Projection } from "./model"
 import {
   Block,
@@ -80,7 +80,7 @@ export class Memory {
     return event
   }
 
-  *construct(name: string, args: readonly Value[], node: Node): Run<Value | Unhandled> {
+  async *construct(name: string, args: readonly Value[], node: Node): Run<Value | Unhandled> {
     if (!constructors.has(name)) return unhandled
     const first = args[0] ?? undef
     if (name === "ArrayBuffer" || name === "SharedArrayBuffer") {
@@ -126,7 +126,7 @@ export class Memory {
     return view
   }
 
-  *get(target: Value, key: string, node: Node): Run<Value | Unhandled> {
+  async *get(target: Value, key: string, node: Node): Run<Value | Unhandled> {
     if (target instanceof BufferValue) {
       if (key === "byteLength") return scalar(target.detached ? 0 : target.block.size)
       if (key === "detached" && !target.block.shared) return scalar(target.detached)
@@ -159,7 +159,7 @@ export class Memory {
     return unhandled
   }
 
-  *set(target: Value, key: string, value: Value, node: Node): Run<boolean> {
+  async *set(target: Value, key: string, value: Value, node: Node): Run<boolean> {
     if (target instanceof CanvasValue && (key === "width" || key === "height")) {
       this.transfer.use(target, "OffscreenCanvas." + key + " assignment", node)
       if (target.detached) throw detachedError(true)
@@ -178,7 +178,7 @@ export class Memory {
     return true
   }
 
-  *call(target: Builtin, receiver: Value, args: readonly Value[], node: Node): Run<Value | Unhandled> {
+  async *call(target: Builtin, receiver: Value, args: readonly Value[], node: Node): Run<Value | Unhandled> {
     const name = target.name
     const first = args[0] ?? undef
     if (name === "ArrayBuffer.isView") return scalar(first instanceof View)
@@ -263,7 +263,7 @@ export class Memory {
     return owner
   }
 
-  private *dataView(view: View, method: string, args: readonly Value[], node: Node): Run {
+  private async *dataView(view: View, method: string, args: readonly Value[], node: Node): Run {
     const offset = nativeSize(args[0] ?? undef, node)
     const size = dataViewMethods.get(method)!
     if (offset + size > view.length) throw new ScriptThrow(undefined, "RangeError", "DataView access exceeds the view.")

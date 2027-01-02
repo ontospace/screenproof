@@ -188,7 +188,7 @@ const decide = async (ctx: SourceBatch, row: Projection, issues: Incomplete[], i
 export const runDom = async (ctx: SourceBatch): Promise<void> => {
   const enabled = new Set(domRules.filter((entry) => ctx.opts.enabledRuleIds.has(entry.id)).map((entry) => entry.id as DomRule))
   if (enabled.size === 0) return
-  const model = lowerProject(ctx)
+  const model = await lowerProject(ctx)
   const allCss = [...model.sources.values()]
   const rows = new Map<string, { row: Projection; allowClaim: boolean }>()
   const html = [...new Set(model.plans.map((plan) => plan.path))].flatMap((path) => (/\.html?$/i.test(path) ? [[path, ctx.opts.project.readFile(path)]] : []))
@@ -208,7 +208,7 @@ export const runDom = async (ctx: SourceBatch): Promise<void> => {
     if (!selectedByDependency) continue
     if (ctx.opts.skipProve && active.delete(WAIT)) incomplete.push({ file: plan.path, line: 1, rule: WAIT, reason: "Timed DOM verification was disabled." })
     if (active.size === 0) continue
-    const result = exploreDom(ctx, model, plan, active, allCss)
+    const result = await exploreDom(ctx, model, plan, active, allCss)
     incomplete.push(...result.issues)
     waits.push(...result.timed)
     const incompleteRules = new Set(result.issues.map((item) => item.rule))

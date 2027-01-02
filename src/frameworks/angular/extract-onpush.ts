@@ -10,13 +10,13 @@ interface MutationHit {
 
 export interface OnPushAstHelpers {
   readonly walk: (ts: TsModule, node: TsNode, visit: (n: TsNode) => void) => void
-  readonly collectCalls: (ts: TsModule, root: TsNode) => readonly import("typescript").CallExpression[]
-  readonly getCalleeName: (ts: TsModule, call: import("typescript").CallExpression) => string | undefined
-  readonly getReceiverExpr: (ts: TsModule, call: import("typescript").CallExpression) => TsExpression | undefined
+  readonly collectCalls: (ts: TsModule, root: TsNode) => readonly import("../../lang/ts").CallExpression[]
+  readonly getCalleeName: (ts: TsModule, call: import("../../lang/ts").CallExpression) => string | undefined
+  readonly getReceiverExpr: (ts: TsModule, call: import("../../lang/ts").CallExpression) => TsExpression | undefined
   readonly rootIdentName: (ts: TsModule, expr: TsExpression) => string | undefined
-  readonly isEqualsAssign: (ts: TsModule, node: TsNode) => node is import("typescript").BinaryExpression
-  readonly classNameOf: (cls: import("typescript").ClassDeclaration) => string
-  readonly isOnPushComponent: (ts: TsModule, cls: import("typescript").ClassDeclaration) => boolean
+  readonly isEqualsAssign: (ts: TsModule, node: TsNode) => node is import("../../lang/ts").BinaryExpression
+  readonly classNameOf: (cls: import("../../lang/ts").ClassDeclaration) => string
+  readonly isOnPushComponent: (ts: TsModule, cls: import("../../lang/ts").ClassDeclaration) => boolean
 }
 
 export interface OnPushObligationItem {
@@ -38,11 +38,11 @@ const MUTATE_IN_UPDATE_RE = /\.update\s*\(\s*(?:\([^)]*\)|\w+)\s*=>\s*\{[^}]*\.(
 
 const isReactiveFieldText = (txt: string): boolean => txt.includes("@Input") || /\b(?:input|signal)\s*[<(.]/.test(txt)
 
-const collectOnPushFields = (ts: TsModule, cls: import("typescript").ClassDeclaration): ReadonlySet<string> => {
+const collectOnPushFields = (ts: TsModule, cls: import("../../lang/ts").ClassDeclaration): ReadonlySet<string> => {
   const names = cls.members
-    .filter((m): m is import("typescript").PropertyDeclaration => ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name))
+    .filter((m): m is import("../../lang/ts").PropertyDeclaration => ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name))
     .filter((m) => isReactiveFieldText(m.getText()))
-    .map((m) => (m.name as import("typescript").Identifier).text)
+    .map((m) => (m.name as import("../../lang/ts").Identifier).text)
   return new Set(names)
 }
 
@@ -52,21 +52,21 @@ const targetFromMutationExpr = (ts: TsModule, expr: TsExpression, fields: Readon
   return name !== undefined && fields.has(name) ? name : undefined
 }
 
-const isArrayMutatorCall = (ts: TsModule, call: import("typescript").CallExpression, helpers: OnPushAstHelpers): boolean =>
+const isArrayMutatorCall = (ts: TsModule, call: import("../../lang/ts").CallExpression, helpers: OnPushAstHelpers): boolean =>
   ARRAY_MUTATORS.has(helpers.getCalleeName(ts, call) ?? "")
 
-const receiverTarget = (ts: TsModule, call: import("typescript").CallExpression, fields: ReadonlySet<string>, helpers: OnPushAstHelpers): string | undefined => {
+const receiverTarget = (ts: TsModule, call: import("../../lang/ts").CallExpression, fields: ReadonlySet<string>, helpers: OnPushAstHelpers): string | undefined => {
   const recv = helpers.getReceiverExpr(ts, call)
   return recv !== undefined ? targetFromMutationExpr(ts, recv, fields, helpers) : undefined
 }
 
-const mutTarget = (ts: TsModule, call: import("typescript").CallExpression, fields: ReadonlySet<string>, fallback: boolean, helpers: OnPushAstHelpers): string | undefined =>
+const mutTarget = (ts: TsModule, call: import("../../lang/ts").CallExpression, fields: ReadonlySet<string>, fallback: boolean, helpers: OnPushAstHelpers): string | undefined =>
   receiverTarget(ts, call, fields, helpers) ?? (fallback ? ([...fields][0] ?? "signal") : undefined)
 
 const toMutatingArrayHit = (
   ts: TsModule,
   sf: TsSourceFile,
-  call: import("typescript").CallExpression,
+  call: import("../../lang/ts").CallExpression,
   fields: ReadonlySet<string>,
   fb: boolean,
   helpers: OnPushAstHelpers
@@ -113,7 +113,7 @@ const replacesReference = (methodText: string, field: string): boolean =>
 const toOnPushObligation = (
   ts: TsModule,
   sf: TsSourceFile,
-  member: import("typescript").ClassElement,
+  member: import("../../lang/ts").ClassElement,
   file: string,
   symbol: string,
   fields: ReadonlySet<string>,
@@ -156,7 +156,7 @@ const toOnPushObligation = (
 export const extractOnPushObligationsWithHelpers = (
   ts: TsModule,
   sf: TsSourceFile,
-  cls: import("typescript").ClassDeclaration,
+  cls: import("../../lang/ts").ClassDeclaration,
   file: string,
   helpers: OnPushAstHelpers
 ): readonly OnPushObligationItem[] => {

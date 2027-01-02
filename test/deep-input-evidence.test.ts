@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { runDeepAudit } from "../src/verify/deep-audit"
 import { resolveLocalTsImport } from "../src/verify/ast-utils"
 
-const audit = (files: Record<string, string>, suite: string, entry: string) =>
+const audit = async (files: Record<string, string>, suite: string, entry: string) =>
   runDeepAudit({
     project: { rootDir: ".", files: [entry], readFile: (rel) => files[rel] },
     allProjectPaths: Object.keys(files),

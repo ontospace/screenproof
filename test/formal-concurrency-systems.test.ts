@@ -286,7 +286,7 @@ describe("formal engines: compositor layer budgets and scroll dispatch", () => {
     expect(report.ok).toBe(false)
     expect(report.smtQuery).toContain("(set-logic QF_LIA)")
     expect(report.receipts).toHaveLength(1)
-    expect(verifyEngineReceipt(report.receipts[0], "screenproof/compositor-layer-budget", ["smt"]).ok).toBe(true)
+    expect(verifyEngineReceipt(report.receipts[0], "deep/jank/gpu-layer-explosion", ["smt"]).ok).toBe(true)
     expect(report.receipts[0]?.status).toBe("sat")
     const f = report.findings.find((x) => x.code === "gpu-layer-explosion")
     expect(f?.level).toBe("smt-proved")

@@ -71,16 +71,16 @@ const roundTrip = async ({ rule, source, expected, detect, evidence, opts }: Rou
   expect(before).toHaveLength(1)
   expect({ ...before[0] }).toMatchObject(evidence)
   const options = { baseDir: f.root, sources: new Map([[file, source]]), ...opts }
-  const preview = applyAutofixes(before, { ...options, dryRun: true })
+  const preview = await applyAutofixes(before, { ...options, dryRun: true })
   expect(preview.appliedCount).toBeGreaterThan(0)
   expect(preview.fixedFiles).toEqual([file])
   expect(f.read()).toBe(source)
-  expect(applyAutofixes(before, options)).toEqual(preview)
+  expect(await applyAutofixes(before, options)).toEqual(preview)
   expect(f.read()).toBe(expected)
   const after = (await detect(f.read())).filter((finding) => finding.code === rule)
   expect(after).toEqual([])
-  expect(applyAutofixes(after, { baseDir: f.root }).appliedCount).toBe(0)
-  expect(applyAutofixes(before, { ...options, sources: undefined }).appliedCount).toBe(0)
+  expect((await applyAutofixes(after, { baseDir: f.root })).appliedCount).toBe(0)
+  expect((await applyAutofixes(before, { ...options, sources: undefined })).appliedCount).toBe(0)
   expect(f.read()).toBe(expected)
 }
 

@@ -38,6 +38,7 @@ jobs:
       - run: bun run --bun tsrs --noEmit -p tsconfig.examples.json
       - run: bun run loc:check
       - run: bun run check:ts-lemmascript
+      - run: bun run check:parsers
       - name: Self-verify Screenproof and prove core/framework kernels
         run: bun run verify
       - run: bun run check:docs

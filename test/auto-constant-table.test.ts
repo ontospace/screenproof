@@ -22,7 +22,7 @@ export function decode(n: number) {
 const path = "src/protocol.ts"
 const location = path + ":15"
 const code = "ts/unreachable-or-assertion-fail"
-const inspect = (input: string) => runAutoProofs([{ path, code: input }], { enabledRuleIds: new Set([code]), explainBranches: new Set([location]) })
+const inspect = async (input: string) => runAutoProofs([{ path, code: input }], { enabledRuleIds: new Set([code]), explainBranches: new Set([location]) })
 const native = (input: string) => {
   const body = new Bun.Transpiler({ loader: "ts" }).transformSync(input.replaceAll("export ", ""))
   return Function(body + "\nreturn {decode, clear: typeof clear === 'function' ? clear : undefined}")() as { decode: (n: number) => boolean; clear?: () => void }

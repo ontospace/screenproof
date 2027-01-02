@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { resolveCrossModuleUnit, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const verify = (entry: string, files: Record<string, string> = {}) =>
+const verify = async (entry: string, files: Record<string, string> = {}) =>
   verifyTsModuleWithBayleaf(entry, { ts, filePath: "src/main.ts", timeoutMs: 15_000, files: new Map(Object.entries(files)) })
 
 describe("lexical identity in modular proofs", () => {
@@ -66,7 +66,7 @@ describe("lexical identity in modular proofs", () => {
       "lib/5.ts": 'export const id = (x:boolean)=>x;export * from "./public"',
     }
     for (let i = 0; i < 5; i++) files["lib/" + i + ".ts"] = 'export {id} from "./' + (i + 1) + '.js"'
-    const unit = resolveCrossModuleUnit({ ts, entryCode: entry, entryPath: "src/main.ts", files: new Map(Object.entries(files)) })
+    const unit = await resolveCrossModuleUnit({ ts, entryCode: entry, entryPath: "src/main.ts", files: new Map(Object.entries(files)) })
     expect(unit.dependencies).toHaveLength(7)
     expect(unit.unresolvedImports).toEqual([])
     expect((await verify(entry, files)).status).toBe("verified")

@@ -1,4 +1,4 @@
-import type { CallExpression, Node } from "typescript"
+import type { CallExpression, Node } from "../../../lang/ts"
 import { ModelLimit, type Actor, type Observation } from "./model-check"
 import { runtime } from "./runtime"
 import { ApiValue, ObjectValue, objectProperty, runtimeHeap, UNMODELED, type Value } from "./runtime-values"
@@ -12,7 +12,7 @@ const queryPart = (path: string): string => {
   return path.slice(i).split("#")[0] ?? ""
 }
 
-export const historyScenario = function (model: SourceModel, effect: CallExpression) {
+export const historyScenario = async function (model: SourceModel, effect: CallExpression) {
   const heap = runtimeHeap()
   const observations: Observation[] = []
   const dependencies = effect.arguments[1]
@@ -34,11 +34,11 @@ export const historyScenario = function (model: SourceModel, effect: CallExpress
   const bindingNames = new Set<string>()
   for (const call of model.calls) {
     const decl = call.parent
-    if (model.api(call.expression) === "router.useSearchParams" && model.ts.isVariableDeclaration(decl)) {
-      if (model.ts.isIdentifier(decl.name)) bindingNames.add(model.key(decl.name))
+    if ((await model.api(call.expression)) === "router.useSearchParams" && model.ts.isVariableDeclaration(decl)) {
+      if (model.ts.isIdentifier(decl.name)) bindingNames.add(await model.key(decl.name))
       else if (model.ts.isArrayBindingPattern(decl.name)) {
         const first = decl.name.elements[0]
-        if (first && model.ts.isBindingElement(first) && model.ts.isIdentifier(first.name)) bindingNames.add(model.key(first.name))
+        if (first && model.ts.isBindingElement(first) && model.ts.isIdentifier(first.name!)) bindingNames.add(await model.key(first.name!))
       }
     }
   }
@@ -91,7 +91,7 @@ export const historyScenario = function (model: SourceModel, effect: CallExpress
     {
       name: "Render effect on current URL",
       channel: "tab",
-      *run() {
+      async *run() {
         if (!callback) throw new ModelLimit("The effect callback is absent.")
         if (dependencies) priorDeps = yield* ctx.evaluate(dependencies, ctx.ambientScope(effect))
         yield* ctx.invoke(yield* ctx.evaluate(callback, ctx.ambientScope(effect)), [], effect)
@@ -105,7 +105,7 @@ export const historyScenario = function (model: SourceModel, effect: CallExpress
       name: `Back #${index + 1} navigates to preceding URL`,
       channel: "tab",
       initiallyEnabled: () => initialized && stack.length > 1 && (index === 0 || firstBack),
-      *run() {
+      async *run() {
         stack.pop()
         pageLocation = stack[stack.length - 1]!
         afterBack = true

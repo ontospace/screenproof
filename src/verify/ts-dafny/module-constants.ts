@@ -9,7 +9,7 @@ type Constant = string | boolean | number | bigint
 
 // Evaluate only closed primitive expressions. In particular, apply rounding at
 // *each* JavaScript Number operation, before translating the value to the IR.
-const binary = (ts: TsModule, op: import("typescript").SyntaxKind, a: Constant, b: Constant): Constant | undefined => {
+const binary = (ts: TsModule, op: import("../../lang/ts").SyntaxKind, a: Constant, b: Constant): Constant | undefined => {
   const k = ts.SyntaxKind
   if (op === k.PlusToken && (typeof a === "string" || typeof b === "string")) return String(a) + String(b)
   if (op === k.EqualsEqualsEqualsToken) return a === b
@@ -120,16 +120,16 @@ export const constantIntegerBounds = (constants: readonly IrConst[]): ReadonlyMa
   return bounds
 }
 
-export const lowerConstants = (
+export const lowerConstants = async (
   ts: TsModule,
   sf: TsSourceFile,
-  hint?: (declaration: import("typescript").VariableDeclaration, value: IrType) => IrType | undefined,
-  binding?: (e: TsExpression) => string | undefined,
-  intrinsic?: (e: TsExpression) => IntrinsicRef | undefined
-): IrConst[] => {
+  hint?: (declaration: import("../../lang/ts").VariableDeclaration, value: IrType) => IrType | undefined | Promise<IrType | undefined>,
+  binding?: (e: TsExpression) => string | undefined | Promise<string | undefined>,
+  intrinsic?: (e: TsExpression) => IntrinsicRef | undefined | Promise<IntrinsicRef | undefined>
+): Promise<IrConst[]> => {
   const scope = new Map<string, Constant>()
   const result: IrConst[] = []
-  const sequences = binding && immutableSequences(ts, sf, binding, intrinsic)
+  const sequences = binding && (await immutableSequences(ts, sf, binding, intrinsic))
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
     for (const d of stmt.declarationList.declarations) {
@@ -154,7 +154,7 @@ export const lowerConstants = (
       if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) continue
       scope.set(d.name.text, value)
       const lowered = literal(value)
-      const modeled = hint?.(d, runtimeValueType(lowered.value, lowered.type))
+      const modeled = await hint?.(d, runtimeValueType(lowered.value, lowered.type))
       const type = modeled === undefined || modeled.kind === "literal" ? lowered.type : modeled
       result.push({ name: d.name.text, line: lineOf(sf, d), value: lowered.value, type })
     }

@@ -2,6 +2,8 @@
 import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasPrismaFileCue, type PrismaObligation } from "./extract"
+import type { PrismaSchemaError } from "../../lang/prisma/engine"
+import type { ReceiptFinding } from "../../receipt"
 import { isPrismaSchemaPath, loadPrismaSchemaFromContext, type PrismaSchemaInfo } from "./schema"
 
 const isPrismaCodeInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean =>
@@ -56,42 +58,66 @@ export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
 
 const hasSchemaCue = (ctx: FrameworkVerifyContext): boolean => ctx.allProjectPaths.some((p) => isPrismaSchemaPath(p))
 
-const hasPrismaCue = (ctx: FrameworkVerifyContext): boolean => hasSchemaCue(ctx) || ctx.codeFiles.some((f) => isPrismaCodeInScope(f, ctx.onlyFiles))
+const hasPrismaCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => hasSchemaCue(ctx) || ctx.codeFiles.some((f) => isPrismaCodeInScope(f, ctx.onlyFiles))
 
-const collectPrismaObligations = (
+const collectPrismaObligations = async (
   ctx: FrameworkVerifyContext,
-  ts: typeof import("typescript"),
+  ts: typeof import("../../lang/ts"),
   schema: PrismaSchemaInfo | undefined,
   extractCode: typeof import("./extract").extractPrismaObligationsFromCodeFile,
   createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram
-): PrismaObligation[] => {
+): Promise<PrismaObligation[]> => {
   const out: PrismaObligation[] = []
   const inScopeFiles = ctx.codeFiles.filter((file) => isPrismaCodeInScope(file, ctx.onlyFiles))
   if (inScopeFiles.length === 0) return out
-  const prog = createProgram(
+  const prog = await createProgram(
     ts,
     ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
   )
   for (const f of inScopeFiles) {
-    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile, prog))
+    out.push(...(await extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile, prog)))
   }
   return out
 }
 
+/** Rules whose obligations depend on schema facts. Without a valid schema they have no verdict. */
+const SCHEMA_RULE_IDS = ["prisma/tenant-scope-missing", "prisma/find-then-create-race", "prisma/sensitive-field-leak"]
+
+const invalidSchemaFindings = (errors: readonly PrismaSchemaError[], ruleIds: readonly string[]): readonly ReceiptFinding[] =>
+  errors.flatMap(({ path, line, message }) =>
+    ruleIds.map((code) => ({
+      code,
+      severity: "inconclusive" as const,
+      level: "unverified" as const,
+      location: `${path}:${line}`,
+      message: `The Prisma validator rejects this schema: ${message}`,
+    }))
+  )
+
 const verifyPrisma = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const { loadTypeScript } = await import("../../verify/ast-utils")
   const { createVcCache } = await import("../../verify/cache")
+  if (!ctx.codeFiles.some((file) => isPrismaCodeInScope(file, ctx.onlyFiles))) return emptyVerifyOutput()
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyVerifyOutput()
-  const schema = loadPrismaSchemaFromContext(ctx)
+  const load = await loadPrismaSchemaFromContext(ctx)
+  const enabled = (ruleId: string): boolean => ctx.enabledRuleIds?.has(ruleId) ?? true
+  const blocked = load.status === "invalid" ? SCHEMA_RULE_IDS.filter(enabled) : []
+  const schemaFindings = load.status === "invalid" ? invalidSchemaFindings(load.errors, blocked) : []
+  const withSchema = (out: FrameworkVerifyOutput): FrameworkVerifyOutput => ({
+    ...out,
+    findings: [...schemaFindings, ...out.findings],
+    coveredRuleIds: new Set([...blocked, ...out.coveredRuleIds]),
+  })
   const { extractPrismaObligationsFromCodeFile } = await import("./extract")
   const { createDataflowProgram } = await import("../../verify/ts-dataflow")
-  const obligations = collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile, createDataflowProgram).filter(
-    (ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true
+  const schema = load.status === "valid" ? load.schema : undefined
+  const obligations = (await collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile, createDataflowProgram)).filter(
+    (ob) => enabled(ob.ruleId) && !blocked.includes(ob.ruleId)
   )
-  if (obligations.length === 0) return emptyVerifyOutput()
+  if (obligations.length === 0) return withSchema(emptyVerifyOutput())
   if (ctx.skipSmt === true)
-    return {
+    return withSchema({
       findings: obligations.map((ob) => ({
         code: ob.ruleId,
         severity: "inconclusive" as const,
@@ -102,10 +128,10 @@ const verifyPrisma = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
       proved: [],
       coveredRuleIds: new Set(obligations.map((ob) => ob.ruleId)),
       trustBoundary: [],
-    }
+    })
   const { verifyPrismaObligationsWithBayleaf } = await import("./compose")
   const batch = await verifyPrismaObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
-  return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
+  return withSchema({ findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] })
 }
 
 export const prismaFrameworkPlugin: FrameworkPlugin = {

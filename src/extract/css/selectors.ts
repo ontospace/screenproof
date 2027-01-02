@@ -1,16 +1,22 @@
+import { pseudoElementOf, pseudoHost, type PseudoHost } from "./pseudo-elements"
+import type { SelectorComponent } from "lightningcss"
+import { htmlNamespace, parseSelectors, printSelector } from "../../lang/css/selector"
+import { compareSpecificity, maxSpecificity, selectorSpecificity as typedSpecificity, zeroSpecificity, type Specificity } from "../../lang/css/specificity"
 import { within, type DocumentElement } from "./document"
-import { matchesSiblingIndex, parseSiblingIndex, type SiblingIndex } from "./nth-selector"
+import { matchesSiblingIndex, siblingIndex, type SiblingIndex } from "./nth-selector"
 import { andTruth, negateTruth, orTruth, type Truth } from "./media"
-import { cssText, isIdent, isSymbol, matchingEnd, splitCss, tokenizeCss, trimCss, type CssToken } from "./syntax"
+import type { CssSelector } from "./syntax"
 
-export type Specificity = readonly [number, number, number]
-export const compareSpecificity = (a: Specificity, b: Specificity): number => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+export { compareSpecificity, type Specificity }
 
-const zero: Specificity = [0, 0, 0]
-const addSpecificity = (a: Specificity, b: Specificity): Specificity => [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-const maxSpecificity = (items: readonly Specificity[]): Specificity => items.reduce((best, item) => (compareSpecificity(item, best) > 0 ? item : best), zero)
-
-type Atom = { readonly kind: "tag" | "class" | "id" | "attribute" | "attr-value" | "state"; readonly name: string; readonly value?: string; readonly siblingIndex?: SiblingIndex }
+type Atom = {
+  readonly kind: "tag" | "class" | "id" | "attribute" | "attr-value" | "state" | "namespace"
+  readonly name: string
+  readonly value?: string
+  /** The value is lowercase, and the comparison ignores case. */
+  readonly folded?: true
+  readonly siblingIndex?: SiblingIndex
+}
 type Formula =
   | { readonly kind: "atom"; readonly predicate: Atom }
   | { readonly kind: "and" | "or"; readonly terms: readonly Formula[] }
@@ -28,6 +34,8 @@ export interface Selector {
   readonly specificity: Specificity
   readonly compounds: readonly Compound[]
   readonly combinators: readonly ("child" | "descendant" | "adjacent" | "subsequent")[]
+  /** Set when the selector styles a pseudo-element. Tells which elements can have its box. */
+  readonly pseudo?: PseudoHost
 }
 
 interface Assigned {
@@ -41,142 +49,112 @@ export interface Match {
   readonly reason?: string
 }
 
-const atom = (predicate: Atom): Formula => ({ kind: "atom", predicate })
-const opaque = (tokens: readonly CssToken[]): Formula => ({ kind: "opaque", text: cssText(tokens) })
+/** Pseudo-classes that a host model tracks as attributes, by pseudo-class name. */
+export type StateMarkers = ReadonlyMap<string, string>
+const noMarkers: StateMarkers = new Map()
 
-const attributeFormula = (raw: readonly CssToken[]): Formula => {
-  const tokens = raw.filter((token) => token.kind !== "space")
-  const nameToken = tokens[0]
-  if (nameToken?.kind !== "ident") return opaque(raw)
-  const name = nameToken.value.toLowerCase()
-  if (tokens.length === 1) return atom({ kind: "attribute", name })
-  const value = tokens.at(-1)
-  if (value?.kind !== "ident" && value?.kind !== "string") return opaque(raw)
-  if (name === "class" && tokens.length === 4 && isSymbol(tokens[1], "~") && isSymbol(tokens[2], "=") && !/[\t\n\f\r ]/.test(value.value))
-    return atom({ kind: "class", name: value.value })
-  if (tokens.length !== 3 || !isSymbol(tokens[1], "=")) return opaque(raw)
-  if (name === "id") return atom({ kind: "id", name: value.value })
-  // HTML enumerated attributes can have case-insensitive values. Data and ARIA attributes use exact comparisons.
-  if (name.startsWith("data-") || name.startsWith("aria-") || name === "role" || name === "dir")
-    return atom({ kind: "attr-value", name, value: name === "dir" ? value.value.toLowerCase() : value.value })
-  return opaque(raw)
+const atom = (predicate: Atom): Formula => ({ kind: "atom", predicate })
+const opaque = (component: SelectorComponent): Formula => ({ kind: "opaque", text: printSelector([component]) })
+
+const attributeFormula = (component: Extract<SelectorComponent, { readonly type: "attribute" }>): Formula => {
+  const name = component.name.toLowerCase()
+  const { operation } = component
+  if (component.namespace !== undefined && component.namespace !== null) return opaque(component)
+  if (operation === undefined || operation === null) return atom({ kind: "attribute", name })
+  const { caseSensitivity } = operation
+  if (caseSensitivity === "ascii-case-insensitive") return opaque(component)
+  // HTML compares the values of a fixed list of attributes without case, and lightningcss knows that list.
+  const folded = name === "dir" || caseSensitivity === "ascii-case-insensitive-if-in-html-element-in-html-document"
+  const value = folded ? operation.value.toLowerCase() : operation.value
+  if (name === "class" && operation.operator === "includes" && value !== "" && !/[\t\n\f\r ]/.test(value)) return atom({ kind: "class", name: value })
+  if (operation.operator !== "equal") return opaque(component)
+  if (name === "id") return atom({ kind: "id", name: value })
+  return atom({ kind: "attr-value", name, value, ...(folded ? { folded: true as const } : {}) })
 }
 
 const dynamicStates = new Set(["hover", "active", "focus", "focus-visible", "focus-within", "first-child", "last-child", "only-child"])
 
-const parseCompound = (tokens: readonly CssToken[], depth: number): Compound => {
-  let specificity = zero
-  const terms: Formula[] = []
-  let index = 0
-  const typeSelector = tokens[0]
-  if (isSymbol(typeSelector, "*")) index += 1
-  else if (typeSelector?.kind === "ident") {
-    terms.push(atom({ kind: "tag", name: typeSelector.value.toLowerCase() }))
-    specificity = [0, 0, 1]
-    index += 1
+const pseudoClassFormula = (component: Extract<SelectorComponent, { readonly type: "pseudo-class" }>, markers: StateMarkers): Formula => {
+  const name = component.kind === "custom" ? component.name : component.kind
+  const marker = markers.get(name)
+  if (marker !== undefined) return atom({ kind: "attribute", name: marker })
+  if (component.kind === "is" || component.kind === "where" || component.kind === "not") {
+    const options = component.selectors.map((selector) => compounds(selector, markers))
+    if (options.some((option) => option.parts.length !== 1)) return opaque(component)
+    const any: Formula = { kind: "or", terms: options.map((option) => option.parts[0]!.formula) }
+    return component.kind === "not" ? { kind: "not", term: any } : any
   }
-  while (index < tokens.length) {
-    const token = tokens[index]!
-    const next = tokens[index + 1]
-    if (isSymbol(token, ".") || isSymbol(token, "#")) {
-      if (next?.kind !== "ident" || (isSymbol(token, "#") && next.gap === true)) {
-        terms.push(opaque(tokens.slice(index)))
-        break
-      }
-      const isClass = token.value === "."
-      terms.push(atom({ kind: isClass ? "class" : "id", name: next.value }))
-      specificity = addSpecificity(specificity, isClass ? [0, 1, 0] : [1, 0, 0])
-      index += 2
-    } else if (isSymbol(token, "[")) {
-      const end = matchingEnd(tokens, index)
-      if (end < 0) {
-        terms.push(opaque(tokens.slice(index)))
-        break
-      }
-      terms.push(attributeFormula(tokens.slice(index + 1, end)))
-      specificity = addSpecificity(specificity, [0, 1, 0])
-      index = end + 1
-    } else if (isSymbol(token, ":") && next?.kind === "ident") {
-      const name = next.value.toLowerCase()
-      if (tokens[index + 2]?.gap !== true && isSymbol(tokens[index + 2], "(")) {
-        const end = matchingEnd(tokens, index + 2)
-        if (end < 0) {
-          terms.push(opaque(tokens.slice(index)))
-          break
-        }
-        const argument = trimCss(tokens.slice(index + 3, end))
-        if ((name === "is" || name === "not" || name === "where") && depth < 12) {
-          const options = parseSelectorList(tokens.slice(index + 3, end), depth + 1)
-          if (options.every((option) => option.compounds.length === 1)) {
-            const any = { kind: "or" as const, terms: options.map((option) => option.compounds[0]!.formula) }
-            terms.push(name === "not" ? { kind: "not", term: any } : any)
-          } else terms.push(opaque(tokens.slice(index, end + 1)))
-          if (name !== "where") specificity = addSpecificity(specificity, maxSpecificity(options.map((option) => option.specificity)))
-        } else if (name === "nth-child" || name === "nth-of-type") {
-          const siblingIndex = parseSiblingIndex(argument, name === "nth-of-type")
-          terms.push(siblingIndex === undefined ? opaque(tokens.slice(index, end + 1)) : atom({ kind: "state", name, siblingIndex }))
-          specificity = addSpecificity(specificity, [0, 1, 0])
-        } else if (name === "dir" && argument.length === 1 && (isIdent(argument[0], "ltr") || isIdent(argument[0], "rtl"))) {
-          terms.push(atom({ kind: "state", name: `direction:${argument[0]!.value.toLowerCase()}` }))
-          specificity = addSpecificity(specificity, [0, 1, 0])
-        } else {
-          terms.push(opaque(tokens.slice(index, end + 1)))
-          specificity = addSpecificity(specificity, [0, 1, 0])
-        }
-        index = end + 1
-      } else {
-        if (isIdent(next, "root")) terms.push(atom({ kind: "tag", name: "html" }))
-        else if (dynamicStates.has(name)) terms.push(atom({ kind: "state", name }))
-        else terms.push(opaque(tokens.slice(index, index + 2)))
-        specificity = addSpecificity(specificity, [0, 1, 0])
-        index += 2
-      }
-    } else {
-      terms.push(opaque(tokens.slice(index)))
-      break
-    }
+  if (component.kind === "nth-child" || component.kind === "nth-of-type") {
+    const index = "of" in component && component.of ? undefined : siblingIndex(component.a, component.b, component.kind === "nth-of-type")
+    return index === undefined ? opaque(component) : atom({ kind: "state", name, siblingIndex: index })
   }
-  if (tokens.length === 0) terms.push(opaque(tokens))
-  return { formula: { kind: "and", terms }, specificity, canonical: JSON.stringify(terms) }
+  if (component.kind === "dir") return atom({ kind: "state", name: `direction:${component.direction}` })
+  // These stylesheets belong to the document, which has no shadow host in its own tree.
+  if (component.kind === "host") return { kind: "or", terms: [] }
+  if (component.kind === "root") return atom({ kind: "tag", name: "html" })
+  return dynamicStates.has(name) ? atom({ kind: "state", name }) : opaque(component)
 }
 
-const compileSelector = (tokens: readonly CssToken[], depth: number): Selector => {
+const componentFormula = (component: SelectorComponent, markers: StateMarkers): Formula | undefined => {
+  switch (component.type) {
+    case "universal":
+      return undefined
+    case "type":
+      return atom({ kind: "tag", name: component.name.toLowerCase() })
+    case "class":
+    case "id":
+      return atom({ kind: component.type, name: component.name })
+    case "attribute":
+      return attributeFormula(component)
+    case "pseudo-class":
+      return pseudoClassFormula(component, markers)
+    case "namespace":
+      return atom({ kind: "namespace", name: component.kind === "named" ? component.prefix : "" })
+    default:
+      return opaque(component)
+  }
+}
+
+const relations = { child: "child", descendant: "descendant", "next-sibling": "adjacent", "later-sibling": "subsequent" } as const
+
+const compounds = (components: readonly SelectorComponent[], markers: StateMarkers): { readonly parts: readonly Compound[]; readonly combinators: Selector["combinators"] } => {
   const parts: Compound[] = []
   const combinators: Selector["combinators"][number][] = []
-  let start = 0
-  let i = 0
-  while (i < tokens.length) {
-    const token = tokens[i]!
-    if (isSymbol(token, "[") || isSymbol(token, "(")) {
-      const end = matchingEnd(tokens, i)
-      if (end < 0) break
-      i = end + 1
-      continue
-    }
-    if (token.kind !== "space" && ![">", "+", "~"].some((symbol) => isSymbol(token, symbol))) {
-      i += 1
-      continue
-    }
-    parts.push(parseCompound(tokens.slice(start, i), depth))
-    while (tokens[i]?.kind === "space") i += 1
-    const op = tokens[i]
-    if (isSymbol(op, ">") || isSymbol(op, "+") || isSymbol(op, "~")) {
-      combinators.push(isSymbol(op, ">") ? "child" : isSymbol(op, "+") ? "adjacent" : "subsequent")
-      i += 1
-    } else combinators.push("descendant")
-    while (tokens[i]?.kind === "space") i += 1
-    start = i
+  let current: SelectorComponent[] = []
+  const flush = (): void => {
+    const terms = current.flatMap((component) => componentFormula(component, markers) ?? [])
+    if (current.length === 0) terms.push({ kind: "opaque", text: "" })
+    parts.push({ formula: { kind: "and", terms }, specificity: typedSpecificity(current), canonical: JSON.stringify(terms) })
+    current = []
   }
-  parts.push(parseCompound(tokens.slice(start), depth))
-  return { text: cssText(tokens), specificity: parts.reduce((sum, part) => addSpecificity(sum, part.specificity), zero), compounds: parts, combinators }
+  for (const component of components) {
+    const relation = component.type === "combinator" && component.value in relations ? relations[component.value as keyof typeof relations] : undefined
+    if (relation === undefined) current.push(component)
+    else {
+      flush()
+      combinators.push(relation)
+    }
+  }
+  flush()
+  return { parts, combinators }
 }
 
-export const parseSelectorList = (tokens: readonly CssToken[], depth = 0): Selector[] =>
-  splitCss(tokens, (token) => isSymbol(token, ",")).map((branch) => compileSelector(branch, depth))
+export const compileSelector = (selector: CssSelector, markers: StateMarkers = noMarkers, generated = true): Selector => {
+  const { parts, combinators } = compounds(selector.components, markers)
+  const name = pseudoElementOf(selector)
+  return { text: selector.text, specificity: selector.specificity, compounds: parts, combinators, ...(name === undefined ? {} : { pseudo: pseudoHost(name, generated) }) }
+}
 
-export const selectorSpecificity = (selector: string): Specificity => maxSpecificity(parseSelectorList(tokenizeCss(selector)).map((item) => item.specificity))
+/** The typed form of a selector list. Invalid text becomes a selector that no model can match. */
+export const parseCssSelectors = (text: string): readonly CssSelector[] =>
+  parseSelectors(text) ?? [{ text, components: [{ type: "pseudo-class", kind: "custom", name: "invalid-selector" }], specificity: zeroSpecificity }]
 
-const keyOf = ({ kind, name, value, siblingIndex }: Atom): string => JSON.stringify([kind, name, value, siblingIndex])
+/** Parse a selector list outside a stylesheet. Invalid text gives one selector with an unknown match. */
+export const parseSelectorList = (text: string): readonly Selector[] => parseCssSelectors(text).map((selector) => compileSelector(selector))
+
+export const selectorSpecificity = (selector: string): Specificity => maxSpecificity((parseSelectors(selector) ?? []).map((item) => item.specificity))
+
+const keyOf = ({ kind, name, value, folded, siblingIndex }: Atom): string => JSON.stringify([kind, name, value, folded, siblingIndex])
 
 const impliedValue = (facts: ElementFacts, test: Atom): Truth => {
   const exact = facts.get(keyOf(test))
@@ -184,7 +162,7 @@ const impliedValue = (facts: ElementFacts, test: Atom): Truth => {
   for (const { predicate, value } of facts.values()) {
     if (test.kind === "state" && predicate.kind === "state" && test.name.startsWith("direction:") && predicate.name.startsWith("direction:")) return !value
     if (value) {
-      if ((test.kind === "id" || test.kind === "tag") && predicate.kind === test.kind) return false
+      if ((test.kind === "id" || test.kind === "tag" || test.kind === "namespace") && predicate.kind === test.kind) return false
       if (test.kind === "attr-value" && predicate.kind === "attr-value" && test.name === predicate.name) return false
       if (test.kind === "attribute") {
         if (test.name === "id" && predicate.kind === "id") return true
@@ -274,6 +252,15 @@ const knownFormula = (formula: Formula): boolean => {
   return formula.terms.every(knownFormula)
 }
 
+const formulaStates = (formula: Formula): readonly string[] => {
+  if (formula.kind === "atom") return formula.predicate.kind === "state" ? [formula.predicate.name] : []
+  if (formula.kind === "opaque") return ["hover", "active", "focus"].filter((state) => formula.text.includes(`:${state}`))
+  return formula.kind === "not" ? formulaStates(formula.term) : formula.terms.flatMap(formulaStates)
+}
+
+/** Element states that the selector can test in any compound. */
+export const selectorStates = (selector: Selector): readonly string[] => selector.compounds.flatMap((compound) => formulaStates(compound.formula))
+
 export const selectorHasKnownSyntax = (selector: Selector): boolean => selector.compounds.every((part) => knownFormula(part.formula))
 
 const ancestryFeasibility = new WeakMap<Selector, { readonly value: Truth }>()
@@ -330,7 +317,7 @@ export const mayMatchType = (selector: Selector, name: string): boolean => {
   return selectorAncestryFeasible(selector) !== false && evaluate(selector.compounds.at(-1)!.formula, (predicate) => impliedValue(facts, predicate)).value !== false
 }
 
-export const ROOT_SELECTOR = compileSelector(trimCss(tokenizeCss(":root")), 0)
+export const ROOT_SELECTOR = compileSelector({ text: ":root", components: [{ type: "pseudo-class", kind: "root" }], specificity: [0, 1, 0] })
 
 export interface DocumentInteraction {
   readonly hovered?: DocumentElement
@@ -338,8 +325,21 @@ export interface DocumentInteraction {
   readonly focusVisible?: boolean
 }
 
+const foreignNamespaces: Readonly<Record<string, string>> = { svg: "http://www.w3.org/2000/svg", math: "http://www.w3.org/1998/Math/MathML" }
+
+/** The HTML parser gives each element one of three namespaces. HTML content returns inside `foreignObject`. */
+const elementNamespace = (node: DocumentElement): string => {
+  for (let current: DocumentElement | undefined = node; current !== undefined; current = current.parent) {
+    if (current !== node && current.tag.toLowerCase() === "foreignobject") break
+    const found = foreignNamespaces[current.tag]
+    if (found !== undefined) return found
+  }
+  return htmlNamespace
+}
+
 const documentAtom = (node: DocumentElement, focused: DocumentElement | undefined, interaction: DocumentInteraction, predicate: Atom): Truth => {
   if (predicate.kind === "tag") return node.tag === predicate.name
+  if (predicate.kind === "namespace") return elementNamespace(node) === predicate.name
   if (predicate.kind === "id") return node.attributes.get("id") === predicate.name
   if (predicate.kind === "class")
     return (
@@ -351,7 +351,7 @@ const documentAtom = (node: DocumentElement, focused: DocumentElement | undefine
   if (predicate.kind === "attribute") return node.attributes.has(predicate.name)
   if (predicate.kind === "attr-value") {
     const value = node.attributes.get(predicate.name)
-    return (predicate.name === "dir" ? value?.toLowerCase() : value) === predicate.value
+    return (predicate.folded === true ? value?.toLowerCase() : value) === predicate.value
   }
   if (predicate.siblingIndex !== undefined) {
     let index = 1
@@ -379,6 +379,7 @@ const documentAtom = (node: DocumentElement, focused: DocumentElement | undefine
 
 /** Match a selector in the given static keyboard-focus state. */
 export const matchDocumentSelector = (selector: Selector, node: DocumentElement, focused?: DocumentElement, interaction: DocumentInteraction = {}): Match => {
+  if (selector.pseudo?.(node) === false) return { value: false }
   const match = (part: number, current: DocumentElement): Match => {
     const self = evaluate(selector.compounds[part]!.formula, (predicate) => documentAtom(current, focused, interaction, predicate))
     if (self.value === false || part === 0) return self

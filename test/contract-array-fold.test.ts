@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const check = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "fold.ts", resolveImports: false, timeoutMs: 12000 })
+const check = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "fold.ts", resolveImports: false, timeoutMs: 12000 })
 
 describe("array callback presence", () => {
   it("skips holes without dropping present undefined values", async () => {

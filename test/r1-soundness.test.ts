@@ -1,9 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { generateGuardFiles } from "../src/bin/guard-cmd"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { emitTsModuleDafny } from "../src/verify/ts-dafny/emit"
@@ -17,10 +18,10 @@ const ROOT = resolve(import.meta.dir, "..")
 const SRC_CLI = join(ROOT, "src/bin/screenproof.ts")
 const HAS_BAYLEAF = findBayleafBinary() !== undefined
 
-const lowerAndEmit = (code: string, filePath = "test.ts") => {
-  const sf = ts.createSourceFile(filePath, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-  const mod = lowerTsModule(ts, sf)
-  return { mod, emitted: emitTsModuleDafny(mod) }
+const lowerAndEmit = async (code: string, filePath = "test.ts") => {
+  const sf = await parseSource(filePath, code)
+  const mod = await lowerTsModule(ts, sf)
+  return { mod, emitted: await emitTsModuleDafny(mod) }
 }
 
 describe("R1 ts-dafny soundness — all 15 exploit families fail closed", () => {
@@ -113,9 +114,9 @@ describe("R1 vacuity checker", () => {
 })
 
 describe("R1 mutation checker", () => {
-  it("skips + -> - on string variables, enforces per-function maxMutants, covers class methods/default exports, and skips nested functions", () => {
+  it("skips + -> - on string variables, enforces per-function maxMutants, covers class methods/default exports, and skips nested functions", async () => {
     const strCode = `//@ ensures \\result.length >= 0\nexport function cat(a: string, b: string): string { return a + b }`
-    const strMuts = generateContractMutants(ts, strCode, "cat.ts")
+    const strMuts = await generateContractMutants(ts, strCode, "cat.ts")
     expect(strMuts.filter((m) => m.originalOp === "+" && m.mutatedOp === "-")).toHaveLength(0)
 
     const twoFn = [
@@ -124,7 +125,7 @@ describe("R1 mutation checker", () => {
       `//@ ensures \\result >= 0`,
       `export function second(x: number): number { return x > 0 ? x : -x }`,
     ].join("\n")
-    const muts = generateContractMutants(ts, twoFn, "two.ts", 2)
+    const muts = await generateContractMutants(ts, twoFn, "two.ts", 2)
     expect(muts.some((m) => m.functionName === "big")).toBe(true)
     expect(muts.some((m) => m.functionName === "second")).toBe(true)
 
@@ -136,7 +137,7 @@ describe("R1 mutation checker", () => {
       `//@ ensures \\result >= x`,
       `export default function (x: number): number { return x + 1 }`,
     ].join("\n")
-    const clsMuts = generateContractMutants(ts, clsCode, "cls.ts")
+    const clsMuts = await generateContractMutants(ts, clsCode, "cls.ts")
     expect(clsMuts.some((m) => m.functionName === "abs")).toBe(true)
     expect(clsMuts.some((m) => m.functionName === "default")).toBe(true)
     expect(clsMuts.filter((m) => m.originalOp === "+" && m.line === 3)).toHaveLength(0)
@@ -230,7 +231,7 @@ describe("R1 guard-cmd G1–G8", () => {
 })
 
 describe("R1 prove-cmd and parity fixes", () => {
-  it("preserves : nat in forall, escapes reserved names/$ keys, lowers Pick/Omit, emits pure functions, and narrows != null", () => {
+  it("preserves : nat in forall, escapes reserved names/$ keys, lowers Pick/Omit, emits pure functions, and narrows != null", async () => {
     const code = [
       `interface Obj { a: number; b: string; c: boolean }`,
       `type RecWithDollar = { $actors: number; $objects: number }`,
@@ -249,7 +250,7 @@ describe("R1 prove-cmd and parity fixes", () => {
       `//@ ensures \\result == "\\u00a0"`,
       `export function nbsp(): string { return "\\u00a0" }`,
     ].join("\n")
-    const { emitted } = lowerAndEmit(code, "parity.ts")
+    const { emitted } = await lowerAndEmit(code, "parity.ts")
     expect(emitted.dfySource).toContain("function pureHelper(")
     expect(emitted.dfySource).toContain("forall i: nat ::")
     expect(emitted.dfySource).toContain("var map_ :=")

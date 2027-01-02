@@ -47,7 +47,7 @@ const makeDummyPlugin = (overrides: Partial<FrameworkPlugin> = {}): FrameworkPlu
       title: id,
       remediation: "Inspect the fixture.",
     })),
-    cue: () => true,
+    cue: async () => true,
     verify: async (ctx) => {
       const bad = ctx.codeFiles.filter((f) => f.code.includes("BAD_PATTERN"))
       const noisy = ctx.codeFiles.filter((f) => f.code.includes("RAW_NOISE"))
@@ -86,7 +86,7 @@ describe("frameworks/sdk", () => {
 
   test("composeWithKernel rejects vacuous user modules cleanly", async () => {
     const res = await composeWithKernel({
-      kernelId: "exact/UiMachineKernel",
+      kernelId: "effect/CommandConcurrency",
       userModuleName: "VacuousUser",
       userModuleSource: "module VacuousUser { lemma L() requires false ensures true {} }",
     })
@@ -370,7 +370,7 @@ describe("contracts browser-safe conformance helpers", () => {
           remediation: "Fix it.",
         },
       ],
-      cue: () => true,
+      cue: async () => true,
       verify: async () => ({ findings: [], proved: [] }),
     })
     expect(minimal.apiVersion).toBe(1)

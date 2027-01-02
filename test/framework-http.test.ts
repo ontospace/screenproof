@@ -1,8 +1,9 @@
 // Tests HTTP server plugin, MiddlewareAuthKernel vacuity/soundness, Z3 QF_S SSRF/path synthesis, and Bayleaf composition.
+import { parseSource } from "../src/lang/ts/client"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { extractHttpAstObligations } from "../src/frameworks/http/extract"
 import { extractHttpGuardObligations } from "../src/frameworks/http/guards"
 import { HTTP_CATALOG_RULES, httpFrameworkPlugin } from "../src/frameworks/http/plugin"
@@ -16,7 +17,7 @@ const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/http/MiddlewareAuthKern
 const DOUBLE_SEND_PATH = resolve(REPO_ROOT, "examples/http/DoubleSendRoute.ts")
 const SSRF_BYPASS_PATH = resolve(REPO_ROOT, "examples/http/SsrfAllowlistBypass.ts")
 
-const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const parse = async (file: string, code: string): Promise<ts.SourceFile> => await parseSource(file, code)
 
 const expectCleanWitness = (text: string | undefined): void => {
   expect(text).toBeDefined()
@@ -65,9 +66,9 @@ describe("HTTP server framework plugin", () => {
     }
   })
 
-  test("cue returns false quickly on non-HTTP code and true for supported HTTP servers", () => {
+  test("cue returns false quickly on non-HTTP code and true for supported HTTP servers", async () => {
     const start = performance.now()
-    const nonHttp = httpFrameworkPlugin.cue({
+    const nonHttp = await httpFrameworkPlugin.cue({
       codeFiles: [{ path: "src/App.tsx", code: 'import { useState } from "react"\nexport const App = () => null' }],
       tsxFiles: [],
       allProjectPaths: ["src/App.tsx"],
@@ -77,7 +78,7 @@ describe("HTTP server framework plugin", () => {
 
     for (const pkg of ["express", "fastify", "hono", "koa", "@trpc/server"]) {
       expect(
-        httpFrameworkPlugin.cue({
+        await httpFrameworkPlugin.cue({
           codeFiles: [{ path: "src/server.ts", code: `import server from "${pkg}"` }],
           tsxFiles: [],
           allProjectPaths: ["src/server.ts"],
@@ -86,7 +87,7 @@ describe("HTTP server framework plugin", () => {
     }
   })
 
-  test("http/double-response detects missing return and proves early-return / if-else safe", () => {
+  test("http/double-response detects missing return and proves early-return / if-else safe", async () => {
     const bad = `
 import express from "express"
 const app = express()
@@ -97,7 +98,7 @@ app.get("/item", (req, res) => {
   res.json({ ok: true })
 })
 `
-    const badObs = extractHttpAstObligations(ts, parse("bad.ts", bad), "bad.ts").filter((o) => o.ruleId === "http/double-response")
+    const badObs = (await extractHttpAstObligations(ts, await parse("bad.ts", bad), "bad.ts")).filter((o) => o.ruleId === "http/double-response")
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.safe).toBe(false)
 
@@ -106,7 +107,7 @@ app.get("/a", (req, res) => { if (!req.query.id) return res.status(400).json({ e
 app.get("/b", (req, res) => { if (!req.query.id) { res.status(400).json({ error: "missing" }); return }; res.json({ ok: true }) })
 app.get("/c", (req, res) => { if (!req.query.id) res.status(400).json({ error: "missing" }); else res.json({ ok: true }) })
 app.get("/d", (req, res) => { res.status(200); res.json({ ok: true }) })`
-    const goodObs = extractHttpAstObligations(ts, parse("good.ts", good), "good.ts").filter((o) => o.ruleId === "http/double-response")
+    const goodObs = (await extractHttpAstObligations(ts, await parse("good.ts", good), "good.ts")).filter((o) => o.ruleId === "http/double-response")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(3)
 
@@ -117,12 +118,12 @@ app.get("/git/why", (c) => {
   return c.json({ attribution: null })
 })
 app.post("/mcp", (c) => { if (!c.req.header("authorization")) return c.body(null, 401); return c.json({ ok: true }) })`
-    const honoObs = extractHttpAstObligations(ts, parse("hono-loop.ts", honoLoop), "hono-loop.ts").filter((o) => o.ruleId === "http/double-response")
+    const honoObs = (await extractHttpAstObligations(ts, await parse("hono-loop.ts", honoLoop), "hono-loop.ts")).filter((o) => o.ruleId === "http/double-response")
     expect(honoObs.filter((o) => !o.safe)).toEqual([])
     expect(honoObs.filter((o) => o.safe).length).toBe(2)
   })
 
-  test("http/unauthenticated-mutation flags unguarded writes and accepts auth middleware / checks / GET", () => {
+  test("http/unauthenticated-mutation flags unguarded writes and accepts auth middleware / checks / GET", async () => {
     const bad = `
 import express from "express"
 const app = express()
@@ -143,7 +144,7 @@ const r = trpc.router({
   }),
 })
 `
-    const badObs = extractHttpAstObligations(ts, parse("bad.ts", bad), "bad.ts").filter((o) => o.ruleId === "http/unauthenticated-mutation")
+    const badObs = (await extractHttpAstObligations(ts, await parse("bad.ts", bad), "bad.ts")).filter((o) => o.ruleId === "http/unauthenticated-mutation")
     expect(badObs.filter((o) => !o.safe).length).toBe(3)
 
     const good = `
@@ -178,7 +179,7 @@ app.patch("/profile", async (req, res) => {
   res.json({ ok: true })
 })
 `
-    const goodObs = extractHttpAstObligations(ts, parse("good.ts", good), "good.ts", { authFunctions: ["requireAuth", "requireSession"] }).filter(
+    const goodObs = (await extractHttpAstObligations(ts, await parse("good.ts", good), "good.ts", { authFunctions: ["requireAuth", "requireSession"] })).filter(
       (o) => o.ruleId === "http/unauthenticated-mutation"
     )
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
@@ -190,12 +191,12 @@ function healthBypassMw(req, res, next) { if (req.path === "/health") return res
 app.post("/users/fmt", requireFormat, async (req, res) => { await db.users.delete(req.params.id); res.end() })
 app.use(healthBypassMw)
 app.post("/users/delete", async (req, res) => { await db.users.delete(req.params.id); res.end() })`
-    const bypassObs = extractHttpAstObligations(ts, parse("bypass.ts", bypassCode), "bypass.ts").filter((o) => o.ruleId === "http/unauthenticated-mutation")
+    const bypassObs = (await extractHttpAstObligations(ts, await parse("bypass.ts", bypassCode), "bypass.ts")).filter((o) => o.ruleId === "http/unauthenticated-mutation")
     expect(bypassObs.length).toBe(2)
     expect(bypassObs.every((o) => !o.safe)).toBe(true)
   })
 
-  test("structural auth catches noop middleware stub and proves custom guard middleware and return-value checks", () => {
+  test("structural auth catches noop middleware stub and proves custom guard middleware and return-value checks", async () => {
     const noopCode = `
 import express from "express"
 const app = express()
@@ -206,7 +207,7 @@ app.post("/items", authMiddleware, async (req, res) => {
   res.status(201).json({ ok: true })
 })
 `
-    const noopObs = extractHttpAstObligations(ts, parse("noop.ts", noopCode), "noop.ts").filter((o) => o.ruleId === "http/unauthenticated-mutation")
+    const noopObs = (await extractHttpAstObligations(ts, await parse("noop.ts", noopCode), "noop.ts")).filter((o) => o.ruleId === "http/unauthenticated-mutation")
     expect(noopObs.length).toBe(1)
     expect(noopObs[0]!.safe).toBe(false)
 
@@ -247,14 +248,14 @@ api.post("/hono-noop", (_ctx, next) => next(), async (c) => {
   return c.json({ ok: true })
 })
 `
-    const obs = extractHttpAstObligations(ts, parse("custom.ts", customCode), "custom.ts").filter((o) => o.ruleId === "http/unauthenticated-mutation")
+    const obs = (await extractHttpAstObligations(ts, await parse("custom.ts", customCode), "custom.ts")).filter((o) => o.ruleId === "http/unauthenticated-mutation")
     const bySymbol = new Map(obs.map((o) => [o.symbol, o.safe]))
     expect(bySymbol.get("POST /mw-safe")).toBe(true)
     expect(bySymbol.get("POST /wrap-safe")).toBe(true)
     expect(bySymbol.get("POST /wrap-noop")).toBe(false)
     expect(bySymbol.get("POST /principal-safe")).toBe(false)
     expect(bySymbol.get("POST /hono-noop")).toBe(false)
-    const configuredPrincipal = extractHttpAstObligations(ts, parse("custom.ts", customCode), "custom.ts", { authFunctions: ["loadPrincipal"] }).filter(
+    const configuredPrincipal = (await extractHttpAstObligations(ts, await parse("custom.ts", customCode), "custom.ts", { authFunctions: ["loadPrincipal"] })).filter(
       (o) => o.ruleId === "http/unauthenticated-mutation"
     )
     expect(new Map(configuredPrincipal.map((o) => [o.symbol, o.safe])).get("POST /principal-safe")).toBe(true)
@@ -268,11 +269,11 @@ app.post("/configured", verifyOrgCaller, async (req, res) => {
   res.status(201).end()
 })
 `
-    expect(extractHttpAstObligations(ts, parse("cfg.ts", configuredCode), "cfg.ts")[0]?.safe).toBe(false)
-    expect(extractHttpAstObligations(ts, parse("cfg.ts", configuredCode), "cfg.ts", { authFunctions: ["verifyOrgCaller"] })[0]?.safe).toBe(true)
+    expect((await extractHttpAstObligations(ts, await parse("cfg.ts", configuredCode), "cfg.ts"))[0]?.safe).toBe(false)
+    expect((await extractHttpAstObligations(ts, await parse("cfg.ts", configuredCode), "cfg.ts", { authFunctions: ["verifyOrgCaller"] }))[0]?.safe).toBe(true)
   })
 
-  test("error-middleware ordering detects 4-arg handler registered before routes", () => {
+  test("error-middleware ordering detects 4-arg handler registered before routes", async () => {
     const code = `
 import express from "express"
 const app = express()
@@ -283,7 +284,7 @@ app.get("/boom", (req, res) => {
   res.json({ ok: true })
 })
 `
-    const obs = extractHttpAstObligations(ts, parse("order.ts", code), "order.ts").filter((o) => o.ruleId === "http/error-middleware-order")
+    const obs = (await extractHttpAstObligations(ts, await parse("order.ts", code), "order.ts")).filter((o) => o.ruleId === "http/error-middleware-order")
     expect(obs.length).toBe(1)
     expect(obs[0]!.safe).toBe(false)
   })
@@ -314,7 +315,7 @@ app.get("/p3", async (req, res) => {
   res.send(r.body)
 })
 `
-    const badObs = (await extractHttpGuardObligations(ts, parse("ssrf-bad.ts", bad), "ssrf-bad.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
+    const badObs = (await extractHttpGuardObligations(ts, await parse("ssrf-bad.ts", bad), "ssrf-bad.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
     expect(badObs.filter((o) => !o.safe).length).toBe(3)
     for (const ob of badObs) {
       expectCleanWitness(ob.counterexample)
@@ -345,13 +346,13 @@ app.get("/safe3", async (req, res) => {
   res.send(await r.text())
 })
 `
-    const goodObs = (await extractHttpGuardObligations(ts, parse("ssrf-good.ts", good), "ssrf-good.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
+    const goodObs = (await extractHttpGuardObligations(ts, await parse("ssrf-good.ts", good), "ssrf-good.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
 
     const bypass = `import express from "express"\nconst app = express()
 app.get("/ssrf", async (req, res) => { const url = String(req.query.url); if (new URL(url).hostname === "evil.example") return res.status(403).end(); res.send(await (await fetch(url)).text()) })
 app.get("/ssrf2", async (req, res) => { const other = new URL("https://trusted.com"); const target = String(req.query.url); if (other.origin !== "https://trusted.com") return res.status(403).end(); res.send(await (await fetch(target)).text()) })`
-    const bypassObs = (await extractHttpGuardObligations(ts, parse("ssrf-bypass.ts", bypass), "ssrf-bypass.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
+    const bypassObs = (await extractHttpGuardObligations(ts, await parse("ssrf-bypass.ts", bypass), "ssrf-bypass.ts")).filter((o) => o.ruleId === "http/ssrf-url-bypass")
     expect(bypassObs.length).toBe(2)
     expect(bypassObs.every((o) => !o.safe)).toBe(true)
   })
@@ -377,7 +378,7 @@ app.get("/f2", async (req, res) => {
   res.send(await fs.readFile(target, "utf8"))
 })
 `
-    const badObs = (await extractHttpGuardObligations(ts, parse("path-bad.ts", bad), "path-bad.ts")).filter((o) => o.ruleId === "http/path-traversal-bypass")
+    const badObs = (await extractHttpGuardObligations(ts, await parse("path-bad.ts", bad), "path-bad.ts")).filter((o) => o.ruleId === "http/path-traversal-bypass")
     expect(badObs.filter((o) => !o.safe).length).toBe(2)
     for (const ob of badObs) {
       expectCleanWitness(ob.counterexample)
@@ -396,13 +397,13 @@ app.get("/safe", async (req, res) => {
   res.send(await fs.readFile(resolved, "utf8"))
 })
 `
-    const goodObs = (await extractHttpGuardObligations(ts, parse("path-good.ts", good), "path-good.ts")).filter((o) => o.ruleId === "http/path-traversal-bypass")
+    const goodObs = (await extractHttpGuardObligations(ts, await parse("path-good.ts", good), "path-good.ts")).filter((o) => o.ruleId === "http/path-traversal-bypass")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
 
     const rootBypass = `import express from "express"\nimport fs from "node:fs/promises"\nimport path from "node:path"\nconst app = express()
 app.get("/path", async (req, res) => { const resolved = path.resolve("/srv/uploads", String(req.query.file)); if (!resolved.startsWith("/")) return res.status(403).end(); res.send(await fs.readFile(resolved, "utf8")) })`
-    const rootObs = (await extractHttpGuardObligations(ts, parse("path-bypass.ts", rootBypass), "path-bypass.ts")).filter((o) => o.ruleId === "http/path-traversal-bypass")
+    const rootObs = (await extractHttpGuardObligations(ts, await parse("path-bypass.ts", rootBypass), "path-bypass.ts")).filter((o) => o.ruleId === "http/path-traversal-bypass")
     expect(rootObs.length).toBe(1)
     expect(rootObs[0]!.safe).toBe(false)
   })

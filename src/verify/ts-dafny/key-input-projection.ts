@@ -53,7 +53,7 @@ const fieldReads = (fn: IrFunction, declarations: ReadonlyMap<string, IrTypeDecl
  * An unread optional field can be omitted from any input. Conversely every
  * projected input extends to the declared type by leaving that field absent.
  * Keep the source function intact for feasibility checks and replay. */
-export const projectKeyInputs = (fn: IrFunction, ctx: ExprLowerCtx, generated: number | undefined, fresh: (prefix: string) => string): IrFunction => {
+export const projectKeyInputs = async (fn: IrFunction, ctx: ExprLowerCtx, generated: number | undefined, fresh: (prefix: string) => string): Promise<IrFunction> => {
   const env = ctx.typeEnv
   if (!env || !fn.hasContracts || fn.isRecursive || fn.unresolvedCallParameters || generated === undefined || !observesKeyOrder(fn)) return fn
   if (fn.requires.length !== generated + (fn.requiresText?.length ?? 0)) return fn
@@ -73,5 +73,5 @@ export const projectKeyInputs = (fn: IrFunction, ctx: ExprLowerCtx, generated: n
   }
   const params = fn.params.map(project)
   if (params.every((p, i) => p === fn.params[i])) return fn
-  return { ...fn, params, requires: [...collectLiteralUnionRequires(params, env, fresh), ...userRequires] }
+  return { ...fn, params, requires: [...(await collectLiteralUnionRequires(params, env, fresh)), ...userRequires] }
 }

@@ -1,4 +1,4 @@
-import type { Expression, FunctionLikeDeclaration } from "typescript"
+import type { Expression, FunctionLikeDeclaration } from "../../lang/ts"
 import type { EffectBindings } from "./bindings"
 import type { QueryKeyModel } from "./query-model"
 import type { EffectUiDefinition } from "./ui-extract"
@@ -61,9 +61,9 @@ type KeyTerm =
   | { readonly kind: "concat"; readonly parts: readonly KeyTerm[] }
   | { readonly kind: "string"; readonly value: KeyTerm }
 
-const keyTerm = (bindings: EffectBindings, expression: Expression): KeyTerm | undefined => {
+const keyTerm = async (bindings: EffectBindings, expression: Expression): Promise<KeyTerm | undefined> => {
   const { ts } = bindings.program
-  const expr = bindings.constValue(expression)
+  const expr = await bindings.constValue(expression)
   if (ts.isStringLiteralLike(expr)) return { kind: "value", value: expr.text }
   if (ts.isNumericLiteral(expr)) {
     const value = Number(expr.text)
@@ -72,7 +72,7 @@ const keyTerm = (bindings: EffectBindings, expression: Expression): KeyTerm | un
   if (ts.isTemplateExpression(expr)) {
     const parts: KeyTerm[] = [{ kind: "value", value: expr.head.text }]
     for (const span of expr.templateSpans) {
-      const part = keyTerm(bindings, span.expression)
+      const part = await keyTerm(bindings, span.expression)
       if (part === undefined) return undefined
       parts.push(part, { kind: "value", value: span.literal.text })
     }
@@ -82,15 +82,15 @@ const keyTerm = (bindings: EffectBindings, expression: Expression): KeyTerm | un
     ts.isCallExpression(expr) &&
     ts.isIdentifier(expr.expression) &&
     expr.expression.text === "String" &&
-    (bindings.program.symbolOf(expr.expression)?.declarations?.every((decl) => decl.getSourceFile().isDeclarationFile) ?? true) &&
+    ((await bindings.program.symbolOf(expr.expression))?.declarations?.every((decl) => decl.getSourceFile().isDeclarationFile) ?? true) &&
     expr.arguments.length === 1 &&
     expr.arguments[0] !== undefined
   ) {
-    const value = keyTerm(bindings, expr.arguments[0])
+    const value = await keyTerm(bindings, expr.arguments[0])
     return value === undefined ? undefined : { kind: "string", value }
   }
   if ((ts.isPostfixUnaryExpression(expr) || ts.isPrefixUnaryExpression(expr)) && expr.operator === ts.SyntaxKind.PlusPlusToken && ts.isIdentifier(expr.operand)) {
-    const d = bindings.program.symbolOf(expr.operand)?.valueDeclaration
+    const d = (await bindings.program.symbolOf(expr.operand))?.valueDeclaration
     if (
       d === undefined ||
       !ts.isVariableDeclaration(d) ||
@@ -102,7 +102,7 @@ const keyTerm = (bindings: EffectBindings, expression: Expression): KeyTerm | un
       return undefined
     if (!ts.isVariableStatement(d.parent.parent) || !ts.isSourceFile(d.parent.parent.parent)) return undefined
     const initial = Number(d.initializer.text)
-    const key = bindings.identity(expr.operand)
+    const key = await bindings.identity(expr.operand)
     return key === undefined || !Number.isSafeInteger(initial) || !Number.isSafeInteger(initial + 2)
       ? undefined
       : { kind: "increment", initial, key, before: ts.isPrefixUnaryExpression(expr) }
@@ -127,10 +127,10 @@ const evaluate = (term: KeyTerm, store: Map<string, number>): number | string =>
 }
 
 /** Replay two appearances of the same item against supported stateful key callbacks. */
-export const repeatedPageWitness = (bindings: EffectBindings, def: EffectUiDefinition): readonly string[] | undefined => {
+export const repeatedPageWitness = async (bindings: EffectBindings, def: EffectUiDefinition): Promise<readonly string[] | undefined> => {
   const raw = def.options?.get("key")
   const { ts } = bindings.program
-  const fn: FunctionLikeDeclaration | undefined = raw === undefined ? undefined : ts.isMethodDeclaration(raw) ? raw : bindings.functionOf(raw as Expression)
+  const fn: FunctionLikeDeclaration | undefined = raw === undefined ? undefined : ts.isMethodDeclaration(raw) ? raw : await bindings.functionOf(raw as Expression)
   if (fn?.body === undefined) return undefined
   const returned =
     ts.isBlock(fn.body) && fn.body.statements.length === 1 && fn.body.statements[0] !== undefined && ts.isReturnStatement(fn.body.statements[0])
@@ -139,7 +139,7 @@ export const repeatedPageWitness = (bindings: EffectBindings, def: EffectUiDefin
         ? undefined
         : fn.body
   if (returned === undefined) return undefined
-  const term = keyTerm(bindings, returned)
+  const term = await keyTerm(bindings, returned)
   if (term === undefined) return undefined
   const store = new Map<string, number>()
   const seen = new Set<string>()

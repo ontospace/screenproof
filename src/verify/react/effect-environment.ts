@@ -78,7 +78,7 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       if (REACT_FAMILY.has(from) && from !== "react-native") return api("react:" + name)
       return bindings.get(JSON.stringify([from, name]))
     },
-    call(rt, s, f, n, target, args) {
+    async call(rt, s, f, n, target, args) {
       if (target.kind !== "api") return
       const method = methods.get(target.name)
       if (!method) return
@@ -98,7 +98,7 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       const { capture, deliver, result } = method
       if (capture) {
         const argument = args[capture.argument] ?? UNDEFINED
-        const handler = readMember(rt, s, argument, capture.property, n)
+        const handler = await readMember(rt, s, argument, capture.property, n)
         s.env.set("scenario:" + capture.channel, handler)
       }
       if (!deliver) return done(s, result)
@@ -107,7 +107,7 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
         gap(s, n, "No callback was registered for this provider response.", "react/effect-termination")
         return done(s, result)
       }
-      return invoke(rt, s, f, n, recipient, deliver.args).map((out) => (out.kind === "done" ? { ...out, value: result } : out))
+      return (await invoke(rt, s, f, n, recipient, deliver.args)).map((out) => (out.kind === "done" ? { ...out, value: result } : out))
     },
   }
   return { adapter, props: materialize(scenario.props), args: scenario.event?.args?.map(materialize) ?? [] }
@@ -127,9 +127,9 @@ export const exposedHandlers = (root: Value, event: NonNullable<ReactEffectScena
   return matches
 }
 
-export const dispatchScenario = (rt: Runtime, state: RunState, entry: ReturnType<typeof exposedHandlers>[number], args: readonly Value[]) => {
+export const dispatchScenario = async (rt: Runtime, state: RunState, entry: ReturnType<typeof exposedHandlers>[number], args: readonly Value[]) => {
   const input = fork(state)
   input.phase = "callback"
   input.effectOwner = undefined
-  return invoke(rt, input, rt.global, entry.node, entry.handler, args)
+  return await invoke(rt, input, rt.global, entry.node, entry.handler, args)
 }

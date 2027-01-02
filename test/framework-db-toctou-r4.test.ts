@@ -1,11 +1,13 @@
 // Regression tests for DB TOCTOU const-bound compares, N-hop throwing helpers, ToctouFacts, and R4 P0-4/P2-5 hardening.
-import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import { parseSource } from "../src/lang/ts/client"
+import { beforeAll, describe, expect, test } from "bun:test"
+import * as ts from "../src/lang/ts"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { findToctouMatch } from "../src/frameworks/db/toctou-extract"
+import { loadSqlParser } from "../src/lang/sql/parser"
 
-const parseFn = (name: string, code: string): { readonly sf: ts.SourceFile; readonly fn: ts.FunctionDeclaration } => {
-  const sf = ts.createSourceFile(`${name}.ts`, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const parseFn = async (name: string, code: string): Promise<{ readonly sf: ts.SourceFile; readonly fn: ts.FunctionDeclaration }> => {
+  const sf = await parseSource(`${name}.ts`, code)
   const fn = sf.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === name)
   if (fn === undefined) throw new Error(`missing fn ${name}`)
   return { sf, fn }
@@ -13,9 +15,11 @@ const parseFn = (name: string, code: string): { readonly sf: ts.SourceFile; read
 
 const isCtrl = () => false
 
+beforeAll(loadSqlParser)
+
 describe("DB TOCTOU extraction (meta3 k1..k7 + R4 P0-4/P2-5)", () => {
-  test("k1: resolves const boolean guard holding field-to-field comparison", () => {
-    const { sf, fn } = parseFn(
+  test("k1: resolves const boolean guard holding field-to-field comparison", async () => {
+    const { sf, fn } = await parseFn(
       "addSeat",
       `import type { PrismaClient } from "@prisma/client"
 export async function addSeat(prisma: PrismaClient, orgId: string): Promise<void> {
@@ -26,7 +30,7 @@ export async function addSeat(prisma: PrismaClient, orgId: string): Promise<void
   await prisma.org.update({ where: { id: orgId }, data: { seatsUsed: org.seatsUsed + 1 } })
 }`
     )
-    const m = findToctouMatch(ts, sf, fn, isCtrl)
+    const m = await findToctouMatch(ts, sf, fn, isCtrl)
     expect(m).toBeDefined()
     expect(m!.field).toBe("seatsUsed")
     expect(m!.guardMode).toBe("Unguarded")
@@ -42,8 +46,8 @@ export async function addSeat(prisma: PrismaClient, orgId: string): Promise<void
     })
   })
 
-  test("k4: resolves 2-hop and 3-hop throwing helpers with least fixed point and findUniqueOrThrow", () => {
-    const { sf, fn } = parseFn(
+  test("k4: resolves 2-hop and 3-hop throwing helpers with least fixed point and findUniqueOrThrow", async () => {
+    const { sf, fn } = await parseFn(
       "spend",
       `import type { PrismaClient } from "@prisma/client"
 function fail(msg: string): never { throw new Error(msg) }
@@ -56,7 +60,7 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await prisma.wallet.update({ where: { id: userId }, data: { balance: w.balance - amount } })
 }`
     )
-    const m = findToctouMatch(ts, sf, fn, isCtrl)
+    const m = await findToctouMatch(ts, sf, fn, isCtrl)
     expect(m).toBeDefined()
     expect(m!.field).toBe("balance")
     expect(m!.guardMode).toBe("Unguarded")
@@ -70,8 +74,8 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
     })
   })
 
-  test("rejects comment FOR UPDATE, balance >= 0, unreachable SET SERIALIZABLE, and version >= 0", () => {
-    const commentLock = parseFn(
+  test("rejects comment FOR UPDATE, balance >= 0, unreachable SET SERIALIZABLE, and version >= 0", async () => {
+    const commentLock = await parseFn(
       "w1",
       `export async function w1(db: any, id: string, amount: number) {
   const acc = await db.query("SELECT balance FROM accounts WHERE id = $1" /* FOR UPDATE */, [id])
@@ -79,11 +83,11 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE accounts SET balance = balance - $1 WHERE id = $2", [amount, id])
 }`
     )
-    const m1 = findToctouMatch(ts, commentLock.sf, commentLock.fn, isCtrl)
+    const m1 = await findToctouMatch(ts, commentLock.sf, commentLock.fn, isCtrl)
     expect(m1?.guardMode).toBe("Unguarded")
     expect(m1?.facts.hasRowLockSqlLiteral).toBe(false)
 
-    const zeroGuard = parseFn(
+    const zeroGuard = await parseFn(
       "w2",
       `export async function w2(db: any, id: string, amount: number) {
   const acc = await db.query("SELECT balance FROM accounts WHERE id = $1", [id])
@@ -91,11 +95,11 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance >= 0", [amount, id])
 }`
     )
-    const m2 = findToctouMatch(ts, zeroGuard.sf, zeroGuard.fn, isCtrl)
+    const m2 = await findToctouMatch(ts, zeroGuard.sf, zeroGuard.fn, isCtrl)
     expect(m2?.guardMode).toBe("Unguarded")
     expect(m2?.facts.whereGuard).toEqual({ op: ">=", rhsKind: "literal", rhsValue: 0 })
 
-    const unreachableSer = parseFn(
+    const unreachableSer = await parseFn(
       "w3",
       `export async function w3(db: any, id: string, amount: number) {
   if (false) await db.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
@@ -104,11 +108,11 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE accounts SET balance = balance - $1 WHERE id = $2", [amount, id])
 }`
     )
-    const m3 = findToctouMatch(ts, unreachableSer.sf, unreachableSer.fn, isCtrl)
+    const m3 = await findToctouMatch(ts, unreachableSer.sf, unreachableSer.fn, isCtrl)
     expect(m3?.guardMode).toBe("Unguarded")
     expect(m3?.facts.hasSerializableTx).toBe(false)
 
-    const weakVer = parseFn(
+    const weakVer = await parseFn(
       "w4",
       `export async function w4(prisma: any, id: string, amount: number) {
   const w = await prisma.wallet.findUnique({ where: { id } })
@@ -116,13 +120,13 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await prisma.wallet.updateMany({ where: { id, version: { gte: 0 } }, data: { balance: w.balance - amount } })
 }`
     )
-    const m4 = findToctouMatch(ts, weakVer.sf, weakVer.fn, isCtrl)
+    const m4 = await findToctouMatch(ts, weakVer.sf, weakVer.fn, isCtrl)
     expect(m4?.guardMode).toBe("Unguarded")
     expect(m4?.facts.hasOptimisticVersionWhere).toBe(false)
   })
 
   test("final pass: SQL comments, FOR UPDATE tx scope, CAS checks, Drizzle/rows/helper reads, placeholders, webhooks, and unmodeled fail-closed", async () => {
-    const sqlCommentInside = parseFn(
+    const sqlCommentInside = await parseFn(
       "c1",
       `export async function c1(db: any, id: string, amount: number) {
   await db.query("BEGIN")
@@ -131,13 +135,13 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE accounts SET balance = balance - $1 /* , version = version + 1 */ WHERE id = $2 /* AND balance >= $1 AND version = $3 */", [amount, id, acc.version])
 }`
     )
-    const mc1 = findToctouMatch(ts, sqlCommentInside.sf, sqlCommentInside.fn, isCtrl)
+    const mc1 = await findToctouMatch(ts, sqlCommentInside.sf, sqlCommentInside.fn, isCtrl)
     expect(mc1?.guardMode).toBe("Unguarded")
     expect(mc1?.facts.hasRowLockSqlLiteral).toBe(false)
     expect(mc1?.facts.hasOptimisticVersionWhere).toBe(false)
     expect(mc1?.facts.whereGuard).toBeUndefined()
 
-    const lockNoTx = parseFn(
+    const lockNoTx = await parseFn(
       "c2",
       `export async function c2(db: any, id: string, amount: number) {
   const acc = await db.query("SELECT balance FROM accounts WHERE id = $1 FOR UPDATE", [id])
@@ -145,9 +149,9 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE accounts SET balance = balance - $1 WHERE id = $2", [amount, id])
 }`
     )
-    expect(findToctouMatch(ts, lockNoTx.sf, lockNoTx.fn, isCtrl)?.facts.hasRowLockSqlLiteral).toBe(false)
+    expect((await findToctouMatch(ts, lockNoTx.sf, lockNoTx.fn, isCtrl))?.facts.hasRowLockSqlLiteral).toBe(false)
 
-    const lockInTx = parseFn(
+    const lockInTx = await parseFn(
       "c3",
       `export async function c3(db: any, id: string, amount: number) {
   await db.query("BEGIN")
@@ -157,11 +161,13 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE accounts SET balance = balance - $1 WHERE id = $2", [amount, id])
 }`
     )
-    const mc3 = findToctouMatch(ts, lockInTx.sf, lockInTx.fn, isCtrl)
+    const mc3 = await findToctouMatch(ts, lockInTx.sf, lockInTx.fn, isCtrl)
     expect(mc3?.guardMode).toBe("RowLockForUpdate")
     expect(mc3?.facts.hasRowLockSqlLiteral).toBe(true)
+    // The client is `any`. SQLite has no row locks, so the lock cannot support a proof.
+    expect(mc3?.unmodeled.join()).toContain("row lock FOR UPDATE can have another meaning in the unresolved client dialect")
 
-    const casBad = parseFn(
+    const casBad = await parseFn(
       "c4",
       `export async function c4(db: any, id: string, amount: number) {
   const w = await db.query("SELECT balance, version FROM wallets WHERE id = $1", [id])
@@ -169,9 +175,9 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE wallets SET balance = balance - $1, version = version + 0 WHERE id = $2 AND version = version", [amount, id])
 }`
     )
-    expect(findToctouMatch(ts, casBad.sf, casBad.fn, isCtrl)?.facts.hasOptimisticVersionWhere).toBe(false)
+    expect((await findToctouMatch(ts, casBad.sf, casBad.fn, isCtrl))?.facts.hasOptimisticVersionWhere).toBe(false)
 
-    const casGood = parseFn(
+    const casGood = await parseFn(
       "c5",
       `export async function c5(db: any, id: string, amount: number) {
   const w = await db.query("SELECT balance, version FROM wallets WHERE id = $1", [id])
@@ -179,9 +185,9 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE wallets SET balance = balance - $1, version = version + 1 WHERE id = $2 AND version = $3", [amount, id, w.version])
 }`
     )
-    expect(findToctouMatch(ts, casGood.sf, casGood.fn, isCtrl)?.guardMode).toBe("OptimisticVersion")
+    expect((await findToctouMatch(ts, casGood.sf, casGood.fn, isCtrl))?.guardMode).toBe("OptimisticVersion")
 
-    const drizzleCase = parseFn(
+    const drizzleCase = await parseFn(
       "c6",
       `export async function c6(db: any, wallets: any, id: string, amount: number, eq: any, and: any, gte: any, sql: any) {
   const [w] = await db.select().from(wallets).where(eq(wallets.id, id))
@@ -189,9 +195,9 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.update(wallets).set({ balance: sql\`\${wallets.balance} - \${amount}\` }).where(and(eq(wallets.id, id), gte(wallets.balance, amount)))
 }`
     )
-    expect(findToctouMatch(ts, drizzleCase.sf, drizzleCase.fn, isCtrl)?.guardMode).toBe("AtomicConditional")
+    expect((await findToctouMatch(ts, drizzleCase.sf, drizzleCase.fn, isCtrl))?.guardMode).toBe("AtomicConditional")
 
-    const mismatchArg = parseFn(
+    const mismatchArg = await parseFn(
       "c7",
       `export async function c7(db: any, id: string, amount: number, other: number) {
   const w = await db.query("SELECT balance FROM wallets WHERE id = $1", [id])
@@ -199,7 +205,7 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
   await db.query("UPDATE wallets SET balance = balance - $1 WHERE id = $2 AND balance >= $3", [amount, id, other])
 }`
     )
-    expect(findToctouMatch(ts, mismatchArg.sf, mismatchArg.fn, isCtrl)?.guardMode).toBe("Unguarded")
+    expect((await findToctouMatch(ts, mismatchArg.sf, mismatchArg.fn, isCtrl))?.guardMode).toBe("Unguarded")
 
     const repoCode = `import type { PrismaClient } from "@prisma/client"
 export async function loadWallet(prisma: PrismaClient, id: string) {

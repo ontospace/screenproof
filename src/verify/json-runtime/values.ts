@@ -1,4 +1,4 @@
-import type { ArrowFunction, FunctionDeclaration, FunctionExpression, Node } from "typescript"
+import type { ArrowFunction, FunctionDeclaration, FunctionExpression, Node } from "../../lang/ts"
 import { Domain, Fault, scalar, Unsupported, type Input, type Scalar, type Shape } from "./domain"
 
 export type Local = FunctionDeclaration | FunctionExpression | ArrowFunction

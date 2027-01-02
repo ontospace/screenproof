@@ -2,7 +2,7 @@ import { expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "src/frames.ts"
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", resolveImports: false })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { filePath, backend: "native", resolveImports: false })
 const chain = String.raw`type Mark = "done" | "unknown"
 type Page = { offset:number, seen:Map<number,Mark> }
 function write(p:Page,at:number):Page {

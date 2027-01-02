@@ -1,10 +1,12 @@
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
-import { resolveCssPath } from "../../../extract/css/paths"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
+import { isStyleImport, resolveCssPath } from "../../../extract/css/paths"
 import { readCssDocument } from "../../../extract/css/document"
 import { isCodeRel, resolveLocalTsImport } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
+import { readStyles, styleGapFindings } from "../../../kernel/sources"
+import { failedSource } from "../../../lang/scss/origin"
 import type { SourceBatch } from "../../../standard/define"
-import { documentContainers } from "./html"
 import { parseStylesheets, type CssSource } from "../../../extract/css/syntax"
 import { FIXED, FOCUS, LIVE, SHADOW, WAIT, type DomRule, type DomSite, type InputDocument } from "./model"
 
@@ -67,30 +69,11 @@ export const moduleImports = (program: DataflowProgram, source: SourceFile): str
   const { ts } = program
   return source.statements.flatMap((node) => {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) return []
-    if (ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) return []
+    if (ts.isImportDeclaration(node) && isTypeOnlyImport(node.importClause)) return []
     if (ts.isExportDeclaration(node) && node.isTypeOnly) return []
     const spec = node.moduleSpecifier
     return spec !== undefined && ts.isStringLiteralLike(spec) ? [spec.text] : []
   })
-}
-
-const htmlScripts = (input: CssSource): readonly { readonly start: number; readonly body: string }[] => {
-  // Locate raw-text script bodies. The validated document tree provides tag
-  // order and attributes, so this scanner neither classifies scripts nor infers behavior.
-  const scripts: { start: number; body: string }[] = []
-  const tokens = /<!--[\s\S]*?-->|<(script|style|textarea|title)\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi
-  for (let match = tokens.exec(input.source); match !== null; match = tokens.exec(input.source)) {
-    const tag = match[1]?.toLowerCase()
-    if (tag === undefined) continue
-    const start = tokens.lastIndex
-    const close = new RegExp(`</${tag}[\\t\\n\\f\\r ]*>`, "gi")
-    close.lastIndex = start
-    const end = close.exec(input.source)
-    if (end === null) break
-    tokens.lastIndex = close.lastIndex
-    if (tag === "script") scripts.push({ start, body: input.source.slice(start, end.index) })
-  }
-  return scripts
 }
 
 const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPaths: ReadonlySet<string>, css: ReadonlyMap<string, CssSource>): CssSource[] => {
@@ -105,6 +88,8 @@ const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPa
       const resolved = resolveCssPath(path, spec)
       const sheet = resolved === undefined ? undefined : css.get(resolved)
       if (sheet !== undefined) imported.set(sheet.filePath, sheet)
+      else if (resolved !== undefined && isStyleImport(resolved) && (spec.startsWith(".") || spec.startsWith("/")))
+        imported.set(resolved, failedSource(resolved, 1, `The imported stylesheet '${spec}' is missing from the local snapshot or is not a stylesheet entry.`, path))
       else {
         const dependency = resolveLocalTsImport(path, spec, allPaths)
         if (dependency !== undefined) visit(dependency)
@@ -115,8 +100,9 @@ const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPa
   return [...imported.values()]
 }
 
-export const lowerProject = (ctx: SourceBatch): ProjectModel => {
-  const sources = new Map(ctx.cssFiles.map(({ path, content }) => [path, { filePath: path, source: content }] as const))
+export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
+  const styles = await readStyles(ctx.opts)
+  const sources = new Map(styles.files.map((file) => [file.filePath, file] as const))
   const code = [...ctx.codeFiles]
   const inlinePaths = new Map<string, string>()
   const html: InputDocument[] = []
@@ -124,8 +110,7 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
     const source = ctx.opts.project.readFile(path)
     if (source === undefined) continue
     const input = { filePath: path, source }
-    const explicit = readCssDocument(input, sources)
-    const parsed = explicit?.root.children.some((node) => node.tag === "head") ? explicit : readCssDocument({ ...input, source: documentContainers(source) }, sources)
+    const parsed = readCssDocument(input, sources)
     if (parsed === undefined) {
       html.push({ path, scripts: [], styleSources: [], styleOrderKnown: true, assumptions: [], issues: ["The HTML document is outside the validated document tree grammar."] })
       continue
@@ -155,7 +140,6 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
     )
       issues.push("Stylesheets inside declarative shadow roots need a separate stylesheet scope.")
     const scripts: string[] = []
-    const bodies = htmlScripts(input)
     let index = 0
     for (const node of parsed.elements) {
       let template = false
@@ -166,7 +150,8 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
       }
       if ([...node.attributes.keys()].some((key) => key.startsWith("on"))) issues.push("HTML event handler attributes require inline handler compilation.")
       if (node.tag !== "script") continue
-      const body = bodies[index++]
+      index += 1
+      const body = node.raw
       const type = node.attributes.get("type")?.trim().toLowerCase() ?? ""
       if (type === "application/json" || type === "application/ld+json") continue
       if (type !== "" && type !== "text/javascript" && type !== "module") {
@@ -194,7 +179,7 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
         const prefix = "\n".repeat(preceding.length - 1) + " ".repeat(preceding.at(-1)!.length)
         inlinePaths.set(synthetic, path)
         scripts.push(synthetic)
-        code.push({ path: synthetic, code: prefix + body.body })
+        code.push({ path: synthetic, code: prefix + body.text })
       } else issues.push("Inline script text was not associated with its document node.")
     }
     html.push({
@@ -207,7 +192,7 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
       assumptions: ["Parsed HTML in document order", "local script entry points and loaded author styles"],
     })
   }
-  const program = getOrCreateDataflowProgram(ctx.ts, inlinePaths.size === 0 ? ctx.codeFiles : code)
+  const program = await getOrCreateDataflowProgram(ctx.ts, inlinePaths.size === 0 ? ctx.codeFiles : code)
   const paths = new Set(code.map(({ path }) => path))
   const coveredScripts = new Set<string>()
   const scriptRules = (entries: readonly string[]): { rules: Set<DomRule>; modulePaths: Set<string> } => {
@@ -256,15 +241,15 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
     const jsx = item.path.endsWith(".tsx") || item.path.endsWith(".jsx")
     const sheets = styleRulesFor([item.path], program, paths, sources)
     const implicit = sheets.length === 0 && sources.size > 0 && (jsx || html.length === 0)
-    const styles = implicit ? [...sources.values()] : sheets
+    const styleSources = implicit ? [...sources.values()] : sheets
     plans.push({
       path: item.path,
       scripts: [item.path],
       modulePaths,
-      styleSources: styles,
+      styleSources,
       rules,
       jsx,
-      styleOrderKnown: styles.length <= 1 || !implicit,
+      styleOrderKnown: styleSources.length <= 1 || !implicit,
       assumptions: [
         "Closed local module execution with an initially empty body",
         ...(jsx ? ["Isolated JSX mount"] : []),
@@ -287,6 +272,12 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
       issues: ["A DOM tree is required to determine an animated fixed element's actual ancestors."],
     })
   }
+  // A plan reports the failures of its own stylesheets. Other unread files are gaps of the project.
+  const planned = new Set(plans.flatMap((plan) => plan.styleSources.map(({ filePath }) => filePath)))
+  const readers = new Set([FIXED, ...plans.flatMap((plan) => [...plan.rules])].filter((rule) => rule === FIXED || rule === FOCUS || rule === WAIT))
+  const open = styles.gaps.filter(({ path }) => !planned.has(path))
+  ctx.findings.push(...styleGapFindings(ctx.opts, open, readers))
+  ctx.trustBoundary.push(...styles.trustBoundary)
   return {
     program,
     sources,

@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { Node } from "../../lang/ts"
 import type { Execution } from "./execute"
 import { representative } from "./arrays"
 import {
@@ -157,7 +158,7 @@ const hostAttrs = (state: RenderState, props: ReadonlyMap<string, Value>, node: 
   return { attrs: [...attrs.values()], issues }
 }
 
-const host = (ex: Execution, state: RenderState, element: Extract<Value, { tag: "element" }>, tag: string, path: string, depth: number): Branch<MountResult>[] => {
+const host = async (ex: Execution, state: RenderState, element: Extract<Value, { tag: "element" }>, tag: string, path: string, depth: number): Promise<Branch<MountResult>[]> => {
   const { props, node, site } = element
   const children = props.get("children") ?? UNDEFINED
   const silence = props.get("suppressHydrationWarning")
@@ -175,7 +176,7 @@ const host = (ex: Execution, state: RenderState, element: Extract<Value, { tag: 
     const reason = `<${tag}> has special HTML parse or controlled-value semantics outside this hydration model.`
     if (ex.ctx.purpose === "hydration") return [result(state, [{ kind: "opaque", site, reason }])]
   }
-  return mount(ex, state, children, node, path + `/${tag}`, depth + 1).map((mounted) =>
+  return (await mount(ex, state, children, node, path + `/${tag}`, depth + 1)).map((mounted) =>
     branch(mounted.state, {
       ...mounted.value,
       nodes: [{ kind: "host", tag, attrs: attributes.attrs, attrIssues: attributes.issues, suppress, children: mounted.value.nodes, site }],
@@ -183,16 +184,23 @@ const host = (ex: Execution, state: RenderState, element: Extract<Value, { tag: 
   )
 }
 
-const component = (ex: Execution, state: RenderState, element: Extract<Value, { tag: "element" }>, target: Value, path: string, depth: number): Branch<MountResult>[] => {
+const component = async (
+  ex: Execution,
+  state: RenderState,
+  element: Extract<Value, { tag: "element" }>,
+  target: Value,
+  path: string,
+  depth: number
+): Promise<Branch<MountResult>[]> => {
   const { node, site, props } = element
   const key = props.get("key") ?? UNDEFINED
   if (target.tag === "builtin" && (target.name === "react.Fragment" || target.name === "react.StrictMode" || target.name === "react.Suspense")) {
-    return mount(ex, state, props.get("children") ?? UNDEFINED, node, path + "/fragment", depth + 1)
+    return await mount(ex, state, props.get("children") ?? UNDEFINED, node, path + "/fragment", depth + 1)
   }
   if (target.tag === "provider" || target.tag === "context") {
     const context = target.tag === "provider" ? target.context : target
     const scope = ex.withContext(new Map(ex.ctx.contextValues).set(context.ref, props.get("value") ?? UNDEFINED))
-    const mounted = mount(scope, state, props.get("children") ?? UNDEFINED, node, path + `/provider:${context.ref}`, depth + 1)
+    const mounted = await mount(scope, state, props.get("children") ?? UNDEFINED, node, path + `/provider:${context.ref}`, depth + 1)
     const identity: MountedIdentity = { kind: "provider", id: context.ref, path, site, key, props, name: "React context provider" }
     return mounted.map((r) => branch(r.state, { ...r.value, identities: [identity, ...r.value.identities] }))
   }
@@ -209,7 +217,7 @@ const component = (ex: Execution, state: RenderState, element: Extract<Value, { 
       name,
       ...(target.compare ? { compare: target.compare } : {}),
     }
-    return component(ex, state, element, underlying, path + `/memo:${target.ref}`, depth + 1).map((r) =>
+    return (await component(ex, state, element, underlying, path + `/memo:${target.ref}`, depth + 1)).map((r) =>
       branch(r.state, { ...r.value, identities: [identity, ...r.value.identities] })
     )
   }
@@ -218,30 +226,31 @@ const component = (ex: Execution, state: RenderState, element: Extract<Value, { 
   }
   const identity = allocate(ex.ctx, state, node)
   const passed: Value = { tag: "object", ref: identity.value, fields: new Map([...props].filter(([name]) => name !== "key")) }
-  return ex
-    .invoke(identity.state, target, [passed], node)
-    .flatMap((rendered) => mount(ex, rendered.state, rendered.value, target.declaration, path + `/component:${sourceSite(target.declaration).key}`, depth + 1))
+  return await flatMapAsync(
+    await ex.invoke(identity.state, target, [passed], node),
+    async (rendered) => await mount(ex, rendered.state, rendered.value, target.declaration, path + `/component:${sourceSite(target.declaration).key}`, depth + 1)
+  )
 }
 
-const repeated = (
+const repeated = async (
   ex: Execution,
   state: RenderState,
   value: Extract<Collection, { tag: "input-array" | "mapped-array" }>,
   at: Node,
   path: string,
   depth: number
-): Branch<MountResult>[] => {
+): Promise<Branch<MountResult>[]> => {
   const source = value.tag === "mapped-array" ? value.source : value
   const index = value.tag === "mapped-array" ? value.index : ex.ctx.terms.variable("Int", `${source.origin}:raw-index`, { range: [0, 0xfffffffe] })
   const inside = and(integerGreater(source.length, index))
   const base = { ...state, guards: [inside] }
-  const outputs = value.tag === "mapped-array" ? value.alternatives : representative(ex, source, index, base, at)
+  const outputs = value.tag === "mapped-array" ? value.alternatives : await representative(ex, source, index, base, at)
   const candidates = cap(
     ex.ctx,
     at,
-    outputs.flatMap((output) => {
+    await flatMapAsync(outputs, async (output) => {
       if (source.length.kind === "constant" && source.length.value === 0n) return []
-      return mount(
+      return await mount(
         ex,
         {
           ...output.state,
@@ -270,11 +279,12 @@ const repeated = (
   ]
 }
 
-export const mount = (ex: Execution, state: RenderState, value: Value, at: Node, path = "", depth = 0): Branch<MountResult>[] => {
+export const mount = async (ex: Execution, state: RenderState, value: Value, at: Node, path = "", depth = 0): Promise<Branch<MountResult>[]> => {
   const site = sourceSite(at)
   if (depth > 48) return [result(state, [{ kind: "opaque", site, reason: "Component nesting exceeds the render expansion limit." }])]
   if (value.tag === "undefined" || value.tag === "null") return [branch(state, EMPTY)]
-  if (value.tag === "input") return materialize(ex.ctx, state, value, at).flatMap((formed) => mount(ex, formed.state, formed.value, at, path, depth + 1))
+  if (value.tag === "input")
+    return await flatMapAsync(await materialize(ex.ctx, state, value, at), async (formed) => await mount(ex, formed.state, formed.value, at, path, depth + 1))
   if (value.tag === "opaque") return [result(state, [{ kind: "opaque", site: value.issue.site, reason: value.issue.reason }])]
   if (value.tag === "assumed-external") {
     return [result(state, [{ kind: "opaque", site: value.site, reason: `Rendered value of external call ${value.label} is unresolved.`, external: value.label }])]
@@ -285,15 +295,15 @@ export const mount = (ex: Execution, state: RenderState, value: Value, at: Node,
     const rendered = jsString(value)
     if (!rendered) return [result(state, [{ kind: "opaque", site, reason: "Cannot serialize this React text child." }])]
     // React treats an empty string as absent. Distinguish it before comparing sibling positions.
-    return select(
+    return await select(
       state,
       textEqual(rendered, literal("")),
-      (empty) => [branch(empty, EMPTY)],
-      (visible) => [result(visible, [{ kind: "text", value: rendered, site }])]
+      async (empty) => [branch(empty, EMPTY)],
+      async (visible) => [result(visible, [{ kind: "text", value: rendered, site }])]
     )
   }
   if (value.tag === "element") {
-    return typeof value.target === "string" ? host(ex, state, value, value.target, path, depth) : component(ex, state, value, value.target, path, depth)
+    return typeof value.target === "string" ? await host(ex, state, value, value.target, path, depth) : await component(ex, state, value, value.target, path, depth)
   }
   if (value.tag === "array") {
     let children: Branch<MountResult>[] = [branch(state, EMPTY)]
@@ -302,8 +312,8 @@ export const mount = (ex: Execution, state: RenderState, value: Value, at: Node,
       children = cap(
         ex.ctx,
         at,
-        children.flatMap((prior) =>
-          mount(ex, prior.state, child, at, path + `/${i}`, depth + 1).map((next) =>
+        await flatMapAsync(children, async (prior) =>
+          (await mount(ex, prior.state, child, at, path + `/${i}`, depth + 1)).map((next) =>
             branch(next.state, { nodes: [...prior.value.nodes, ...next.value.nodes], identities: [...prior.value.identities, ...next.value.identities] })
           )
         )
@@ -311,7 +321,7 @@ export const mount = (ex: Execution, state: RenderState, value: Value, at: Node,
     }
     return children
   }
-  if (value.tag === "input-array" || value.tag === "mapped-array") return repeated(ex, state, value, at, path, depth)
+  if (value.tag === "input-array" || value.tag === "mapped-array") return await repeated(ex, state, value, at, path, depth)
   if (value.tag === "function" || (value.tag === "builtin" && !value.name.startsWith("browser.") && !value.name.startsWith("external:"))) {
     return [branch(state, EMPTY)]
   }

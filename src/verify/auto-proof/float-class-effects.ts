@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../lang/ts/async"
 import type { TsNode, TsSourceFile } from "../ast-utils"
 import { classRefGraph } from "./float-class-graph"
 import { linkedClassValue, moduleClassValues, moduleNamespace, namespaceExportValues } from "./float-class-exports"
@@ -9,14 +10,14 @@ type Location = string | number
  * aliased storage, or by passing control back into a selected file.
  * Project only independent histories. Initialization, explicit calls
  * and objects returned by entries still execute on the full store. */
-export const independentClasses = (m: FloatModel, s: FlowState, files: ReadonlySet<TsSourceFile>, graph: readonly TsSourceFile[]): ReadonlySet<number> => {
+export const independentClasses = async (m: FloatModel, s: FlowState, files: ReadonlySet<TsSourceFile>, graph: readonly TsSourceFile[]): Promise<ReadonlySet<number>> => {
   const { ts, prog } = m
   const independent = new Set<number>()
   if (graph.length === files.size) return independent
   const roots = new Map<number, Value>()
   const selected: Value[] = []
   for (const sf of graph) {
-    for (const v of moduleClassValues(m, s, sf)) {
+    for (const v of await moduleClassValues(m, s, sf)) {
       if (files.has(sf)) selected.push(v)
       else if (v.kind === "ref") roots.set(v.id, v)
     }
@@ -24,28 +25,28 @@ export const independentClasses = (m: FloatModel, s: FlowState, files: ReadonlyS
   if (!roots.size) return independent
   const cells = s.cells.snapshot()
   const written = new Set([...m.writes.values()].flatMap((keys) => [...keys]))
-  const footprint = (code: readonly TsNode[], values: readonly Value[]) => {
+  const footprint = async (code: readonly TsNode[], values: readonly Value[]) => {
     const seen = new Set<TsNode>()
     const touching = new Set<Location>()
     const todo = [...code]
     const pending = [...values]
-    const scan = (n: TsNode): void => {
+    const scan = async (n: TsNode): Promise<void> => {
       if (seen.has(n) || ts.isImportDeclaration(n) || (ts.isTypeNode(n) && (!ts.isExpressionWithTypeArguments(n) || ts.isPartOfTypeNode(n)))) return
       seen.add(n)
       if (files.has(n.getSourceFile())) touching.add("entry")
       if (ts.isIdentifier(n)) {
-        const key = symbolCell(m, n)
+        const key = await symbolCell(m, n)
         if (key && written.has(key) && cells.has(key)) touching.add(key)
-        const v = (key ? (cells.get(key) ?? m.moduleCells.get(key)) : undefined) ?? moduleNamespace(m, s, n) ?? linkedClassValue(m, s, n)
+        const v = (key ? (cells.get(key) ?? m.moduleCells.get(key)) : undefined) ?? (await moduleNamespace(m, s, n)) ?? (await linkedClassValue(m, s, n))
         if (v?.kind === "fn" || v?.kind === "ref") pending.push(v)
-        const decl = prog.symbolOf(n)?.valueDeclaration
+        const decl = (await prog.symbolOf(n))?.valueDeclaration
         if (decl && (ts.isFunctionLike(decl) || ts.isClassLike(decl))) todo.push(decl)
       }
-      ts.forEachChild(n, scan)
+      await forEachChildAsync(n, scan)
     }
     while (todo.length || pending.length) {
-      while (todo.length) scan(todo.pop()!)
-      const ids = classRefGraph(s, pending.splice(0), (fn) => {
+      while (todo.length) await scan(todo.pop()!)
+      const ids = await classRefGraph(s, pending.splice(0), async (fn) => {
         todo.push(fn)
         return []
       })
@@ -56,18 +57,18 @@ export const independentClasses = (m: FloatModel, s: FlowState, files: ReadonlyS
         if (obj?.classObject) todo.push(obj.classObject.definition.node)
         if (obj?.getters) for (const getter of obj.getters.values()) todo.push(getter)
         if (obj?.namespace) {
-          pending.push(...namespaceExportValues(m, s, obj.namespace))
+          pending.push(...(await namespaceExportValues(m, s, obj.namespace)))
           for (const d of obj.namespace.declarations ?? []) todo.push(d)
         }
       }
     }
     return touching
   }
-  const reachable = footprint([...files], selected)
+  const reachable = await footprint([...files], selected)
   const index = new Map<Location, number[]>()
   const effects = new Map<number, Set<Location>>()
   for (const [id, root] of roots) {
-    const slots = footprint([], [root])
+    const slots = await footprint([], [root])
     effects.set(id, slots)
     for (const slot of slots) {
       const writers = index.get(slot) ?? []

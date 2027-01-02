@@ -1,3 +1,4 @@
+import { readSmtInteger } from "../../smt-output"
 import { computeDigest, type EngineReceipt } from "../../../receipt"
 import { loadTypeScript } from "../../ast-utils"
 import { runZ3Smt2, type SmtRunResult } from "../../smt"
@@ -29,8 +30,8 @@ type Weights = ReturnType<typeof exactWeights>
 
 const scheduleStatus = (result: SmtRunResult): string => result.reason ?? result.status
 const solverInteger = (model: string | undefined, name: "N" | "path"): number | undefined => {
-  const numeral = new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+Real\\s+(\\d+)(?:\\.0+)?\\)`).exec(model ?? "")?.[1]
-  return numeral === undefined ? undefined : Number(numeral)
+  const value = readSmtInteger(model, name)
+  return value === undefined || value < 0n ? undefined : Number(value)
 }
 const edgeStatus = (status: Status, next: Status): Status => {
   const rank: Record<Status, number> = { unsat: 0, sat: 1, unknown: 2, unavailable: 3, timeout: 4 }
@@ -95,7 +96,7 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
   const weights = problems.size === 0 ? exactWeights(model, budgetMs) : undefined
   if (ts && weights) {
     const input = opts.sourceFile?.text ?? source
-    const program = shared ?? browserProgram(ts, [{ path: fileName, code: input }])
+    const program = shared ?? (await browserProgram(ts, [{ path: fileName, code: input }]))
     const digest = computeDigest(JSON.stringify([fileName, input, maxItems, model, budgetMs]))
     const earliest = new Map<string, number>()
     const incompleteAt = new Map<string, number>()
@@ -108,7 +109,7 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
         solverStatus = "timeout"
         break
       }
-      const schedule = runBrowserProgram(program, items, opts.signal)
+      const schedule = await runBrowserProgram(program, items, opts.signal)
       const paths = schedule.runs.flatMap((run) => frameTrace(run) ?? [])
       relevant ||= paths.length > 0
       const independent = !schedule.observedCardinality && schedule.issues.length === 0 && paths.every((p) => p.issues.length === 0)

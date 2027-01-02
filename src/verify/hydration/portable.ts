@@ -96,7 +96,7 @@ const matchOtherSources = (diff: Difference, cause: Origin | undefined): Term[] 
   return shared
 }
 
-export const verifyHydration = (source: string, opts: HydrationOptions = {}): Promise<HydrationReport> => analyzeHydration("core/hydration-proof", source, opts)
+export const verifyHydration = async (source: string, opts: HydrationOptions = {}): Promise<HydrationReport> => analyzeHydration("core/hydration-proof", source, opts)
 
 export const analyzeHydration = async (ruleId: RenderRule, source: string, opts: HydrationOptions): Promise<HydrationReport> => {
   const file = opts.fileName ?? opts.sourceFile?.fileName ?? "component.tsx"
@@ -143,7 +143,7 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
   if (prepared?.entries.length === 0 && opts.entryPoints?.length) addIssue({ file, line: 1, key: file }, file, "No requested render entry was resolved.")
 
   const projectOutput = ruleId === "core/hydration-proof" && !opts.mountExpression && opts.checkSsrDrift !== false
-  if (prepared && projectOutput && !opts.signal?.aborted) proved.push(...deferredClockClaims(prepared.program, prepared.entries, ruleId, file, prepared.inputDigest))
+  if (prepared && projectOutput && !opts.signal?.aborted) proved.push(...(await deferredClockClaims(prepared.program, prepared.entries, ruleId, file, prepared.inputDigest)))
   for (const entry of prepared?.entries ?? []) {
     const subject = entrySubject(file, entry.name)
     const decide = renderDecider(ruleId, { ...opts, provenance: `${prepared!.inputDigest} ${subject}` })
@@ -171,15 +171,15 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
       continue
     }
     if (projectOutput) {
-      const image = serverImageOutput(prepared!.program, entry, ruleId, file, prepared!.inputDigest)
+      const image = await serverImageOutput(prepared!.program, entry, ruleId, file, prepared!.inputDigest)
       if (image) {
         proved.push(...image)
         continue
       }
     }
     const initial = opts.serverMountExpression
-    const ssr = executeRender(context, initial ? { ...entry, node: initial, module: initial.getSourceFile(), site: sourceSite(initial) } : entry)
-    const csr = executeRender({ ...context, world: "csr", pass: "client" }, entry)
+    const ssr = await executeRender(context, initial ? { ...entry, node: initial, module: initial.getSourceFile(), site: sourceSite(initial) } : entry)
+    const csr = await executeRender({ ...context, world: "csr", pass: "client" }, entry)
     if (!ssr.length || !csr.length) {
       addIssue(entry.site, subject, "No complete pair of initial render executions was lowered.")
       continue

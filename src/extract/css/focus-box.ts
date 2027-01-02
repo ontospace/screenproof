@@ -1,7 +1,8 @@
-import { singleColor } from "./color"
+import { typedValue } from "../../lang/css/declaration"
+import { borderLineWidth, boxParts, mayBeValid } from "../../lang/css/shorthand"
 import { cssWide, invalid, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
 import { addLengths, boundLength, cssLength, px, type CssLength, type LengthReferences } from "./lengths"
-import { cssWords, isIdent, type CssToken, type Declaration } from "./syntax"
+import { cssText, isIdent, isSymbol, type CssToken, type Declaration } from "./syntax"
 import { cssValueText, type StyleValues } from "./values"
 
 export type Side = "top" | "right" | "bottom" | "left"
@@ -29,23 +30,18 @@ const selectEdge = (
   declaration: Declaration,
   group: string,
   side: Side,
-  direction: BoxEdgeContext["direction"] | undefined
-): readonly CssToken[] | undefined => {
-  const property = declaration.property
-  if (cssWide(tokens) !== undefined) return tokens
-  if (property === group) {
-    const parts = cssWords(tokens)
-    if (parts.length < 1 || parts.length > 4) return undefined
-    if (sideIndex[side] === 0) return parts[0]
-    if (sideIndex[side] === 1) return parts[1] ?? parts[0]
-    if (sideIndex[side] === 2) return parts[2] ?? parts[0]
-    return parts[3] ?? parts[1] ?? parts[0]
-  }
-  if (property === `${group}-block` || property === `${group}-inline`) {
-    const parts = cssWords(tokens)
-    return parts.length === 1 || parts.length === 2 ? (logical(side, direction).endsWith("start") ? parts[0] : (parts[1] ?? parts[0])) : undefined
-  }
-  return tokens
+  direction: BoxEdgeContext["direction"] | undefined,
+  what?: "style" | "width"
+): { readonly all: readonly (readonly CssToken[])[]; readonly selected: readonly CssToken[] } | CssValue<never> | typeof invalid => {
+  const { property } = declaration
+  const start = logical(side, direction).endsWith("start")
+  const shorthand = property === group || property === `${group}-${what}`
+  const axis = property === `${group}-block` || property === `${group}-inline`
+  if (cssWide(tokens) !== undefined || (!shorthand && !axis)) return { all: [tokens], selected: tokens }
+  const all = boxParts(property, tokens)
+  if (all === undefined || all.length === 0) return mayBeValid(property, tokens) ? unknown(`the '${property}' value cannot be divided into its sides`) : invalid
+  const index = axis ? (start ? 0 : 1) : sideIndex[side]
+  return { all, selected: all[index] ?? all[index - 2] ?? all[0]! }
 }
 
 export const boxEdge = (
@@ -61,19 +57,20 @@ export const boxEdge = (
     property,
     edgeDeclarations(group, side, context?.direction),
     (tokens, declaration) => {
-      const selected = selectEdge(tokens, declaration, group, side, context?.direction)
+      const edge = selectEdge(tokens, declaration, group, side, context?.direction)
+      if ("kind" in edge) return edge
       const nonnegative = group === "padding" || group === "scroll-padding"
       const read = (part: readonly CssToken[]): Reading<Length> => {
         const val = cssLength(part, axis, group !== "scroll-margin", nonnegative, context?.lengths)
         return context !== undefined && group === "padding" && val.kind === "value" && val.value === "auto" ? invalid : val
       }
-      if (context !== undefined && cssWide(tokens) === undefined && [group, `${group}-block`, `${group}-inline`].includes(declaration.property)) {
-        for (const part of cssWords(tokens)) {
+      if (context !== undefined && cssWide(tokens) === undefined) {
+        for (const part of edge.all) {
           const value = read(part)
           if (value.kind === "invalid" || value.kind === "unknown") return value
         }
       }
-      return selected === undefined ? invalid : read(selected)
+      return read(edge.selected)
     },
     root
   )
@@ -104,46 +101,20 @@ const borderComponent = (tokens: readonly CssToken[], declaration: Declaration, 
   }
   if (cssWide(tokens) !== undefined) return what === "style" ? wordValue(tokens, borderStyles) : length(tokens)
   if (declaration.property === `border-${what}`) {
-    const selected = selectEdge(tokens, { ...declaration, property: "border" }, "border", side, context?.direction)
-    if (selected === undefined) return invalid
-    if (context !== undefined) {
-      for (const part of cssWords(tokens)) {
-        const read = what === "style" ? wordValue(part, borderStyles) : length(part)
-        if (read.kind === "invalid" || read.kind === "unknown") return read
-      }
-    }
-    return what === "style" ? wordValue(selected, borderStyles) : length(selected)
+    const edge = selectEdge(tokens, declaration, "border", side, context?.direction, what)
+    if ("kind" in edge) return edge
+    const read = (part: readonly CssToken[]): Reading<string | Length> => (what === "style" ? wordValue(part, borderStyles) : length(part))
+    return (context === undefined ? [] : edge.all.map(read)).find(({ kind }) => kind === "invalid" || kind === "unknown") ?? read(edge.selected)
   }
   if (declaration.property.endsWith(`-${what}`)) return what === "style" ? wordValue(tokens, borderStyles) : length(tokens)
 
-  const cluster = cssWords(tokens)
-  let style: string | undefined
-  let width: readonly CssToken[] | undefined
-  let painted = false
-  for (const part of cluster) {
-    if (part.length === 1 && borderStyles.some((candidate) => isIdent(part[0], candidate))) {
-      if (style !== undefined) return invalid
-      style = part[0]!.value.toLowerCase()
-    } else if (part[0]?.kind === "number" || (part[0]?.kind === "ident" && ["thin", "medium", "thick", "calc", "min", "max", "clamp"].includes(part[0].value.toLowerCase()))) {
-      if (width !== undefined) return invalid
-      width = part
-    } else {
-      const color = singleColor(part)
-      if (painted || color.kind === "invalid") return invalid
-      if (color.kind !== "value") return unknown("border color needs value validation before the shorthand can be used")
-      painted = true
-    }
-  }
-  if (context !== undefined && width !== undefined) {
-    const value = length(width)
-    if (value.kind === "invalid" || value.kind === "unknown") return value
-  }
-  if (what === "style") return valueOf(style ?? "none")
-  return width === undefined
-    ? context?.borderKeywords === undefined
-      ? unknown("border uses the user-agent medium width")
-      : valueOf(px(context.borderKeywords.medium))
-    : length(width)
+  const border = typedValue("border", cssText(tokens))
+  if (border === undefined) return tokens.some((token) => isSymbol(token, "(")) ? unknown("border shorthand needs value validation") : invalid
+  if (what === "style") return valueOf(border.style)
+  // css-tree keeps the exact authored number of the width.
+  const width = borderLineWidth(declaration.property, tokens)
+  if (width !== undefined) return length(width)
+  return context?.borderKeywords === undefined ? unknown("border uses the user-agent medium width") : valueOf(px(context.borderKeywords.medium))
 }
 
 export const borderWidth = (values: StyleValues, side: Side, context?: BoxEdgeContext): CssValue<CssLength> => {

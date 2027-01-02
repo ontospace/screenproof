@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Bound, Scheduler, continueRun } from "../storage/scheduler"
 import { Future, ScriptThrow, Unknown, undef, type Completion, type Realm, type Run, type Value } from "../storage/values"
 import { LoopOpaque, locationOf, type Site, type TaskSource } from "./model"
@@ -125,7 +125,7 @@ export class LoopSchedule extends Scheduler {
     return this.ledger.push({ registrar: parents[0], settler: parents[1], label, task: this.active?.key, ...(site === undefined ? {} : { site }) }) - 1
   }
 
-  *withCause(label: string, site: Site, registrar: number, run: Start): Run<void> {
+  async *withCause(label: string, site: Site, registrar: number, run: Start): Run<void> {
     const previous = this.cause
     this.cause = this.addCause(label, [registrar, previous], site)
     try {
@@ -204,7 +204,7 @@ export class LoopSchedule extends Scheduler {
       realm,
       "Timer",
       repeat ? "Interval" : "Timeout",
-      function* (this: LoopSchedule): Run<void> {
+      async function* (this: LoopSchedule): Run<void> {
         if (!this.timers.has(id)) return
         try {
           const body = run()
@@ -333,12 +333,12 @@ export class LoopSchedule extends Scheduler {
     this.checkpointHooks.push(run)
   }
 
-  callbackCheckpoint(realm: Realm): void {
+  async callbackCheckpoint(realm: Realm): Promise<void> {
     if (this.inCheckpoint) return
     const task = this.active
     const cause = this.cause
     try {
-      this.checkpointFor(realm)
+      await this.checkpointFor(realm)
     } finally {
       this.active = task
       this.cause = cause
@@ -359,7 +359,7 @@ export class LoopSchedule extends Scheduler {
       realm,
       "DomManipulation",
       "Report rejected promises",
-      function* (this: LoopSchedule) {
+      async function* (this: LoopSchedule) {
         for (const future of list) {
           const record = this.record(future)
           record.dispatched = this.mark("check whether the rejection is still unhandled", record.site, { promise: record.id })
@@ -378,7 +378,7 @@ export class LoopSchedule extends Scheduler {
     )
   }
 
-  private execute(job: Job): void {
+  private async execute(job: Job): Promise<void> {
     this.active = job
     this.cause = this.addCause(job.label, job.parents, job.site)
     if (job.timer !== undefined) this.timerCauses.set(this.cause, job.timer)
@@ -386,9 +386,9 @@ export class LoopSchedule extends Scheduler {
     try {
       const run = job.run()
       if (run === undefined) return
-      let result = run.next(undef)
+      let result = await run.next(undef)
       while (!result.done) {
-        if (result.value.kind === "pause") result = run.next(undef)
+        if (result.value.kind === "pause") result = await run.next(undef)
         else if (result.value.kind === "wait") {
           const future = result.value.future
           this.observe(future, (completion) => {
@@ -396,7 +396,7 @@ export class LoopSchedule extends Scheduler {
               job.realm,
               "Microtask",
               "Resume suspended script",
-              function* () {
+              async function* () {
                 yield* continueRun(run, completion)
               },
               { site: job.site }
@@ -414,7 +414,7 @@ export class LoopSchedule extends Scheduler {
     }
   }
 
-  private checkpointFor(realm: Realm): void {
+  private async checkpointFor(realm: Realm): Promise<void> {
     this.inCheckpoint = true
     const state: CheckpointState = { sites: new Map(), jobs: [], seen: new Map() }
     this.pendingCheckpoint = state
@@ -438,7 +438,7 @@ export class LoopSchedule extends Scheduler {
         state.seen.set(signature, { at: state.jobs.length, trace: this.transitions.length })
       }
       state.jobs.push("Microtask")
-      this.execute(this.micro.shift()!)
+      await this.execute(this.micro.shift()!)
     }
     this.pendingCheckpoint = undefined
     if (state.sites.size > 0) this.checkpoints.push({ sites: [...state.sites.values()], jobs: state.jobs, queued: 0 })
@@ -465,7 +465,7 @@ export class LoopSchedule extends Scheduler {
     })
   }
 
-  override drain(): void {
+  override async drain(): Promise<void> {
     while (!this.stopped) {
       this.tick()
       const candidates = this.legalNextJobs()
@@ -476,8 +476,8 @@ export class LoopSchedule extends Scheduler {
       this.waiting.splice(this.waiting.indexOf(next), 1)
       this.turnId += 1
       this.turnSource = next
-      this.execute(next)
-      this.checkpointFor(next.realm)
+      await this.execute(next)
+      await this.checkpointFor(next.realm)
     }
   }
 

@@ -22,6 +22,7 @@ import {
   type Value,
 } from "./float-model"
 import { all, any, choose, constOf, FALSE, literal, not, ONE, term, TRUE, validLength, ZERO, type Term } from "./float-terms"
+import { excludesType } from "./float-untyped"
 
 const arithmetic = new Map([
   ["+", "plus"],
@@ -45,11 +46,11 @@ const intMath = new Map([
   ["abs", "abs"],
 ] as const)
 
-export const liveBuiltin = (m: FloatModel, e: TsExpression, name: string): boolean => {
+export const liveBuiltin = async (m: FloatModel, e: TsExpression, name: string): Promise<boolean> => {
   const { ts } = m
   const u = unwrapExpr(ts, e)
   if (!ts.isIdentifier(u) || u.text !== name) return false
-  const sym = m.prog.symbolOf(u)
+  const sym = await m.prog.symbolOf(u)
   if (sym === undefined) return true
   return (sym.declarations ?? []).every((d) => d.getSourceFile().fileName.endsWith("/lib.sp-dataflow.d.ts"))
 }
@@ -174,13 +175,13 @@ const evaluateBinary = (m: FloatModel, s: FlowState, node: TsExpression, token: 
   }
   if (token === "===" || token === "!==" || token === "==" || token === "!=") {
     const eq = token.length === 2 ? equalValues(a, b, "loose") : (equalValues(a, b) ?? strictNumericComparison(m, a, b))
-    if ((token === "===" || token === "==") && a === b && a.kind === "number") {
+    if ((token === "===" || token === "==") && a === b && (a.kind === "number" || a.kind === "opaque")) {
       m.offer(
         s,
         {
           node,
           code: "ts/integer-overflow-nan",
-          bad: all([not(nullish(a)), term("nan", a.scalar)]),
+          ...(a.kind === "number" ? { bad: all([not(nullish(a)), term("nan", a.scalar)]) } : { why: "operand type is unmodelled" }),
           property: `${node.getText()} is reflexive`,
           message: `Self-equality \`${node.getText()}\` can be false for NaN.`,
           remediation: "Use Number.isNaN to test for NaN or narrow the value to a finite number.",
@@ -356,18 +357,24 @@ export const allocateArray = (
   return { result: m.allocate(s, "array", node.getText(), { length, dense, ...content }), valid }
 }
 
-export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescript").CallExpression, args: readonly Value[], frame?: Frame): Value | undefined => {
+export const callPrimitive = async (
+  m: FloatModel,
+  s: FlowState,
+  node: import("../../lang/ts").CallExpression,
+  args: readonly Value[],
+  frame?: Frame
+): Promise<Value | undefined> => {
   const { ts } = m
   const callee = unwrapExpr(ts, node.expression)
   if (ts.isIdentifier(callee)) {
-    if (liveBuiltin(m, callee, "Boolean") && args[0] !== undefined) return bool(truthOf(observe(args[0])))
-    if (liveBuiltin(m, callee, "isNaN") || liveBuiltin(m, callee, "isFinite")) {
+    if ((await liveBuiltin(m, callee, "Boolean")) && args[0] !== undefined) return bool(truthOf(observe(args[0])))
+    if ((await liveBuiltin(m, callee, "isNaN")) || (await liveBuiltin(m, callee, "isFinite"))) {
       // The global predicates apply ToNumber. The Number methods below
       // instead reject inputs of a different type without coercion.
       const n = toNumber(args[0] ?? UNDEF)
       return n === undefined ? undefined : bool(term(callee.text === "isNaN" ? "nan" : "finite", n))
     }
-    if (liveBuiltin(m, callee, "Number")) {
+    if (await liveBuiltin(m, callee, "Number")) {
       const n = args[0] === undefined ? ZERO : toNumber(args[0])
       if (n === undefined) return m.unknown("Number coercion")
       if (constOf(n) !== undefined && Number.isNaN(constOf(n))) {
@@ -386,8 +393,8 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
       }
       return num(n)
     }
-    if (liveBuiltin(m, callee, "Error")) return OBJECT
-    if (liveBuiltin(m, callee, "parseInt") || liveBuiltin(m, callee, "parseFloat")) {
+    if (await liveBuiltin(m, callee, "Error")) return OBJECT
+    if ((await liveBuiltin(m, callee, "parseInt")) || (await liveBuiltin(m, callee, "parseFloat"))) {
       const ac = args[0] === undefined ? undefined : concreteValue(args[0])
       const bc = args[1] === undefined ? undefined : concreteValue(args[1])
       if (ac === undefined || (args.length > 1 && typeof bc !== "number")) return m.unknown("number parsing")
@@ -400,7 +407,7 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
   if (!ts.isPropertyAccessExpression(callee)) return undefined
   const name = callee.name.text
   const base = unwrapExpr(ts, callee.expression)
-  if (m.replayingInput && name === "UTC" && liveBuiltin(m, base, "Date")) {
+  if (m.replayingInput && name === "UTC" && (await liveBuiltin(m, base, "Date"))) {
     // UTC has no host time zone dependency. Keep omitted parameters
     // distinct from explicit undefined. Only coerce known primitives.
     const parts = args.slice(0, 7).map((v) => constOf(toNumber(v)))
@@ -408,30 +415,35 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
     const [year = NaN, ...rest] = parts
     return num(Date.UTC(year, ...rest))
   }
-  if (liveBuiltin(m, base, "Array") && name === "isArray") {
+  if ((await liveBuiltin(m, base, "Array")) && name === "isArray") {
     const target = args[0] ?? UNDEF
     const obj = target.kind === "ref" ? s.heap.get(target.id) : undefined
     if (target.kind === "opaque" || target.kind === "known-object" || (obj?.kind === "record" && obj.external) || m.runtimeInputs.has(target))
       return bool(all([not(nullish(target)), m.fresh("Array.isArray", "Bool", false)]))
     return bool(target.kind === "ref" && s.heap.get(target.id)?.kind === "array" && !s.heap.get(target.id)?.typedArrayKind ? not(nullish(target)) : FALSE)
   }
-  if (liveBuiltin(m, base, "Object") && name === "is" && args.length === 2) {
+  if ((await liveBuiltin(m, base, "Object")) && name === "is" && args.length === 2) {
     const e = equalValues(args[0]!, args[1]!, "same")
     return e === undefined ? m.unknown("Object.is operands") : bool(e)
   }
-  if (liveBuiltin(m, base, "Object") && name === "freeze" && args[0]?.kind === "ref") {
+  if ((await liveBuiltin(m, base, "Object")) && name === "freeze" && args[0]?.kind === "ref") {
     const old = s.heap.get(args[0].id)
     if (old !== undefined) s.heap.set(args[0].id, { ...old, frozen: true })
     return args[0]
   }
-  if (liveBuiltin(m, base, "Number") && args[0] !== undefined) {
+  if ((await liveBuiltin(m, base, "Number")) && args[0] !== undefined) {
     const a = args[0]
     const op = name === "isFinite" ? "finite" : name === "isNaN" ? "nan" : name === "isInteger" ? "integer" : name === "isSafeInteger" ? "safe" : undefined
-    if (op !== undefined && a.kind !== "opaque") return a.kind === "number" ? bool(all([not(nullish(a)), term(op, a.scalar)])) : bool(FALSE)
+    if (op !== undefined && (a.kind !== "opaque" || excludesType(a, "number"))) return a.kind === "number" ? bool(all([not(nullish(a)), term(op, a.scalar)])) : bool(FALSE)
   }
-  if (!liveBuiltin(m, base, "Math")) return undefined
+  if (!(await liveBuiltin(m, base, "Math"))) return undefined
   const operands = args.map(toNumber)
-  if (!operands.every((a): a is Term => a !== undefined)) return m.unknown(`Math.${name} argument coercion`)
+  const sqrt = { node, code: "ts/integer-overflow-nan", property: "square root operand is non-negative" } as const
+  const negative = { message: `\`${node.getText()}\` can evaluate to NaN on a negative operand.`, remediation: "Guard the square root operand against negative values." }
+  if (!operands.every((a): a is Term => a !== undefined)) {
+    if (name === "sqrt") m.offer(s, { ...sqrt, ...negative, why: "square root operand coercion is unmodelled" }, frame)
+    return m.unknown(`Math.${name} argument coercion`)
+  }
   if (name === "max" || name === "min") {
     return num(operands.reduce((x, y) => term(name, x, y), literal(name === "max" ? -Infinity : Infinity)))
   }
@@ -441,21 +453,7 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
     const op = intMath.get(name as "floor")
     if (op !== undefined) {
       const result = term(op, a)
-      if (op === "sqrt") {
-        m.offer(
-          s,
-          {
-            node,
-            code: "ts/integer-overflow-nan",
-            bad: term("lt", a, ZERO),
-            property: "square root operand is non-negative",
-            message: `\`${node.getText()}\` can evaluate to NaN on a negative operand.`,
-            remediation: "Guard the square root operand against negative values.",
-            witness: { operand: a },
-          },
-          frame
-        )
-      }
+      if (op === "sqrt") m.offer(s, { ...sqrt, ...negative, bad: term("lt", a, ZERO), witness: { operand: a } }, frame)
       return num(result)
     }
     const x = constOf(a)
@@ -470,11 +468,11 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
   return undefined
 }
 
-export const bindKnownGlobals = (m: FloatModel, e: import("typescript").Identifier): Value | undefined => {
-  if (symbolCell(m, e) !== undefined && !liveBuiltin(m, e, e.text)) return undefined
+export const bindKnownGlobals = async (m: FloatModel, e: import("../../lang/ts").Identifier): Promise<Value | undefined> => {
+  if ((await symbolCell(m, e)) !== undefined && !(await liveBuiltin(m, e, e.text))) return undefined
   if (e.text === "NaN") return num(NaN)
   if (e.text === "Infinity") return num(Infinity)
-  if (m.replayingInput && liveBuiltin(m, e, "Date")) return value({ kind: "known-object", callable: true })
+  if (m.replayingInput && (await liveBuiltin(m, e, "Date"))) return value({ kind: "known-object", callable: true })
   if (["Number", "Object", "Reflect", "Array", "Promise", "Map", "Set", "String", "Boolean", "Function"].includes(e.text)) return value({ kind: "known-object", callable: true })
   if (["Math", "console", "JSON", "Reflect"].includes(e.text)) return OBJECT
   return undefined

@@ -3,6 +3,9 @@ import { existsSync, readFileSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { TypeFlags } from "../lang/ts"
+import { everyAsync } from "../lang/ts/async"
+import { parseJsonc } from "../lang/ts/resolve"
 
 /** Lightweight cached interface over `tsrs/async`'s Rust TypeScript 7 type checker. */
 export interface TsrsTypeOracle {
@@ -29,16 +32,16 @@ interface TsrsSourceFileLike extends TsrsNodeLike {
 }
 
 interface TsrsTypeLike {
-  readonly flags?: number
-  readonly isUnionType?: () => boolean
-  readonly types?: readonly TsrsTypeLike[]
+  readonly flags: TypeFlags
+  readonly isUnionType: () => boolean
+  readonly getTypes?: () => Promise<readonly TsrsTypeLike[]>
 }
 
 interface TsrsCheckerLike {
   readonly getTypeAtLocation: (node: TsrsNodeLike) => Promise<TsrsTypeLike>
   readonly typeToString: (type: unknown) => Promise<string>
-  readonly isArrayType?: (type: TsrsTypeLike) => Promise<boolean>
-  readonly isTupleType?: (type: TsrsTypeLike) => Promise<boolean>
+  readonly isArrayType: (type: TsrsTypeLike) => Promise<boolean>
+  readonly isTupleType: (type: TsrsTypeLike) => Promise<boolean>
 }
 
 interface TsrsProjectLike {
@@ -67,47 +70,11 @@ interface ParsedTsconfig {
   readonly files?: readonly unknown[]
 }
 
-const stripJsonCommentsAndTrailingCommas = (raw: string): string => {
-  let out = ""
-  let inStr = false
-  let esc = false
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!
-    const next = raw[i + 1]
-    if (inStr) {
-      out += ch
-      if (esc) esc = false
-      else if (ch === "\\") esc = true
-      else if (ch === '"') inStr = false
-      continue
-    }
-    if (ch === '"') {
-      inStr = true
-      out += ch
-      continue
-    }
-    if (ch === "/" && next === "/") {
-      while (i < raw.length && raw[i] !== "\n") i += 1
-      out += "\n"
-      continue
-    }
-    if (ch === "/" && next === "*") {
-      i += 2
-      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i += 1
-      i += 1
-      continue
-    }
-    out += ch
-  }
-  return out.replace(/,\s*([}\]])/g, "$1")
-}
-
-const parseTsconfigFile = (tsconfigPath: string): ParsedTsconfig | undefined => {
+const parseTsconfigFile = async (tsconfigPath: string): Promise<ParsedTsconfig | undefined> => {
   try {
-    const raw = readFileSync(tsconfigPath, "utf8")
-    const parsed: unknown = JSON.parse(stripJsonCommentsAndTrailingCommas(raw))
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined
-    return parsed as ParsedTsconfig
+    const { config, error } = await parseJsonc(tsconfigPath, readFileSync(tsconfigPath, "utf8"))
+    if (error !== undefined || typeof config !== "object" || config === null || Array.isArray(config)) return undefined
+    return config as ParsedTsconfig
   } catch {
     return undefined
   }
@@ -127,7 +94,7 @@ const resolveReferenceTsconfig = (parentTsconfig: string, refPath: string): stri
   }
 }
 
-const collectTsconfigProjects = (rootTsconfig: string): readonly string[] => {
+const collectTsconfigProjects = async (rootTsconfig: string): Promise<readonly string[]> => {
   const visited = new Set<string>()
   const result: string[] = []
   const queue = [resolve(rootTsconfig)]
@@ -135,7 +102,7 @@ const collectTsconfigProjects = (rootTsconfig: string): readonly string[] => {
     const current = queue.shift()!
     if (visited.has(current)) continue
     visited.add(current)
-    const parsed = parseTsconfigFile(current)
+    const parsed = await parseTsconfigFile(current)
     if (parsed === undefined) continue
     result.push(current)
     if (Array.isArray(parsed.references)) {
@@ -164,6 +131,12 @@ const findNearestTsconfig = (rootDir: string, explicit?: string): string | undef
     if (parent === cur) return undefined
     cur = parent
   }
+}
+
+interface TypeAnswer {
+  readonly text: string
+  readonly nullable: boolean
+  readonly isArrOrStr: boolean
 }
 
 const isNodeLike = (value: unknown): value is TsrsNodeLike => typeof value === "object" && value !== null && "pos" in value && "end" in value
@@ -195,56 +168,12 @@ const findDeepestNodeAt = (root: TsrsNodeLike, targetPos: number): TsrsNodeLike 
   return best
 }
 
-const splitTopLevelUnion = (ty: string): readonly string[] => {
-  const parts: string[] = []
-  let depth = 0
-  let start = 0
-  for (let i = 0; i < ty.length; i += 1) {
-    const ch = ty[i]!
-    if (ch === "(" || ch === "<" || ch === "[" || ch === "{") depth += 1
-    else if (ch === ")" || ch === ">" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1)
-    else if (ch === "|" && depth === 0) {
-      parts.push(ty.slice(start, i).trim())
-      start = i + 1
-    }
-  }
-  const tail = ty.slice(start).trim()
-  if (tail.length > 0) parts.push(tail)
-  return parts
-}
+const membersOf = async (type: TsrsTypeLike): Promise<readonly TsrsTypeLike[]> => (type.isUnionType() ? ((await type.getTypes?.()) ?? [type]) : [type])
 
-const stripOuterParens = (ty: string): string => {
-  let s = ty.trim()
-  while (s.startsWith("(") && s.endsWith(")")) {
-    let depth = 0
-    let wrapsAll = true
-    for (let i = 0; i < s.length - 1; i += 1) {
-      const ch = s[i]!
-      if (ch === "(") depth += 1
-      else if (ch === ")") depth -= 1
-      if (depth === 0) {
-        wrapsAll = false
-        break
-      }
-    }
-    if (!wrapsAll) break
-    s = s.slice(1, -1).trim()
-  }
-  return s
-}
+const acceptsNullish = (type: TsrsTypeLike): boolean => (type.flags & (TypeFlags.Null | TypeFlags.Undefined | TypeFlags.Any | TypeFlags.Unknown)) !== 0
 
-const isSingleArrayOrString = (raw: string): boolean => {
-  let s = stripOuterParens(raw)
-  if (s.startsWith("readonly ")) s = stripOuterParens(s.slice(9))
-  if (s === "string") return true
-  if (s.startsWith("Array<") && s.endsWith(">")) return true
-  if (s.startsWith("ReadonlyArray<") && s.endsWith(">")) return true
-  if (s.endsWith("[]")) return true
-  if (s.startsWith("[") && s.endsWith("]")) return true
-  return false
-}
-
-const NULLABLE_TYPE_RE = /(?:^|\|)\s*(?:null|undefined)\s*(?:\||$)/
+const isArrayOrString = async (checker: TsrsCheckerLike, type: TsrsTypeLike): Promise<boolean> =>
+  (type.flags & TypeFlags.StringLike) !== 0 || (await checker.isArrayType(type)) || (await checker.isTupleType(type))
 
 const isTsrsAsyncModule = (mod: unknown): mod is TsrsAsyncModuleLike =>
   typeof mod === "object" && mod !== null && "API" in mod && typeof (mod as { readonly API?: unknown }).API === "function"
@@ -274,7 +203,7 @@ const loadTsrsAsync = async (): Promise<TsrsAsyncModuleLike | undefined> => {
 export const createTsrsTypeOracle = async (rootDir: string, tsconfigPath?: string): Promise<TsrsTypeOracle | undefined> => {
   const tsconfig = findNearestTsconfig(rootDir, tsconfigPath)
   if (tsconfig === undefined) return undefined
-  const openProjects = collectTsconfigProjects(tsconfig)
+  const openProjects = await collectTsconfigProjects(tsconfig)
   if (openProjects.length === 0) return undefined
   const tsrsMod = await loadTsrsAsync()
   if (tsrsMod === undefined) return undefined
@@ -290,7 +219,7 @@ export const createTsrsTypeOracle = async (rootDir: string, tsconfigPath?: strin
     }
 
     const fileCache = new Map<string, { readonly project: TsrsProjectLike; readonly sf: TsrsSourceFileLike } | null>()
-    const typeCache = new Map<string, { readonly text: string; readonly isArrOrStr: boolean } | undefined>()
+    const typeCache = new Map<string, TypeAnswer | undefined>()
     let closed = false
 
     const resolveFileEntry = async (filePath: string): Promise<{ readonly project: TsrsProjectLike; readonly sf: TsrsSourceFileLike } | undefined> => {
@@ -315,25 +244,7 @@ export const createTsrsTypeOracle = async (rootDir: string, tsconfigPath?: strin
       return undefined
     }
 
-    const checkArrayOrStringType = async (checker: TsrsCheckerLike, ty: TsrsTypeLike, text: string): Promise<boolean> => {
-      try {
-        if (typeof checker.isArrayType === "function" && (await checker.isArrayType(ty))) return true
-        if (typeof checker.isTupleType === "function" && (await checker.isTupleType(ty))) return true
-        if (typeof ty.isUnionType === "function" && ty.isUnionType() && Array.isArray(ty.types) && ty.types.length > 0) {
-          for (const member of ty.types) {
-            const mt = await checker.typeToString(member)
-            if (!(await checkArrayOrStringType(checker, member, mt))) return false
-          }
-          return true
-        }
-      } catch {
-        // Fall back to balanced string inspection.
-      }
-      const parts = splitTopLevelUnion(text)
-      return parts.length > 0 && parts.every((p) => isSingleArrayOrString(p))
-    }
-
-    const queryAt = async (filePath: string, pos: number): Promise<{ readonly text: string; readonly isArrOrStr: boolean } | undefined> => {
+    const queryAt = async (filePath: string, pos: number): Promise<TypeAnswer | undefined> => {
       if (closed) return undefined
       const abs = resolve(rootDir, filePath)
       const key = `${abs}:${pos}`
@@ -360,8 +271,8 @@ export const createTsrsTypeOracle = async (rootDir: string, tsconfigPath?: strin
           typeCache.set(key, undefined)
           return undefined
         }
-        const isArrOrStr = await checkArrayOrStringType(entry.project.checker, ty, text)
-        const result = { text, isArrOrStr }
+        const members = await membersOf(ty)
+        const result = { text, nullable: members.some(acceptsNullish), isArrOrStr: await everyAsync(members, (member) => isArrayOrString(entry.project.checker, member)) }
         typeCache.set(key, result)
         return result
       } catch {
@@ -372,12 +283,7 @@ export const createTsrsTypeOracle = async (rootDir: string, tsconfigPath?: strin
 
     const getTypeStringAt = async (filePath: string, pos: number): Promise<string | undefined> => (await queryAt(filePath, pos))?.text
 
-    const isNullableAt = async (filePath: string, pos: number): Promise<boolean | undefined> => {
-      const q = await queryAt(filePath, pos)
-      if (q === undefined) return undefined
-      if (q.text === "any" || q.text === "unknown") return true
-      return splitTopLevelUnion(q.text).some((part) => part === "null" || part === "undefined" || NULLABLE_TYPE_RE.test(part))
-    }
+    const isNullableAt = async (filePath: string, pos: number): Promise<boolean | undefined> => (await queryAt(filePath, pos))?.nullable
 
     const isArrayOrStringAt = async (filePath: string, pos: number): Promise<boolean | undefined> => (await queryAt(filePath, pos))?.isArrOrStr
 

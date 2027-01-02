@@ -12,9 +12,9 @@ import { lowerJsCondition } from "./lower-js-condition"
 import { referenceDefinedness } from "./reference-definedness"
 import type { IrExpr, IrFunction, IrParam, IrType, TrustBoundaryNote } from "./types"
 
-type LowerExprFn = (expr: TsExpression, c: ExprLowerCtx) => IrExpr
+type LowerExprFn = (expr: TsExpression, c: ExprLowerCtx) => Promise<IrExpr>
 
-const extractSingleExprBody = (ctx: ExprLowerCtx, cb: import("typescript").ArrowFunction | import("typescript").FunctionExpression): TsExpression | undefined => {
+const extractSingleExprBody = (ctx: ExprLowerCtx, cb: import("../../lang/ts").ArrowFunction | import("../../lang/ts").FunctionExpression): TsExpression | undefined => {
   const { ts } = ctx
   if (!ts.isBlock(cb.body)) return cb.body
   return cb.body.statements.length === 1 && ts.isReturnStatement(cb.body.statements[0]!) ? cb.body.statements[0]!.expression : undefined
@@ -61,7 +61,7 @@ const makePredCtx = (ctx: ExprLowerCtx, bindings: readonly { readonly name: stri
 }
 
 /** Lower a pure `arr.reduce((acc, x) => expr, init)` call to a verified left-fold recursive helper. */
-export const lowerReduceCall = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): IrExpr | undefined => {
+export const lowerReduceCall = async (node: import("../../lang/ts").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): Promise<IrExpr | undefined> => {
   const { ts } = ctx
   if (ctx.registerHelper === undefined || node.arguments.length !== 2) return undefined
   const cb = node.arguments[0]!
@@ -82,7 +82,7 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
   if (bodyNode === undefined) return undefined
 
   const elemType = inferSeqElemType(target, ctx)
-  const initIr = lowerExpr(initNode, ctx)
+  const initIr = await lowerExpr(initNode, ctx)
   const accType = inferExprType(initIr, ctx)
   if (!isConcreteType(elemType) || !isConcreteType(accType)) return undefined
 
@@ -100,7 +100,7 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
     ],
     trustOut
   )
-  const bodyIr = lowerExpr(bodyNode, predCtx)
+  const bodyIr = await lowerExpr(bodyNode, predCtx)
   if (trustOut.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
 
   const captured = captureFreeVars(bodyIr, [accName, elemName], ctx)
@@ -150,8 +150,8 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
 
 /** Find uses the same first-match proof as findIndex. The result is the
  * element at the selected index, or undefined if the search exhausted it. */
-export const lowerFindCall = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): IrExpr | undefined => {
-  const index = lowerFindIndexCall(node, target, ctx, lowerExpr)
+export const lowerFindCall = async (node: import("../../lang/ts").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): Promise<IrExpr | undefined> => {
+  const index = await lowerFindIndexCall(node, target, ctx, lowerExpr)
   if (!index) return
   ctx.usePrelude("Option")
   const name = ctx.freshTemp?.("spMatchedIndex") ?? "spMatchedIndex"
@@ -172,7 +172,7 @@ export const lowerFindCall = (node: import("typescript").CallExpression, target:
 }
 
 /** Recursive search with an inductive absence-of-earlier-matches invariant. */
-export const lowerFindIndexCall = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): IrExpr | undefined => {
+export const lowerFindIndexCall = async (node: import("../../lang/ts").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): Promise<IrExpr | undefined> => {
   const { ts } = ctx
   if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
   const cb = node.arguments[0]!
@@ -201,7 +201,7 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
     names.map((name, i) => ({ name, type: positions[i]! })),
     trustOut
   )
-  const bodyIr = lowerJsCondition(lowerExpr(bodyNode, predCtx), predCtx)
+  const bodyIr = await lowerJsCondition(await lowerExpr(bodyNode, predCtx), predCtx)
   if (trustOut.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
   const checks = referenceDefinedness(
     bodyIr,
@@ -333,7 +333,7 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
 }
 
 /** Lower a pure `arr.flatMap(x => expr)` call to a verified recursive helper returning `seq<U>`. */
-export const lowerFlatMapCall = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): IrExpr | undefined => {
+export const lowerFlatMapCall = async (node: import("../../lang/ts").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): Promise<IrExpr | undefined> => {
   const { ts } = ctx
   if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
   const cb = node.arguments[0]!
@@ -352,7 +352,7 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
   const paramName = param.name.text
   const trustOut: TrustBoundaryNote[] = []
   const predCtx = makePredCtx(ctx, [{ name: paramName, type: elemType.kind === "option" && elemType.holeOnly ? elemType.inner : elemType }], trustOut)
-  const rawBodyIr = lowerExpr(bodyNode, predCtx)
+  const rawBodyIr = await lowerExpr(bodyNode, predCtx)
   if (trustOut.length > 0 || !isSafeFilterBody(rawBodyIr)) return undefined
 
   const rawBodyType = inferExprType(rawBodyIr, predCtx)

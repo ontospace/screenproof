@@ -1,3 +1,4 @@
+import { questionTokenOf } from "../../lang/ts/compat"
 import { parameters } from "./float-functions"
 import { TextInputs } from "./float-input-search"
 import { concreteValue, nullish, num, STEP_LIMIT, textValue, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
@@ -7,7 +8,7 @@ import type { TsNode } from "../ast-utils"
 
 export interface InputTrial {
   readonly call: string
-  readonly prepare: (m: FloatModel, s: FlowState) => Value[] | undefined
+  readonly prepare: (m: FloatModel, s: FlowState) => Promise<Value[] | undefined>
   readonly observe: NonNullable<FloatModel["compareInput"]>
   readonly expand?: (model: FloatModel) => void
 }
@@ -21,7 +22,7 @@ const numbers = function* (name: string): Generator<InputTrial> {
   for (const seed of seeds) {
     yield {
       call: name + "(" + JSON.stringify(seed) + ")",
-      prepare: () => [num(seed)],
+      prepare: async () => [num(seed)],
       observe(node, _op, a, b, _result, invocation) {
         const caller = invocation ?? node
         const x = concreteValue(a),
@@ -38,7 +39,7 @@ const numbers = function* (name: string): Generator<InputTrial> {
   }
 }
 
-type Parameter = import("typescript").ParameterDeclaration
+type Parameter = import("../../lang/ts").ParameterDeclaration
 
 // Keep the declared object and its aliasing semantics. Fix only one
 // mandatory Uint8Array field or the input array itself. Demand the same
@@ -52,10 +53,10 @@ const buffers = function* (name: string, head: Parameter, field?: string): Gener
     const argument = "new Uint8Array(" + JSON.stringify(data) + ")"
     yield {
       call: field === undefined ? name + "(" + argument + ")" : name + " with " + head.name.getText() + "." + field + " = " + argument,
-      prepare(m, s) {
-        const arg = m.fromAnnotation(s, m.prog.checker.getTypeAtLocation(head), head.type, head.name.getText(), true)
+      async prepare(m, s) {
+        const arg = await m.fromAnnotation(s, await m.prog.checker.getTypeAtLocation(head), head.type, head.name.getText(), true)
         if (arg.kind !== "ref" || constOf(nullish(arg)) !== false) return
-        const target = field === undefined ? arg : m.getField(s, arg.id, field)
+        const target = field === undefined ? arg : await m.getField(s, arg.id, field)
         if (target.kind !== "ref" || constOf(nullish(target)) !== false) return
         const o = s.heap.edit(target.id)
         if (!o.input || o.epoch || !o.length || o.typedArrayKind !== "Uint8Array" || constOf(o.dense) !== true) return
@@ -103,22 +104,22 @@ const buffers = function* (name: string, head: Parameter, field?: string): Gener
   }
 }
 
-export const inputTrials = function* (m: FloatModel, fn: Fn, name: string): Generator<InputTrial> {
+export const inputTrials = async function* (m: FloatModel, fn: Fn, name: string): AsyncGenerator<InputTrial> {
   const { ts, prog } = m
   const { checker } = prog
   const [head, ...rest] = parameters(ts, fn)
   if (!head || head.dotDotDotToken) return
-  const body = checker.getTypeAtLocation(head)
+  const body = await checker.getTypeAtLocation(head)
   const required = (p: Parameter) => !p.initializer && !p.questionToken && !p.dotDotDotToken
-  const cursor = rest[0] && required(rest[0]) && checker.getTypeAtLocation(rest[0]).flags === ts.TypeFlags.Number
+  const cursor = rest[0] && required(rest[0]) && (await checker.getTypeAtLocation(rest[0])).flags === ts.TypeFlags.Number
   if (rest.slice(cursor ? 1 : 0).some(required)) return
-  if (checker.isTypeAssignableTo(checker.getStringType(), body)) {
+  if (await checker.isTypeAssignableTo(await checker.getStringType(), body)) {
     const search = new TextInputs()
     for (const text of search.cases) {
       for (const i of cursor ? new Set([text.length, 0]) : [undefined]) {
         yield {
           call: name + "(" + JSON.stringify(text) + (i === undefined ? "" : ", " + i) + ")",
-          prepare: () => (i === undefined ? [textValue(text)] : [textValue(text), num(i)]),
+          prepare: async () => (i === undefined ? [textValue(text)] : [textValue(text), num(i)]),
           ...search.trace(text),
         }
       }
@@ -126,11 +127,11 @@ export const inputTrials = function* (m: FloatModel, fn: Fn, name: string): Gene
   }
   if (cursor) return
   if (body.flags === ts.TypeFlags.Number) yield* numbers(name)
-  if (head.type && typedArrayAnnotation(prog, head.type) === "Uint8Array") yield* buffers(name, head)
+  if (head.type && (await typedArrayAnnotation(prog, head.type)) === "Uint8Array") yield* buffers(name, head)
   if (!ts.isIdentifier(head.name) || !(body.flags & ts.TypeFlags.Object)) return
-  for (const property of body.getProperties()) {
+  for (const property of await body.getProperties()) {
     const d = property.valueDeclaration
-    if (!d || (!ts.isPropertySignature(d) && !ts.isPropertyDeclaration(d)) || !d.type || d.questionToken || !ts.isIdentifier(d.name)) continue
-    if (typedArrayAnnotation(prog, d.type) === "Uint8Array") yield* buffers(name, head, d.name.text)
+    if (!d || (!ts.isPropertySignature(d) && !ts.isPropertyDeclaration(d)) || !d.type || questionTokenOf(d) || !ts.isIdentifier(d.name)) continue
+    if ((await typedArrayAnnotation(prog, d.type)) === "Uint8Array") yield* buffers(name, head, d.name.text)
   }
 }

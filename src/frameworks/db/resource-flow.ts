@@ -1,16 +1,17 @@
 // A source path keeps physical connection or lock identity, the actual operation
 // order, and exceptional completions. Calls may reject before taking effect;
 // rollback and release are obligations under successful cleanup transport.
+import { flatMapAsync, mapAsync, someAsync } from "../../lang/ts/async"
 import { lineOf, unwrapExpr, type TsExpression, type TsNode } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { batom, bconst, bgroup, bnot, type RaceBool } from "../prisma/race-terms"
 import { accessOf, isPooledReceiver, nodeKey, sourceValueOf, stableAccess } from "./source-identity"
-import { parseSqlStatement } from "./sql-ir"
-import { calleeName, extractSqlCalls, isFnNode, SQL_METHOD_NAMES } from "./toctou-sql"
+import { dialectOf } from "./sql-dialect"
+import { calleeName, isFnNode, SQL_METHOD_NAMES, sqlOperationsOf } from "./toctou-sql"
 import { runWorkflow, type FlowEvaluation, type FlowState } from "./workflow-flow"
 
-type Call = import("typescript").CallExpression
-type Fn = import("typescript").FunctionLikeDeclaration
+type Call = import("../../lang/ts").CallExpression
+type Fn = import("../../lang/ts").FunctionLikeDeclaration
 export type ResourceOpKind = "checkout" | "begin" | "commit" | "rollback" | "query" | "drop" | "lock" | "unlock" | "hand-off" | "reject"
 export interface ResourceOp {
   readonly kind: ResourceOpKind
@@ -61,7 +62,7 @@ export const enclosingResourceFunction = (prog: DataflowProgram, site: TsNode): 
   return undefined
 }
 
-export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transaction" | "lock"): ResourceFlow | undefined => {
+export const lowerResourceFlow = async (prog: DataflowProgram, fn: Fn, track: "transaction" | "lock"): Promise<ResourceFlow | undefined> => {
   const { ts } = prog
   if (fn.body === undefined) return undefined
   const failed = (s: State, reason: string): Outcome[] => [{ state: { ...s, completion: { kind: "unsupported", reason } }, value: empty }]
@@ -71,41 +72,41 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
     const guard = bgroup("and", [s.store.guard, yes ? test : bnot(test)])
     return guard.kind === "constant" && !guard.value ? undefined : { ...s, store: { ...s.store, guard } }
   }
-  const bind = (s: State, name: import("typescript").BindingName, val: Value): State => {
+  const bind = async (s: State, name: import("../../lang/ts").BindingName, val: Value): Promise<State> => {
     if (!ts.isIdentifier(name)) return failed(s, "resource binding is destructured")[0]!.state
-    const id = prog.symbolId(name)
+    const id = await prog.symbolId(name)
     return id === undefined ? failed(s, "resource binding is unresolved")[0]!.state : { ...s, store: { ...s.store, values: new Map([...s.store.values, [id, val]]) } }
   }
-  const get = (s: State, raw: TsExpression): Value => {
+  const get = async (s: State, raw: TsExpression): Promise<Value> => {
     const e = unwrapExpr(ts, raw)
     if (ts.isIdentifier(e)) {
-      const id = prog.symbolId(e)
+      const id = await prog.symbolId(e)
       const bound = id !== undefined ? s.store.values.get(id) : undefined
       if (bound !== undefined) return bound
-      if (e.text === "undefined" && prog.symbolOf(e)?.valueDeclaration === undefined) return empty
+      if (e.text === "undefined" && (await prog.symbolOf(e))?.valueDeclaration === undefined) return empty
     }
     const p = accessOf(prog, e)
     if (p !== undefined) {
-      const base = get(s, p.object)
+      const base = await get(s, p.object)
       if (base.kind === "reference") return { kind: "reference", key: JSON.stringify([base.key, p.key]) }
     }
-    const source = sourceValueOf(prog, e)
+    const source = await sourceValueOf(prog, e)
     if (source.kind === "literal") return { kind: "literal", value: source.value }
     if (source.kind === "binding") return { kind: "reference", key: source.key }
     return { kind: "opaque", key: nodeKey(e) }
   }
-  const keyValue = (s: State, raw: TsExpression): string | undefined => {
+  const keyValue = async (s: State, raw: TsExpression): Promise<string | undefined> => {
     const e = unwrapExpr(ts, raw)
     if (ts.isTemplateExpression(e)) {
       let key = JSON.stringify(e.head.text)
       for (const span of e.templateSpans) {
-        const value = keyValue(s, span.expression)
+        const value = await keyValue(s, span.expression)
         if (value === undefined) return undefined
         key += JSON.stringify([value, span.literal.text])
       }
       return `template:${key}`
     }
-    const value = get(s, e)
+    const value = await get(s, e)
     if (value.kind === "literal") return JSON.stringify(["literal", value.value])
     return value.kind === "reference" ? value.key : undefined
   }
@@ -126,21 +127,21 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
     const op = emit(s, call, "reject", "")
     return { ...op, state: { ...op.state, completion: { kind: "throw", value: { kind: "opaque", key: `exception:${nodeKey(call)}` } } } }
   }
-  const onCall = (s: State, call: Call, awaited: boolean): readonly Outcome[] => {
+  const onCall = async (s: State, call: Call, awaited: boolean): Promise<readonly Outcome[]> => {
     const name = calleeName(ts, call)
     const access = accessOf(prog, call.expression)
-    const recv = access !== undefined ? get(s, access.object) : undefined
+    const recv = access !== undefined ? await get(s, access.object) : undefined
     const receiver =
-      track === "transaction" && access !== undefined && isPooledReceiver(prog, access.object)
+      track === "transaction" && access !== undefined && (await isPooledReceiver(prog, access.object))
         ? nodeKey(call)
         : recv?.kind === "reference"
           ? recv.key
           : access !== undefined
-            ? stableAccess(prog, access.object)
+            ? await stableAccess(prog, access.object)
             : undefined
     const stable = receiver ?? nodeKey(call.expression)
     const arg = call.arguments[0]
-    const argKey = arg !== undefined ? keyValue(s, arg) : undefined
+    const argKey = arg !== undefined ? await keyValue(s, arg) : undefined
     const isNx =
       name === "set" &&
       call.arguments.slice(2).some((param) => {
@@ -173,8 +174,8 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       return failed(s, "lock release key or handle is unresolved")
     }
     if (track === "transaction") {
-      const sql = extractSqlCalls(ts, call).find((c) => c.node === call || ts.isTaggedTemplateExpression(c.node))
-      const parsed = sql !== undefined ? parseSqlStatement(sql.sql) : undefined
+      const sql = sqlOperationsOf(ts, call, await dialectOf(prog, call))[0]?.lowering
+      const parsed = sql?.status === "statement" ? sql.statement : undefined
       const kind =
         parsed?.kind === "begin" || parsed?.kind === "commit" || parsed?.kind === "rollback"
           ? parsed.kind
@@ -198,8 +199,8 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       if (name === "release" && receiver !== undefined) return [emit(s, call, "drop", receiver)]
       if (name !== undefined && SQL_METHOD_NAMES.has(name)) {
         if (receiver === undefined) return failed(s, "query receiver is unresolved")
-        if (sql !== undefined && parsed === undefined && /^\s*(?:begin|commit|rollback|savepoint|release)\b/i.test(sql.sql))
-          return failed(s, "unsupported transaction or savepoint command")
+        if (sql?.status === "unparsed") return failed(s, sql.reason)
+        if (sql?.status === "unsupported" && sql.control) return failed(s, sql.ambiguous === true ? sql.reason : "unsupported transaction or savepoint command")
         if (sql === undefined) return failed(s, "dynamic SQL could change transaction state")
         return [emit(s, call, "query", receiver, { kind: "opaque", key: nodeKey(call) }), rejection(s, call)]
       }
@@ -208,8 +209,8 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       return failed(s, "concurrent promise settlement is unsupported for this resource")
     if (name === "log" || name === "warn" || name === "error") return [{ state: s, value: empty }]
     if (
-      call.arguments.some((p) => {
-        const argValue = get(s, p)
+      await someAsync(call.arguments, async (p) => {
+        const argValue = await get(s, p)
         return (
           argValue.kind === "reference" &&
           (argValue.token !== undefined || s.store.ops.some((op) => op.key === argValue.key && (op.kind === "begin" || op.kind === "checkout" || op.kind === "lock")))
@@ -219,17 +220,18 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       return failed(s, "an opaque call receives the resource")
     return [{ state: s, value: { kind: "opaque", key: nodeKey(call) } }, rejection(s, call)]
   }
-  const evalExpr = (raw: TsExpression, s: State, awaited: boolean): readonly Outcome[] => {
+  const evalExpr = async (raw: TsExpression, s: State, awaited: boolean): Promise<readonly Outcome[]> => {
     if (s.completion.kind !== "normal") return [{ state: s, value: empty }]
     const e = unwrapExpr(ts, raw)
-    if (ts.isAwaitExpression(e)) return evalExpr(e.expression, s, true)
-    if (ts.isCallExpression(e)) return onCall(s, e, awaited)
+    if (ts.isAwaitExpression(e)) return await evalExpr(e.expression, s, true)
+    if (ts.isCallExpression(e)) return await onCall(s, e, awaited)
     if (ts.isNewExpression(e)) return [{ state: s, value: { kind: "opaque", key: nodeKey(e) } }]
     if (ts.isTaggedTemplateExpression(e) && track === "transaction") {
-      const call = extractSqlCalls(ts, e)[0]
-      const command = call !== undefined ? parseSqlStatement(call.sql) : undefined
+      const sql = sqlOperationsOf(ts, e, await dialectOf(prog, e))[0]?.lowering
+      const command = sql?.status === "statement" ? sql.statement : undefined
       const tag = accessOf(prog, e.tag)
-      const receiver = tag !== undefined ? stableAccess(prog, tag.object) : undefined
+      const receiver = tag !== undefined ? await stableAccess(prog, tag.object) : undefined
+      if (sql?.status === "unparsed") return failed(s, sql.reason)
       if (receiver === undefined || command === undefined) return failed(s, "tagged SQL receiver or statement is unresolved")
       const operation = command.kind === "begin" || command.kind === "commit" || command.kind === "rollback" ? command.kind : "query"
       if (!awaited) return failed(s, "tagged SQL operation is not awaited")
@@ -237,34 +239,36 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       return operation === "rollback" ? [done] : [done, rejection(s, e)]
     }
     if (ts.isConditionalExpression(e))
-      return evalExpr(e.condition, s, false).flatMap(({ state, value }) =>
-        [true, false].flatMap((yes) => {
-          const next = branch(state, value, yes)
-          return next !== undefined ? evalExpr(yes ? e.whenTrue : e.whenFalse, next, awaited) : []
-        })
+      return await flatMapAsync(
+        await evalExpr(e.condition, s, false),
+        async ({ state, value }) =>
+          await flatMapAsync([true, false], async (yes) => {
+            const next = branch(state, value, yes)
+            return next !== undefined ? await evalExpr(yes ? e.whenTrue : e.whenFalse, next, awaited) : []
+          })
       )
     if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken)
-      return evalExpr(e.operand, s, awaited).map(({ state, value }) => ({ state, value: { kind: "boolean", expr: bnot(truth(value)) } }))
+      return (await evalExpr(e.operand, s, awaited)).map(({ state, value }) => ({ state, value: { kind: "boolean", expr: bnot(truth(value)) } }))
     if (ts.isBinaryExpression(e)) {
       const op = e.operatorToken.kind
       if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(e.left))
-        return evalExpr(e.right, s, awaited).map(({ state, value }) => ({
-          state: state.completion.kind === "normal" ? bind(state, e.left as import("typescript").Identifier, value) : state,
+        return await mapAsync(await evalExpr(e.right, s, awaited), async ({ state, value }) => ({
+          state: state.completion.kind === "normal" ? await bind(state, e.left as import("../../lang/ts").Identifier, value) : state,
           value,
         }))
       if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
         const yes = op === ts.SyntaxKind.AmpersandAmpersandToken
-        return evalExpr(e.left, s, false).flatMap(({ state, value }) => {
+        return await flatMapAsync(await evalExpr(e.left, s, false), async ({ state, value }) => {
           if (state.completion.kind !== "normal") return [{ state, value }]
           const next = branch(state, value, yes)
           const short = branch(state, value, !yes)
-          return [...(next !== undefined ? evalExpr(e.right, next, awaited) : []), ...(short !== undefined ? [{ state: short, value }] : [])]
+          return [...(next !== undefined ? await evalExpr(e.right, next, awaited) : []), ...(short !== undefined ? [{ state: short, value }] : [])]
         })
       }
       const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken
       if (isEq || op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
-        return evalExpr(e.left, s, false).flatMap((l) =>
-          evalExpr(e.right, l.state, false).flatMap((r) => {
+        return await flatMapAsync(await evalExpr(e.left, s, false), async (l) =>
+          (await evalExpr(e.right, l.state, false)).flatMap((r) => {
             if (r.state.completion.kind !== "normal") return [r]
             const condition = equal(l.value, r.value)
             return condition !== undefined
@@ -275,13 +279,14 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       }
       if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment) return failed(s, "resource alias may change through a property write")
     }
-    const value = get(s, e)
-    if (value.kind === "reference" && prog.checker.getTypeAtLocation(e).flags & ts.TypeFlags.BooleanLike) return [{ state: s, value: { kind: "boolean", expr: batom(value.key) } }]
+    const value = await get(s, e)
+    if (value.kind === "reference" && (await prog.checker.getTypeAtLocation(e)).flags & ts.TypeFlags.BooleanLike)
+      return [{ state: s, value: { kind: "boolean", expr: batom(value.key) } }]
     return [{ state: s, value }]
   }
   const entry: Store = { values: new Map(), guard: bconst(true), ops: [] }
   return {
-    paths: runWorkflow(ts, { empty, eval: evalExpr, branch, bind }, fn.body, entry).map((s) => {
+    paths: (await runWorkflow(ts, { empty, eval: evalExpr, branch, bind }, fn.body, entry)).map((s) => {
       const returned = s.completion.kind === "return" && s.completion.value.kind === "reference" ? s.completion.value : undefined
       const handoff =
         returned?.token !== undefined

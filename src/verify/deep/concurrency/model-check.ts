@@ -33,7 +33,7 @@ export interface Actor {
   readonly name: string
   readonly channel?: RaceChannel
   readonly initiallyEnabled?: () => boolean
-  readonly run: () => void | Generator<Suspension, unknown, Resume>
+  readonly run: () => void | Promise<void> | AsyncGenerator<Suspension, unknown, Resume>
 }
 
 export interface Scenario {
@@ -107,7 +107,7 @@ interface Snapshot {
 
 interface LiveActor {
   readonly actor: Actor
-  generator?: Generator<Suspension, unknown, Resume>
+  generator?: AsyncGenerator<Suspension, unknown, Resume>
   wait?: Suspension
   done: boolean
 }
@@ -116,7 +116,7 @@ interface Action {
   readonly id: string
   readonly label: string
   readonly channel: RaceChannel
-  readonly apply: () => void
+  readonly apply: () => Promise<void>
 }
 
 // At an await, the current task ends. Ready microtasks run before a new task.
@@ -137,7 +137,7 @@ const enabled = function (live: readonly LiveActor[]): Action[] {
         id: `${index}:${outcome}`,
         label: `${next.actor.name} ${value.label}`,
         channel,
-        apply: () => step(next.generator!.next(value)),
+        apply: async () => step(await next.generator!.next(value)),
       }))
     }
     if (hasMicrotask || !(next.actor.initiallyEnabled?.() ?? true)) return []
@@ -146,11 +146,11 @@ const enabled = function (live: readonly LiveActor[]): Action[] {
         id: `${index}:start`,
         label: next.actor.name,
         channel,
-        apply: () => {
-          const generator = next.actor.run()
+        apply: async () => {
+          const generator = await next.actor.run()
           if (generator) {
             next.generator = generator
-            step(generator.next())
+            step(await generator.next())
           } else step({ done: true, value: undefined })
         },
       },
@@ -159,7 +159,7 @@ const enabled = function (live: readonly LiveActor[]): Action[] {
 }
 
 /** Breadth-first enumeration of replayable schedules. Recreate the heap for each prefix. */
-export const exploreSchedules = function (create: () => Scenario, signal?: AbortSignal): ScheduleRun {
+export const exploreSchedules = async function (create: () => Scenario | Promise<Scenario>, signal?: AbortSignal): Promise<ScheduleRun> {
   const queue: string[][] = [[]]
   const snapshots: Snapshot[] = []
   const issues = new Set<string>()
@@ -177,13 +177,13 @@ export const exploreSchedules = function (create: () => Scenario, signal?: Abort
     const trace: RaceTraceStep[] = []
     let scenario: Scenario | undefined
     try {
-      scenario = create()
+      scenario = await create()
       const live = scenario.actors.map<LiveActor>((actor) => ({ actor, done: false }))
       for (const id of prefix) {
         const action = enabled(live).find((a) => a.id === id)
         if (!action) throw new ModelLimit("Schedule replay diverged from the extracted model.")
         trace.push({ id: action.id, label: action.label, channel: action.channel })
-        action.apply()
+        await action.apply()
       }
       const actions = enabled(live)
       if (actions.length > 0 && prefix.length >= MAX_DEPTH) issues.add(`Schedule exploration reached the ${MAX_DEPTH}-step limit.`)

@@ -23,7 +23,7 @@ interface Scheduled {
   readonly id: number
   readonly due: bigint
   readonly kind: "timer" | "frame" | "motion"
-  readonly run: () => void
+  readonly run: () => Promise<unknown>
 }
 
 interface LiveMotion {
@@ -51,7 +51,7 @@ export class Schedule {
   private nextTask = 0
   private readonly tasks: Scheduled[] = []
   private readonly cancelled = new Set<number>()
-  private readonly microtasks: (() => void)[] = []
+  private readonly microtasks: (() => Promise<unknown>)[] = []
   private motion: LiveMotion[] = []
   private prior: DomSnapshot | undefined
   private revision = -1
@@ -78,7 +78,7 @@ export class Schedule {
     readonly deadline?: number
   ) {}
 
-  private schedule(delta: bigint, kind: Scheduled["kind"], run: () => void): Scheduled {
+  private schedule(delta: bigint, kind: Scheduled["kind"], run: () => Promise<unknown>): Scheduled {
     const task = { id: ++this.nextTask, due: this.time + delta, kind, run }
     this.tasks.push(task)
     return task
@@ -88,7 +88,7 @@ export class Schedule {
     const raw = kind === "frame" ? 16 : Number(ms ?? 0)
     if (!Number.isSafeInteger(raw) || raw > 2_147_483_647) throw new Unsupported(site, "Timer delay requires Web IDL conversion or document clock throttling.")
     const interval = BigInt(Math.max(0, raw)) * ticksPerMillisecond
-    const task = this.schedule(interval, kind, () => this.context.invoke(callback, kind === "frame" ? [millis(this.time)] : args, site))
+    const task = this.schedule(interval, kind, async () => await this.context.invoke(callback, kind === "frame" ? [millis(this.time)] : args, site))
     this.trace.push({ action: "schedule", task: task.id, kind, dueMs: millis(task.due) })
     return task.id
   }
@@ -97,13 +97,13 @@ export class Schedule {
     if (typeof id === "number") this.cancelled.add(id)
   }
 
-  microtask(callback: () => void): void {
+  async microtask(callback: () => Promise<unknown>): Promise<void> {
     this.microtasks.push(callback)
   }
 
-  notify(promise: PendingPromise, callback: (settled: PendingPromise) => void): void {
+  async notify(promise: PendingPromise, callback: (settled: PendingPromise) => Promise<unknown>): Promise<void> {
     if (promise.status === "pending") promise.handlers.push(callback)
-    else this.microtask(() => callback(promise))
+    else await this.microtask(async () => await callback(promise))
   }
 
   private promiseId(promise: PendingPromise): number {
@@ -114,22 +114,22 @@ export class Schedule {
     return id
   }
 
-  resolve(promise: PendingPromise, value: Value, rejected = false): void {
+  async resolve(promise: PendingPromise, value: Value, rejected = false): Promise<void> {
     if (promise.status !== "pending" || promise.locked) return
     promise.locked = true
     if (!rejected && value instanceof PendingPromise) {
       if (value === promise) {
-        this.settle(promise, "TypeError: promise cannot resolve to itself.", true)
+        await this.settle(promise, "TypeError: promise cannot resolve to itself.", true)
         return
       }
       promise.dependencies.add(value)
-      this.notify(value, (settled) => this.settle(promise, settled.value, settled.status === "rejected"))
+      await this.notify(value, async (settled) => await this.settle(promise, settled.value, settled.status === "rejected"))
       return
     }
-    this.settle(promise, value, rejected)
+    await this.settle(promise, value, rejected)
   }
 
-  private settle(promise: PendingPromise, value: Value, rejected: boolean): void {
+  private async settle(promise: PendingPromise, value: Value, rejected: boolean): Promise<void> {
     promise.status = rejected ? "rejected" : "fulfilled"
     promise.value = value
     this.trace.push({
@@ -140,7 +140,7 @@ export class Schedule {
       causalTask: this.activeTask?.id,
       causalTaskKind: this.activeTask?.kind,
     })
-    for (const handler of promise.handlers.splice(0)) this.microtask(() => handler(promise))
+    for (const handler of promise.handlers.splice(0)) await this.microtask(async () => await handler(promise))
   }
 
   observe(promise: PendingPromise, site: DomSite): void {
@@ -184,7 +184,7 @@ export class Schedule {
           continue
         }
         const due = ticks(item.end, item.node.site)
-        const task = this.schedule(due, "motion", () => {
+        const task = this.schedule(due, "motion", async () => {
           const property = item.type === "animationend" ? "animationName" : "propertyName"
           const fields = new Map<string, Value>([
             [property, item.name],
@@ -192,7 +192,7 @@ export class Schedule {
             ["pseudoElement", ""],
           ])
           this.trace.push({ action: "event", type: item.type, node: label(item.node), property: item.name, atMs: millis(this.time) })
-          this.events.dispatch(new DomEvent(item.type, item.node, true, false, false, fields))
+          await this.events.dispatch(new DomEvent(item.type, item.node, true, false, false, fields))
         })
         this.trace.push({ action: "schedule", task: task.id, kind: "css", target: label(item.node), type: item.type, name: item.name, dueMs: millis(task.due) })
         nextMotion.push({ motion: item, task })
@@ -217,13 +217,13 @@ export class Schedule {
     return ready[option] ?? ready[0]!
   }
 
-  run(): void {
+  async run(): Promise<void> {
     for (let work = 0; work <= this.cap; work += 1) {
       if (this.signal?.aborted) throw new Unsupported(this.tree.body.site, "The DOM analysis was cancelled.")
       if (this.deadline !== undefined && performance.now() > this.deadline) throw new Unsupported(this.tree.body.site, "Timed DOM exploration timed out.")
       const micro = this.microtasks.shift()
       if (micro !== undefined) {
-        micro()
+        await micro()
         continue
       }
       this.flush()
@@ -253,7 +253,7 @@ export class Schedule {
       this.trace.push({ action: "deliver", task: task.id, kind: task.kind, atMs: millis(this.time), clockNs: sampleZone(this.zone) })
       this.activeTask = task
       try {
-        task.run()
+        await task.run()
       } catch (error) {
         if (!(error instanceof JsError)) throw error
         this.trace.push({ action: "task-error", error: String(error.value), task: task.id })
@@ -298,8 +298,8 @@ export class Schedule {
     return found
   }
 
-  catchPromise(promise: PendingPromise, error: unknown): void {
+  async catchPromise(promise: PendingPromise, error: unknown): Promise<void> {
     if (!(error instanceof JsError)) throw error
-    this.resolve(promise, error.value, true)
+    await this.resolve(promise, error.value, true)
   }
 }

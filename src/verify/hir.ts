@@ -1,27 +1,31 @@
 // Zero-lsc TypeScript AST to SSA-HIR lowering with optional dynamic typescript import.
 
+import { parseSource } from "../lang/ts/client"
+import { questionTokenOf } from "../lang/ts/compat"
 import type { HirBinOp, HirComponentSkeleton, HirExpr, HirFunction, HirMachineInfo, HirModule, HirParam, HirType, HirTypeDecl } from "./hir-types"
 
 export type { HirBinOp, HirComponentSkeleton, HirExpr, HirFunction, HirMachineInfo, HirModule, HirParam, HirType, HirTypeDecl, HirUnOp } from "./hir-types"
 
-type TsModule = typeof import("typescript")
-type TsNode = import("typescript").Node
-type TsTypeNode = import("typescript").TypeNode
-type TsExpression = import("typescript").Expression
-type TsStatement = import("typescript").Statement
-type TsSourceFile = import("typescript").SourceFile
-type TsParam = import("typescript").ParameterDeclaration
+type TsModule = typeof import("../lang/ts")
+type TsNode = import("../lang/ts").Node
+type TsTypeNode = import("../lang/ts").TypeNode
+type TsExpression = import("../lang/ts").Expression
+type TsStatement = import("../lang/ts").Statement
+type TsSourceFile = import("../lang/ts").SourceFile
+type TsParam = import("../lang/ts").ParameterDeclaration
 
 let cachedTs: TsModule | null | undefined
 
-/** Optionally load the TypeScript compiler API without making it a hard runtime dependency. */
+/** Load the compiler on first use. */
 export const loadTypeScript = async (): Promise<TsModule | undefined> => {
   if (cachedTs !== undefined) return cachedTs ?? undefined
   try {
-    const mod = await import("typescript")
-    const tsObj = (mod as { readonly default?: TsModule }).default ?? mod
-    cachedTs = tsObj
-    return tsObj
+    const [ast, compiler] = await Promise.all([import("tsrs/ast"), import("../lang/ts")])
+    const merged: TsModule = { ...ast, ...compiler }
+    // The module loads without the native compiler. Start it here, so that a missing binary is reported once.
+    await merged.compilerApi()
+    cachedTs = merged
+    return merged
   } catch {
     cachedTs = null
     return undefined
@@ -89,7 +93,7 @@ const lowerTypeNode = (ctx: LowerCtx, node: TsTypeNode | undefined): HirType => 
             continue
           }
         }
-        fields.push({ name: mName, type: lowerTypeNode(ctx, m.type), ...(m.questionToken ? { optional: true } : {}) })
+        fields.push({ name: mName, type: lowerTypeNode(ctx, m.type), ...(questionTokenOf(m) ? { optional: true } : {}) })
       } else ctx.unsupported.push(`line ${lineOf(ctx, m)}: unsupported object type member`)
     }
     if (tagCount === 1 && tagField !== undefined && tagValue !== undefined && fields.every((f) => !f.optional)) {
@@ -140,7 +144,7 @@ const mapBinOp = (ts: TsModule, kind: number): HirBinOp | undefined => {
   return table[kind]
 }
 
-const lowerCall = (ctx: LowerCtx, node: import("typescript").CallExpression): HirExpr => {
+const lowerCall = (ctx: LowerCtx, node: import("../lang/ts").CallExpression): HirExpr => {
   const { ts } = ctx
   if (ts.isPropertyAccessExpression(node.expression)) {
     const callee = node.expression.expression.getText(ctx.sf)
@@ -169,7 +173,7 @@ const lowerCall = (ctx: LowerCtx, node: import("typescript").CallExpression): Hi
   return { kind: "call", name, args: node.arguments.map((a) => lowerExpr(ctx, a)) }
 }
 
-const lowerObjectLiteral = (ctx: LowerCtx, node: import("typescript").ObjectLiteralExpression): HirExpr => {
+const lowerObjectLiteral = (ctx: LowerCtx, node: import("../lang/ts").ObjectLiteralExpression): HirExpr => {
   const { ts } = ctx
   let base: HirExpr | undefined
   const fields: { name: string; value: HirExpr }[] = []
@@ -178,7 +182,7 @@ const lowerObjectLiteral = (ctx: LowerCtx, node: import("typescript").ObjectLite
     if (idx >= 0) fields[idx] = { name, value }
     else fields.push({ name, value })
   }
-  const apply = (props: readonly import("typescript").ObjectLiteralElementLike[]): HirExpr | undefined => {
+  const apply = (props: readonly import("../lang/ts").ObjectLiteralElementLike[]): HirExpr | undefined => {
     for (const p of props) {
       if (ts.isSpreadAssignment(p)) {
         const inner = ts.isParenthesizedExpression(p.expression) ? p.expression.expression : p.expression
@@ -197,7 +201,7 @@ const lowerObjectLiteral = (ctx: LowerCtx, node: import("typescript").ObjectLite
   return err ?? (base !== undefined ? { kind: "update", base, updates: fields } : { kind: "record", fields })
 }
 
-const isUnsafeCast = (ts: TsModule, node: import("typescript").AsExpression | import("typescript").TypeAssertion): boolean => {
+const isUnsafeCast = (ts: TsModule, node: import("../lang/ts").AsExpression | import("../lang/ts").TypeAssertion): boolean => {
   if (node.type.kind === ts.SyntaxKind.AnyKeyword) return true
   const inner = ts.isParenthesizedExpression(node.expression) ? node.expression.expression : node.expression
   if (ts.isAsExpression(inner) || ts.isTypeAssertionExpression(inner)) {
@@ -344,7 +348,7 @@ const collectComponentSkeleton = (ctx: LowerCtx, name: string, params: readonly 
   }
   visit(body)
   if (!hasJsx) return undefined
-  const props = params.flatMap((p) => (ts.isObjectBindingPattern(p.name) ? p.name.elements.map((el) => el.name.getText(ctx.sf)) : [p.name.getText(ctx.sf)]))
+  const props = params.flatMap((p) => (ts.isObjectBindingPattern(p.name) ? p.name.elements.map((el) => el.name!.getText(ctx.sf)) : [p.name.getText(ctx.sf)]))
   return { name, props, hooks: [...hooks], jsxTags: [...jsxTags], eventHandlers: [...eventHandlers] }
 }
 
@@ -354,7 +358,7 @@ const lowerFunctionBody = (
   exported: boolean,
   params: readonly TsParam[],
   retType: TsTypeNode | undefined,
-  body: TsExpression | import("typescript").Block,
+  body: TsExpression | import("../lang/ts").Block,
   isAsync: boolean
 ): HirFunction => {
   if (isAsync) ctx.unsupported.push(`line ${lineOf(ctx, body)}: async function '${name}' is not verifiable`)
@@ -409,8 +413,7 @@ const detectMachine = (types: readonly HirTypeDecl[], fns: readonly HirFunction[
 export const lowerTypeScriptToHir = async (source: string, fileName = "module.ts", sourceFile?: TsSourceFile): Promise<HirModule> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return { file: fileName, types: [], functions: [], components: [], unsupported: ["TypeScript compiler package is not installed"] }
-  const kind = fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-  const sf = sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, kind)
+  const sf = sourceFile ?? (await parseSource(fileName, source))
   const ctx: LowerCtx = { ts, sf, unsupported: [], types: new Map(), ssaCounter: new Map(), scope: new Map() }
   const types: HirTypeDecl[] = []
   const functions: HirFunction[] = []
@@ -420,7 +423,7 @@ export const lowerTypeScriptToHir = async (source: string, fileName = "module.ts
     exp: boolean,
     params: readonly TsParam[],
     ret: TsTypeNode | undefined,
-    body: TsExpression | import("typescript").Block,
+    body: TsExpression | import("../lang/ts").Block,
     asyncFlag: boolean
   ): void => {
     const comp = collectComponentSkeleton(ctx, name, params, body)
@@ -434,7 +437,7 @@ export const lowerTypeScriptToHir = async (source: string, fileName = "module.ts
       ctx.types.set(stmt.name.text, lowered)
     } else if (ts.isInterfaceDeclaration(stmt)) {
       const fields = stmt.members.flatMap((m) =>
-        ts.isPropertySignature(m) && m.name ? [{ name: m.name.getText(sf), type: lowerTypeNode(ctx, m.type), ...(m.questionToken ? { optional: true } : {}) }] : []
+        ts.isPropertySignature(m) && m.name ? [{ name: m.name.getText(sf), type: lowerTypeNode(ctx, m.type), ...(questionTokenOf(m) ? { optional: true } : {}) }] : []
       )
       const lowered: HirType = { kind: "record", fields }
       types.push({ name: stmt.name.text, type: lowered })

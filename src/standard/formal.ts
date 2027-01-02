@@ -1,5 +1,6 @@
 // Source plugins share the compiler snapshot. Each group owns the checks
 // listed in its definition and can be run independently.
+import { mapAsync } from "../lang/ts/async"
 import { batch, packs, rules, sourceBatch } from "./define"
 import { verifyAgentUiSource } from "../verify/agent-ui/index"
 import { hostAnalyses } from "../plugins/host-analysis"
@@ -15,6 +16,8 @@ import { verifyRenderCostSource } from "../verify/render-cost/index"
 import { makeRenderPlugin } from "../plugins/render-source"
 import { makeSignalPlugin } from "../plugins/signal-source"
 import { jsonRuntimePlugin } from "../plugins/json-runtime"
+import { makeCssPlugin } from "../plugins/css"
+import { makeCssMarkupPlugin } from "../plugins/css-markup"
 
 export const hydration = makeRenderPlugin("core/hydration-proof", verifyHydration, false)
 export const renderCost = makeRenderPlugin("performance/dom-cardinality", verifyRenderCostSource, false)
@@ -34,10 +37,7 @@ export const agentInterface = sourceBatch("agentInterface", packs("agentic"), "p
   if ([...enabledRuleIds].some((id) => id.startsWith("agentic/"))) {
     const agentFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && AGENT_UI_CUE_RE.test(f.code))
     if (agentFiles.length > 0) {
-      const report = await verifyAgentUiSource(
-        agentFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-        { astCache }
-      )
+      const report = await verifyAgentUiSource(await mapAsync(agentFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), { astCache })
       if (report.extractedApprovals > 0 || report.extractedExecutions > 0 || report.findings.length > 0) {
         for (const f of report.findings) {
           const ruleId = f.code.includes("privilege")
@@ -112,4 +112,20 @@ export const typescript = sourceBatch(
   }
 )
 
-export const FORMAL_PLUGINS = [reactAnalysis, origins, objects, sinks, taint, capabilities, hydration, signals, renderCost, agentInterface, machines, typescript, jsonRuntimePlugin]
+export const FORMAL_PLUGINS = [
+  reactAnalysis,
+  origins,
+  objects,
+  sinks,
+  taint,
+  capabilities,
+  hydration,
+  signals,
+  renderCost,
+  agentInterface,
+  machines,
+  typescript,
+  jsonRuntimePlugin,
+  makeCssPlugin(runZ3Smt2),
+  makeCssMarkupPlugin(runZ3Smt2),
+]

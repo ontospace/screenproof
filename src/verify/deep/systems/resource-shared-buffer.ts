@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../../lang/ts/async"
 import { lineOf, unwrapExpr, type TsExpression, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { createDataflowProgram, type DataflowProgram } from "../../ts-dataflow"
 import type { ReceiptFinding } from "../../../receipt"
@@ -7,8 +8,8 @@ import type { ResourceTypestateFinding, ResourceTypestateInput } from "./resourc
 
 export type ResolveWorkerSource = (specifier: string, importer?: string) => { readonly fileName: string; readonly source: string } | undefined
 
-type Symbol = import("typescript").Symbol
-type Fn = import("typescript").FunctionLikeDeclaration
+type Symbol = import("../../../lang/ts").Symbol
+type Fn = import("../../../lang/ts").FunctionLikeDeclaration
 type Access = {
   readonly at: TsNode
   readonly buffer: string
@@ -62,7 +63,7 @@ const isSimplePath = (prog: DataflowProgram, at: TsNode): boolean => {
     if (
       ts.isBlock(p) &&
       p.statements
-        .slice(0, p.statements.indexOf(node as import("typescript").Statement))
+        .slice(0, p.statements.indexOf(node as import("../../../lang/ts").Statement))
         .some((stmt) => ts.isIfStatement(stmt) || ts.isSwitchStatement(stmt) || ts.isThrowStatement(stmt) || ts.isReturnStatement(stmt))
     )
       return false
@@ -70,12 +71,12 @@ const isSimplePath = (prog: DataflowProgram, at: TsNode): boolean => {
   return true
 }
 
-const walk = (prog: DataflowProgram, n: TsNode, f: (node: TsNode) => void): void => {
-  f(n)
-  prog.ts.forEachChild(n, (c) => walk(prog, c, f))
+const walk = async (prog: DataflowProgram, n: TsNode, f: (node: TsNode) => Promise<unknown>): Promise<void> => {
+  await f(n)
+  await forEachChildAsync(n, async (c) => await walk(prog, c, f))
 }
 
-const workerListener = (prog: DataflowProgram, n: TsNode): Fn | undefined => {
+const workerListener = async (prog: DataflowProgram, n: TsNode): Promise<Fn | undefined> => {
   const { ts } = prog
   const callback = (node: TsNode | undefined) => (node && (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) ? node : undefined)
   if (
@@ -84,7 +85,7 @@ const workerListener = (prog: DataflowProgram, n: TsNode): Fn | undefined => {
     ts.isPropertyAccessExpression(n.left) &&
     n.left.name.text === "onmessage" &&
     ts.isIdentifier(n.left.expression) &&
-    knownGlobal(prog, n.left.expression, "self")
+    (await knownGlobal(prog, n.left.expression, "self"))
   )
     return callback(n.right)
   if (
@@ -92,7 +93,7 @@ const workerListener = (prog: DataflowProgram, n: TsNode): Fn | undefined => {
     ts.isPropertyAccessExpression(n.expression) &&
     n.expression.name.text === "addEventListener" &&
     ts.isIdentifier(n.expression.expression) &&
-    knownGlobal(prog, n.expression.expression, "self") &&
+    (await knownGlobal(prog, n.expression.expression, "self")) &&
     n.arguments[0] &&
     ts.isStringLiteral(n.arguments[0]) &&
     n.arguments[0].text === "message"
@@ -101,29 +102,29 @@ const workerListener = (prog: DataflowProgram, n: TsNode): Fn | undefined => {
   return undefined
 }
 
-const analyzeAccesses = (prog: DataflowProgram, sf: TsSourceFile, event?: { readonly key: string; readonly parameter: Symbol; readonly fn: Fn }) => {
+const analyzeAccesses = async (prog: DataflowProgram, sf: TsSourceFile, event?: { readonly key: string; readonly parameter: Symbol; readonly fn: Fn }) => {
   const { ts } = prog
   const buffers = new Map<Symbol, string>()
   const allocationLengths = new Map<string, number | undefined>()
   const views = new Map<Symbol, View>()
   const accesses: Access[] = []
   const opaque = new Set<TsNode>()
-  const buffer = (raw: TsExpression): string | undefined => {
+  const buffer = async (raw: TsExpression): Promise<string | undefined> => {
     const expr = unwrapExpr(ts, raw)
-    if (ts.isIdentifier(expr)) return buffers.get(prog.symbolOf(expr)!)
+    if (ts.isIdentifier(expr)) return buffers.get((await prog.symbolOf(expr))!)
     if (event && ts.isPropertyAccessExpression(expr)) {
-      if (!event.key && expr.name.text === "data" && prog.symbolOf(expr.expression) === event.parameter) return "worker-buffer"
+      if (!event.key && expr.name.text === "data" && (await prog.symbolOf(expr.expression)) === event.parameter) return "worker-buffer"
       if (
         event.key === expr.name.text &&
         ts.isPropertyAccessExpression(expr.expression) &&
         expr.expression.name.text === "data" &&
-        prog.symbolOf(expr.expression.expression) === event.parameter
+        (await prog.symbolOf(expr.expression.expression)) === event.parameter
       )
         return "worker-buffer"
     }
     return undefined
   }
-  const getView = (n: TsExpression): View | undefined => (ts.isIdentifier(n) ? views.get(prog.symbolOf(n)!) : undefined)
+  const getView = async (n: TsExpression): Promise<View | undefined> => (ts.isIdentifier(n) ? views.get((await prog.symbolOf(n))!) : undefined)
   const access = (at: TsNode, target: View | undefined, element: TsExpression | undefined, atomic: boolean, write: boolean): void => {
     if (!target) return
     const idx = constantInt(prog, element)
@@ -138,40 +139,40 @@ const analyzeAccesses = (prog: DataflowProgram, sf: TsSourceFile, event?: { read
     }
     accesses.push({ at, buffer: target.buffer, lo, hi: lo + target.bytes, atomic, write })
   }
-  walk(prog, event?.fn.body ?? sf, (n) => {
+  await walk(prog, event?.fn.body ?? sf, async (n) => {
     if (event && owningFunction(prog, n) !== event.fn) return
     if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.name) && (n.parent.flags & ts.NodeFlags.Const) !== 0) {
-      const sym = prog.symbolOf(n.name)
+      const sym = await prog.symbolOf(n.name)
       if (!sym) return
       const init = unwrapExpr(ts, n.initializer)
-      if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && knownGlobal(prog, init.expression, init.expression.text)) {
+      if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && (await knownGlobal(prog, init.expression, init.expression.text))) {
         const ctor = init.expression.text
         if (ctor === "SharedArrayBuffer") {
           const id = `buffer@${init.getStart(sf)}`
           buffers.set(sym, id)
           allocationLengths.set(id, constantInt(prog, init.arguments?.[0]))
         } else if (Object.hasOwn(BYTES, ctor) && init.arguments?.[0]) {
-          const backing = buffer(init.arguments[0])
+          const backing = await buffer(init.arguments[0])
           const bytes = BYTES[ctor]!
           const offset = init.arguments[1] ? constantInt(prog, init.arguments[1]) : 0
           if (backing && offset !== undefined && offset % bytes === 0 && init.arguments.length <= 2) views.set(sym, { buffer: backing, offset, bytes })
           else if (backing) opaque.add(n)
         }
       }
-      const existing = buffer(init)
+      const existing = await buffer(init)
       if (existing) buffers.set(sym, existing)
-      const alias = getView(init)
+      const alias = await getView(init)
       if (alias) views.set(sym, alias)
     }
     if (
       ts.isCallExpression(n) &&
       ts.isPropertyAccessExpression(n.expression) &&
       ts.isIdentifier(n.expression.expression) &&
-      knownGlobal(prog, n.expression.expression, "Atomics") &&
+      (await knownGlobal(prog, n.expression.expression, "Atomics")) &&
       n.arguments[0] &&
       (ATOMIC_WRITE.has(n.expression.name.text) || n.expression.name.text === "load" || n.expression.name.text === "wait")
     )
-      access(n, getView(n.arguments[0]), n.arguments[1], true, ATOMIC_WRITE.has(n.expression.name.text))
+      access(n, await getView(n.arguments[0]), n.arguments[1], true, ATOMIC_WRITE.has(n.expression.name.text))
     if (ts.isElementAccessExpression(n)) {
       const parent = n.parent
       const write =
@@ -181,13 +182,13 @@ const analyzeAccesses = (prog: DataflowProgram, sf: TsSourceFile, event?: { read
           parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
         ((ts.isPostfixUnaryExpression(parent) || ts.isPrefixUnaryExpression(parent)) &&
           (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken))
-      access(n, getView(n.expression), n.argumentExpression, false, write)
+      access(n, await getView(n.expression), n.argumentExpression, false, write)
     }
   })
   return { accesses, buffer, allocationLengths, opaque }
 }
 
-export const checkSharedBufferAccesses = (
+export const checkSharedBufferAccesses = async (
   prog: DataflowProgram,
   sf: TsSourceFile,
   options: {
@@ -196,17 +197,17 @@ export const checkSharedBufferAccesses = (
     readonly findings: ResourceTypestateFinding[]
     readonly incomplete: ReceiptFinding[]
   }
-): boolean => {
+): Promise<boolean> => {
   const { ts } = prog
   const { input, fileName, findings, incomplete } = options
   const noModel = (at: TsNode, code: "sab-wait-on-main-thread" | "sab-non-atomic-shared-write", reason: string): void => {
     const item = missingSystemEvidence(fileName, lineOf(sf, at), code, reason)
     if (!incomplete.some((p) => p.location === item.location && p.code === item.code && p.message === item.message)) incomplete.push(item)
   }
-  const local = analyzeAccesses(prog, sf)
+  const local = await analyzeAccesses(prog, sf)
   const workers = new Map<Symbol, string | undefined>()
   let checked = false
-  walk(prog, sf, (n) => {
+  await walk(prog, sf, async (n) => {
     if (input.signal?.aborted) return
     if (
       ts.isVariableDeclaration(n) &&
@@ -214,24 +215,24 @@ export const checkSharedBufferAccesses = (
       ts.isIdentifier(n.name) &&
       ts.isNewExpression(n.initializer) &&
       ts.isIdentifier(n.initializer.expression) &&
-      knownGlobal(prog, n.initializer.expression, "Worker")
+      (await knownGlobal(prog, n.initializer.expression, "Worker"))
     ) {
       const arg = n.initializer.arguments?.[0]
       const scoped =
         arg &&
         ts.isNewExpression(arg) &&
         ts.isIdentifier(arg.expression) &&
-        knownGlobal(prog, arg.expression, "URL") &&
+        (await knownGlobal(prog, arg.expression, "URL")) &&
         arg.arguments?.[1] &&
         arg.arguments[1].getText(sf) === "import.meta.url"
           ? arg.arguments[0]
           : undefined
-      const symbol = prog.symbolOf(n.name)
+      const symbol = await prog.symbolOf(n.name)
       if (symbol) workers.set(symbol, scoped && ts.isStringLiteral(scoped) && /^\.\.?\//.test(scoped.text) ? scoped.text : undefined)
     }
     if (!ts.isCallExpression(n) || !ts.isPropertyAccessExpression(n.expression) || !ts.isIdentifier(n.expression.expression)) return
     const receiver = n.expression.expression
-    if (n.expression.name.text === "wait" && knownGlobal(prog, receiver, "Atomics")) {
+    if (n.expression.name.text === "wait" && (await knownGlobal(prog, receiver, "Atomics"))) {
       const inWorker = input.isWorker ?? /(?:^|[/.-])worker\.[cm]?[jt]s$/i.test(fileName)
       checked = true
       if (!inWorker && isSimplePath(prog, n))
@@ -247,16 +248,16 @@ export const checkSharedBufferAccesses = (
       else if (!inWorker) noModel(n, "sab-wait-on-main-thread", "Cannot establish reachability of Atomics.wait through the surrounding control flow.")
     }
     if (n.expression.name.text !== "postMessage" || !n.arguments[0]) return
-    const sym = prog.symbolOf(receiver)
+    const sym = await prog.symbolOf(receiver)
     if (!sym || !workers.has(sym)) return
     const publications = new Map<string, string>()
     const msg = unwrapExpr(ts, n.arguments[0])
-    const direct = local.buffer(msg)
+    const direct = await local.buffer(msg)
     if (direct) publications.set("", direct)
     if (ts.isObjectLiteralExpression(msg))
       for (const p of msg.properties) {
         if (!ts.isPropertyAssignment(p) || (!ts.isIdentifier(p.name) && !ts.isStringLiteral(p.name))) continue
-        const backing = local.buffer(p.initializer)
+        const backing = await local.buffer(p.initializer)
         if (backing) publications.set(p.name.text, backing)
       }
     if (publications.size === 0) return
@@ -266,12 +267,12 @@ export const checkSharedBufferAccesses = (
       noModel(n, "sab-non-atomic-shared-write", "Cannot resolve a reachable worker module and both actors' accesses to the published SharedArrayBuffer.")
       return
     }
-    const worker = createDataflowProgram(ts, [{ path: partner.fileName, code: partner.source }])
+    const worker = await createDataflowProgram(ts, [{ path: partner.fileName, code: partner.source }])
     const workerFile = worker.getSourceFile(partner.fileName)
     if (!workerFile) return
     const listeners: Fn[] = []
-    walk(worker, workerFile, (node) => {
-      const listener = workerListener(worker, node)
+    await walk(worker, workerFile, async (node) => {
+      const listener = await workerListener(worker, node)
       if (listener) listeners.push(listener)
     })
     if (listeners.length === 0) {
@@ -281,13 +282,13 @@ export const checkSharedBufferAccesses = (
     for (const [key, backing] of publications)
       for (const handler of listeners) {
         const first = handler.parameters[0]
-        const parameter = first && ts.isIdentifier(first.name) ? worker.symbolOf(first.name) : undefined
+        const parameter = first && ts.isIdentifier(first.name) ? await worker.symbolOf(first.name) : undefined
         const length = local.allocationLengths.get(backing)
         if (!parameter || length === undefined) {
           noModel(n, "sab-non-atomic-shared-write", "Worker message binding or shared allocation length could not be resolved.")
           continue
         }
-        const remote = analyzeAccesses(worker, workerFile, { key, parameter, fn: handler })
+        const remote = await analyzeAccesses(worker, workerFile, { key, parameter, fn: handler })
         const candidates = local.accesses.filter(
           (a) => a.buffer === backing && a.at.getStart(sf) >= n.end && owningFunction(prog, a.at) === owningFunction(prog, n) && a.hi <= length
         )

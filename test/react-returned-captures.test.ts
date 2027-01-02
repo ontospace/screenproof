@@ -51,7 +51,8 @@ test("uses the cached calculation and the heap at the hook, even if the render w
 
 test("a lexical value named like a browser global has the same host tree on both sides", async () => {
   for (const id of ["document", "window", "navigator"]) {
-    const check = (props: string) => verifyHydration(`export function Widget(${props}){return <p>{typeof ${id}==="undefined"?"server":"client"}</p>}`, { fileName: "Widget.tsx" })
+    const check = async (props: string) =>
+      verifyHydration(`export function Widget(${props}){return <p>{typeof ${id}==="undefined"?"server":"client"}</p>}`, { fileName: "Widget.tsx" })
     const safe = await check(`{${id}}:{${id}:string}`)
     expect(safe.findings).toEqual([])
     expect(safe.inconclusive).toEqual([])

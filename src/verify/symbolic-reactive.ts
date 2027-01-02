@@ -1,4 +1,5 @@
 // Shared symbolic Dafny emitter lowering extracted reactive graphs, async traces, cleanup CFGs, and purity ops.
+import { readCounterexampleBindings } from "./counterexample-bindings"
 
 export type ReactiveGuardOp = "<" | "<=" | ">" | ">=" | "==" | "!=" | "truthy" | "falsy"
 export type ReactiveGuardRhs =
@@ -75,7 +76,7 @@ export type ReactiveCeContext = {
 
 const RAW_DAFNY_LEAK_RE =
   /\b(?:StepMonotoneCycle|IsAcyclicFlush|ShouldBailout|EvalDerivedOp|AsyncBoundarySafe|DeliverSignal|CleanupContractSafe|WriteReactive|DerivedCycle|DirectCycle|AfterAwait|Ref\(\d+\)|DafnyDt!|poly!|\$Heap|\$Is_|!val!|_module\.)\b/
-const MODEL_KV_RE = /\b(e1|e2|aborted1|val|target|start|activeCount|writes|readCount|branch|b\d+|g\d+)\s*=\s*(-?\d+|true|false)\b/g
+const MODEL_NAME_RE = /^(?:e1|e2|aborted1|val|target|start|activeCount|writes|readCount|branch|[bg]\d+)$/
 const MAX_UNROLLED_NODES = 16
 
 /** Sanitize an arbitrary string into a valid Dafny identifier segment. */
@@ -430,11 +431,7 @@ export const emitTransitionCfgMethod = (spec: TransitionCfgSpec): string => {
 export const buildSymbolicReactiveModule = (moduleName: string, methods: readonly string[]): string =>
   `module ${sanitizeDafnyIdent(moduleName, "ReactiveCheck")} {\n${methods.join("\n\n")}\n}\n`
 
-const parseBindings = (rawModel: string | undefined): ReadonlyMap<string, string> => {
-  const out = new Map<string, string>()
-  if (rawModel !== undefined) for (const m of rawModel.matchAll(MODEL_KV_RE)) if (m[1] !== undefined && m[2] !== undefined) out.set(m[1], m[2])
-  return out
-}
+const parseBindings = (rawModel: string | undefined): ReadonlyMap<string, string> => new Map([...readCounterexampleBindings(rawModel)].filter(([name]) => MODEL_NAME_RE.test(name)))
 
 const describeBranch = (bindings: ReadonlyMap<string, string>, labels: readonly string[] | undefined): string => {
   if (labels === undefined || labels.length <= 1) return ""

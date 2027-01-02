@@ -1,11 +1,12 @@
+import { mapAsync, someAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { previewReactiveCheck, setReactiveCheck, type ReactiveCheck } from "../../verify/symbolic-reactive-analysis"
 import { walkReactiveAst } from "../../verify/symbolic-reactive-bindings"
 import type { ReactiveFunction, ReactiveProgram, ReactiveStatement, Term } from "../../verify/symbolic-reactive-program"
 import type { AngularObligation } from "./extract"
 
-type Class = import("typescript").ClassDeclaration
-type Method = import("typescript").MethodDeclaration | import("typescript").ConstructorDeclaration
+type Class = import("../../lang/ts").ClassDeclaration
+type Method = import("../../lang/ts").MethodDeclaration | import("../../lang/ts").ConstructorDeclaration
 
 export const containsOp = (body: readonly ReactiveStatement[], name: string): boolean => {
   const scan = (term: Term): boolean => {
@@ -48,11 +49,11 @@ export const containsOp = (body: readonly ReactiveStatement[], name: string): bo
   })
 }
 
-const isAngularOwner = (program: ReactiveProgram, cls: Class): boolean => {
+const isAngularOwner = async (program: ReactiveProgram, cls: Class): Promise<boolean> => {
   const { ts, api } = program.bindings
-  return (ts.getDecorators(cls) ?? []).some((dec) => {
+  return await someAsync(ts.getDecorators(cls) ?? [], async (dec) => {
     const e = unwrapExpr(ts, dec.expression)
-    return ts.isCallExpression(e) && ["Component", "Directive", "Injectable"].includes(api(e.expression) ?? "")
+    return ts.isCallExpression(e) && ["Component", "Directive", "Injectable"].includes((await api(e.expression)) ?? "")
   })
 }
 
@@ -61,23 +62,27 @@ interface LifecycleSite {
   readonly label: string
   readonly check: ReactiveCheck
 }
-export const lifecycleSites = (program: ReactiveProgram): readonly LifecycleSite[] => {
+export const lifecycleSites = async (program: ReactiveProgram): Promise<readonly LifecycleSite[]> => {
   const { ts, sf } = program.bindings
   const out: LifecycleSite[] = []
-  walkReactiveAst(ts, sf, (n) => {
-    if (!ts.isClassDeclaration(n) || !isAngularOwner(program, n)) return
+  await walkReactiveAst(ts, sf, async (n) => {
+    if (!ts.isClassDeclaration(n) || !(await isAngularOwner(program, n))) return
     const methods = n.members.filter((m): m is Method => (ts.isConstructorDeclaration(m) || ts.isMethodDeclaration(m)) && m.body !== undefined)
     const ctor = methods.find((m) => ts.isConstructorDeclaration(m))
     const destroy = methods.find((m) => m.name?.getText(sf) === "ngOnDestroy")
-    const ctorFn = ctor !== undefined ? program.lower.lowerFunction(ctor) : undefined
-    const destroyFn = destroy !== undefined ? program.lower.lowerFunction(destroy) : undefined
-    const propsSubscribe = n.members.some(
-      (m) => ts.isPropertyDeclaration(m) && m.initializer !== undefined && containsOp([{ kind: "expr", value: program.lower.expression(m.initializer) }], "subscribe")
+    const ctorFn = ctor !== undefined ? await program.lower.lowerFunction(ctor) : undefined
+    const destroyFn = destroy !== undefined ? await program.lower.lowerFunction(destroy) : undefined
+    const propsSubscribe = await someAsync(
+      n.members,
+      async (m) => ts.isPropertyDeclaration(m) && m.initializer !== undefined && containsOp([{ kind: "expr", value: await program.lower.expression(m.initializer) }], "subscribe")
     )
     const lead: readonly [TsNode, ReactiveFunction][] = ctor !== undefined && ctorFn !== undefined ? [[ctor, ctorFn]] : propsSubscribe ? [[n, { params: [], body: [] }]] : []
     const all: readonly [TsNode, ReactiveFunction][] = [
       ...lead,
-      ...methods.filter((m) => m !== ctor && m !== destroy).map((m): [TsNode, ReactiveFunction] => [m, program.lower.lowerFunction(m)]),
+      ...(await mapAsync(
+        methods.filter((m) => m !== ctor && m !== destroy),
+        async (m): Promise<[TsNode, ReactiveFunction]> => [m, await program.lower.lowerFunction(m)]
+      )),
     ]
     for (const [node, fn] of all) {
       if (!(node === ctor || node === n) && !containsOp(fn.body, "subscribe")) continue
@@ -98,8 +103,8 @@ export const lifecycleSites = (program: ReactiveProgram): readonly LifecycleSite
   return out
 }
 
-export const extractAngularSubscriptions = (program: ReactiveProgram, sf: TsSourceFile, file: string): readonly AngularObligation[] =>
-  lifecycleSites(program).map(({ node, label, check }) => {
+export const extractAngularSubscriptions = async (program: ReactiveProgram, sf: TsSourceFile, file: string): Promise<readonly AngularObligation[]> =>
+  (await lifecycleSites(program)).map(({ node, label, check }) => {
     const preview = previewReactiveCheck(check)
     const ob: AngularObligation = {
       kind: "subscription",

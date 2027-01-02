@@ -17,7 +17,7 @@ export function format(d:Date|number|string,opts?:{create?:(a:unknown)=>Date}){
   const other=coerce(y)
   return y.getFullYear()
 }`
-const audit = (source: string) => runAutoProofs([{ path: "calendar.ts", code: source }], { enabledRuleIds: new Set([rule]) })
+const audit = async (source: string) => runAutoProofs([{ path: "calendar.ts", code: source }], { enabledRuleIds: new Set([rule]) })
 
 describe("reachability after state compression", () => {
   test("a feasible predecessor with no remaining guard defeats unsatisfiable siblings", async () => {

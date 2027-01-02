@@ -5,7 +5,7 @@ import type { ReactTreeCheckResult, ReactTreeDeepOptions, ReactTreeSourceFile } 
 import { checkOptimistic } from "./optimistic-model"
 import { checkTearing } from "./tearing-model"
 
-export const verifyConcurrent = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(
     files,
     opts,

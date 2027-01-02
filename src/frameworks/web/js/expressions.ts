@@ -1,4 +1,5 @@
-import type { BinaryExpression, Expression, Identifier, Node, ObjectLiteralElementLike, PropertyName } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import type { BinaryExpression, Expression, Identifier, Node, ObjectLiteralElementLike, PropertyName } from "../../../lang/ts"
 import { SYNTHETIC_LIB_PATH } from "../../../verify/ts-dataflow/lib-source"
 import {
   bool,
@@ -58,18 +59,18 @@ const namespaced = new Set(["JSON", "Date", "Number", "String", "Array", "BigInt
 export const symbolDispose = Symbol.dispose
 export const symbolAsyncDispose = Symbol.asyncDispose
 
-const hasLocalDeclaration = (model: Model, node: Node): boolean => {
-  const d = model.program.symbolOf(node)?.declarations
+const hasLocalDeclaration = async (model: Model, node: Node): Promise<boolean> => {
+  const d = (await model.program.symbolOf(node))?.declarations
   return d?.some((item) => item.getSourceFile().fileName !== SYNTHETIC_LIB_PATH) ?? false
 }
 
-export const readIdentifier = (model: Model, node: Identifier, s: State, f: Frame): Value => {
-  const cell = model.cell(node, f.env)
+export const readIdentifier = async (model: Model, node: Identifier, s: State, f: Frame): Promise<Value> => {
+  const cell = await model.cell(node, f.env)
   if (cell !== undefined && s.cells.has(cell)) {
     const value = s.cells.get(cell)
     return isKind(value, "text") ? (s.samples.get(value.id) ?? value) : value
   }
-  if (!hasLocalDeclaration(model, node)) {
+  if (!(await hasLocalDeclaration(model, node))) {
     if (node.text === "undefined") return undefined
     if (node.text === "NaN") return num(NaN)
     if (node.text === "Infinity") return num(Infinity)
@@ -186,11 +187,11 @@ const chainResult = (model: Model, node: Expression, value: Value): Value => {
   const parent = node.parent
   return value === shortCircuit && !(parent !== undefined && model.ts.isOptionalChain(parent) && parent.expression === node) ? undefined : value
 }
-const member = (engine: Engine, node: Expression, state: State, frame: Frame): Steps<Member | Value> => {
+const member = async (engine: Engine, node: Expression, state: State, frame: Frame): Promise<Steps<Member | Value>> => {
   const { ts } = engine.model
   if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return step(state, unknown("This expression is not a member reference."))
   const out: Steps<Member | Value> = []
-  for (const { state: s, value: base } of engine.eval(node.expression, state, frame)) {
+  for (const { state: s, value: base } of await engine.eval(node.expression, state, frame)) {
     if (isKind(base, "exception")) {
       out.push({ state: s, value: base })
       continue
@@ -202,7 +203,7 @@ const member = (engine: Engine, node: Expression, state: State, frame: Frame): S
     }
     if (ts.isPropertyAccessExpression(node)) out.push({ state: s, value: { base, key: node.name.text } })
     else
-      for (const { state: after, value } of engine.eval(node.argumentExpression, s, frame)) {
+      for (const { state: after, value } of await engine.eval(node.argumentExpression, s, frame)) {
         const key = getKey(value)
         out.push({ state: after, value: isKind(value, "exception") ? value : key === undefined ? unknown("The computed property key is unresolved.") : { base, key } })
       }
@@ -232,16 +233,16 @@ export const writeMember = (model: Model, s: State, base: Value, key: ObjectKey,
   return s
 }
 
-const assign = (engine: Engine, node: BinaryExpression, s: State, f: Frame, op?: import("typescript").SyntaxKind): Steps => {
+const assign = async (engine: Engine, node: BinaryExpression, s: State, f: Frame, op?: import("../../../lang/ts").SyntaxKind): Promise<Steps> => {
   const { ts } = engine.model
   const left = node.left
   if (ts.isIdentifier(left)) {
-    const key = engine.model.cell(left, f.env)
-    const previous = op === undefined ? undefined : readIdentifier(engine.model, left, s, f)
-    return then(engine.eval(node.right, s, f), (rhs, after) => {
+    const key = await engine.model.cell(left, f.env)
+    const previous = op === undefined ? undefined : await readIdentifier(engine.model, left, s, f)
+    return await then(await engine.eval(node.right, s, f), async (rhs, after) => {
       const value = op === undefined ? rhs : binary(engine.model, after, op, previous, rhs)
       if (key === undefined) return step(widen(after, `Assignment to '${left.text}' is outside this lexical scope.`), value)
-      const decl = engine.model.program.symbolOf(left)?.valueDeclaration
+      const decl = (await engine.model.program.symbolOf(left))?.valueDeclaration
       if (decl !== undefined && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
         return step(after, { kind: "exception", value: "TypeError: assignment to constant" })
       }
@@ -249,17 +250,17 @@ const assign = (engine: Engine, node: BinaryExpression, s: State, f: Frame, op?:
       return step(after, value)
     })
   }
-  return member(engine, left, s, f).flatMap(({ state, value: location }) => {
+  return await flatMapAsync(await member(engine, left, s, f), async ({ state, value: location }) => {
     if (!isMember(location)) return step(isKind(location, "exception") ? state : widen(state, "An assignment target could not be resolved."), location)
     const old = op === undefined ? undefined : readMember(engine.model, state, left, location.base, location.key)
-    return then(engine.eval(node.right, state, f), (newValue, after) => {
+    return await then(await engine.eval(node.right, state, f), async (newValue, after) => {
       const result = op === undefined ? newValue : binary(engine.model, after, op, old, newValue)
       return step(isKind(result, "exception") ? after : writeMember(engine.model, after, location.base, location.key, result), result)
     })
   })
 }
 
-const update = (engine: Engine, operand: Expression, increment: boolean, prefix: boolean, state: State, frame: Frame): Steps => {
+const update = async (engine: Engine, operand: Expression, increment: boolean, prefix: boolean, state: State, frame: Frame): Promise<Steps> => {
   const { model } = engine
   const op = increment ? model.ts.SyntaxKind.PlusToken : model.ts.SyntaxKind.MinusToken
   const calculate = (value: Value, s: State): Value => {
@@ -267,9 +268,9 @@ const update = (engine: Engine, operand: Expression, increment: boolean, prefix:
     return binary(model, s, op, value, isKind(value, "integer") || typeof value === "bigint" ? 1n : num(1))
   }
   if (model.ts.isIdentifier(operand)) {
-    const key = model.cell(operand, frame.env)
+    const key = await model.cell(operand, frame.env)
     if (key === undefined) return step(widen(state, "Increment target has no resolved lexical binding."), unknown("Unknown increment target."))
-    const declaration = model.program.symbolOf(operand)?.valueDeclaration
+    const declaration = (await model.program.symbolOf(operand))?.valueDeclaration
     if (
       declaration !== undefined &&
       model.ts.isVariableDeclaration(declaration) &&
@@ -277,12 +278,12 @@ const update = (engine: Engine, operand: Expression, increment: boolean, prefix:
       (declaration.parent.flags & model.ts.NodeFlags.Const) !== 0
     )
       return step(state, { kind: "exception", value: "TypeError: increment of constant" })
-    const before = readIdentifier(model, operand, state, frame),
+    const before = await readIdentifier(model, operand, state, frame),
       after = calculate(before, state)
     if (!isKind(after, "exception")) state.cells.set(key, after)
     return step(state, prefix || isKind(after, "exception") ? after : before)
   }
-  return member(engine, operand, state, frame).map(({ state: s, value: location }) => {
+  return (await member(engine, operand, state, frame)).map(({ state: s, value: location }) => {
     if (!isMember(location)) return { state: widen(s, "An increment target is unresolved."), value: location }
     const before = readMember(model, s, operand, location.base, location.key),
       after = calculate(before, s)
@@ -290,18 +291,18 @@ const update = (engine: Engine, operand: Expression, increment: boolean, prefix:
   })
 }
 
-export const expressions = (engine: Engine, nodes: readonly Expression[], state: State, frame: Frame): Steps<readonly Value[]> => {
+export const expressions = async (engine: Engine, nodes: readonly Expression[], state: State, frame: Frame): Promise<Steps<readonly Value[]>> => {
   let out: Steps<readonly Value[]> = step(state, [])
   for (const node of nodes)
-    out = out.flatMap(({ state: s, value }) => {
+    out = await flatMapAsync(out, async ({ state: s, value }) => {
       if (isKind(value.at(-1), "exception")) return step(s, value)
       if (engine.model.ts.isSpreadElement(node)) {
-        return engine.eval(node.expression, s, frame).map(({ state: after, value: spread }) => {
+        return (await engine.eval(node.expression, s, frame)).map(({ state: after, value: spread }) => {
           const elems = isKind(spread, "ref") ? after.heap.get(spread.id)?.elements : typeof spread === "string" ? [...spread] : undefined
           return { state: after, value: elems === undefined ? [...value, unknown("A spread operand has no modeled iterator.")] : [...value, ...elems] }
         })
       }
-      return engine.eval(node, s, frame).map((entry) => ({ state: entry.state, value: [...value, entry.value] }))
+      return (await engine.eval(node, s, frame)).map((entry) => ({ state: entry.state, value: [...value, entry.value] }))
     })
   return out
 }
@@ -310,16 +311,16 @@ const staticName = (model: Model, node: PropertyName): ObjectKey | undefined => 
   const { ts } = model
   return ts.isIdentifier(node) || ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) ? node.text : undefined
 }
-const propertyValue = (engine: Engine, state: State, frame: Frame, node: ObjectLiteralElementLike): Steps => {
+const propertyValue = async (engine: Engine, state: State, frame: Frame, node: ObjectLiteralElementLike): Promise<Steps> => {
   const { ts } = engine.model
-  if (ts.isPropertyAssignment(node)) return engine.eval(node.initializer, state, frame)
+  if (ts.isPropertyAssignment(node)) return await engine.eval(node.initializer, state, frame)
   if (ts.isShorthandPropertyAssignment(node)) {
-    const symbol = engine.model.program.checker.getShorthandAssignmentValueSymbol(node)
+    const symbol = await engine.model.program.checker.getShorthandAssignmentValueSymbol(node)
     const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
     const name = declaration !== undefined && "name" in declaration ? declaration.name : undefined
     return step(
       state,
-      readIdentifier(
+      await readIdentifier(
         engine.model,
         name !== undefined && name !== null && typeof name === "object" && "kind" in name && ts.isIdentifier(name as Node) ? (name as Identifier) : node.name,
         state,
@@ -330,13 +331,13 @@ const propertyValue = (engine: Engine, state: State, frame: Frame, node: ObjectL
   if (ts.isMethodDeclaration(node)) return step(state, { kind: "function", node, env: frame.env, arrow: false })
   return step(widen(state, "An object member needs getter, setter, or spread semantics."), unknown("The object member value is not resolved."))
 }
-const objectLiteral = (engine: Engine, properties: readonly ObjectLiteralElementLike[], state: State, frame: Frame): Steps => {
+const objectLiteral = async (engine: Engine, properties: readonly ObjectLiteralElementLike[], state: State, frame: Frame): Promise<Steps> => {
   const model = engine.model
   let builds: Steps<ReadonlyMap<ObjectKey, Value>> = step(state, new Map())
   for (const node of properties)
-    builds = builds.flatMap(({ state: s, value }) => {
+    builds = await flatMapAsync(builds, async ({ state: s, value }) => {
       if (model.ts.isSpreadAssignment(node))
-        return engine.eval(node.expression, s, frame).map(({ state: after, value: spread }) => {
+        return (await engine.eval(node.expression, s, frame)).map(({ state: after, value: spread }) => {
           const object = isKind(spread, "ref") ? after.heap.get(spread.id) : undefined
           if (object?.kind === "record") return { state: after, value: new Map([...value, ...object.properties]) }
           return { state: widen(after, "Object spreading has an unresolved source or getters."), value }
@@ -344,12 +345,12 @@ const objectLiteral = (engine: Engine, properties: readonly ObjectLiteralElement
       if (node.name === undefined) return step(widen(s, "A property has no resolved key."), value)
       const name = node.name
       const keys = model.ts.isComputedPropertyName(name)
-        ? engine.eval(name.expression, s, frame).map(({ state: after, value: key }) => ({ state: after, value: getKey(key) }))
+        ? (await engine.eval(name.expression, s, frame)).map(({ state: after, value: key }) => ({ state: after, value: getKey(key) }))
         : step(s, staticName(model, name))
-      return keys.flatMap(({ state: atKey, value: key }) =>
+      return await flatMapAsync(keys, async ({ state: atKey, value: key }) =>
         key === undefined || key === "__proto__"
           ? step(widen(atKey, "An object key or prototype is unresolved."), value)
-          : propertyValue(engine, atKey, frame, node).map(({ state: atValue, value: prop }) => ({ state: atValue, value: new Map([...value, [key, prop]]) }))
+          : (await propertyValue(engine, atKey, frame, node)).map(({ state: atValue, value: prop }) => ({ state: atValue, value: new Map([...value, [key, prop]]) }))
       )
     })
   return builds.map(({ state: s, value }) => {
@@ -358,58 +359,58 @@ const objectLiteral = (engine: Engine, properties: readonly ObjectLiteralElement
   })
 }
 
-const logical = (engine: Engine, node: BinaryExpression, s: State, f: Frame): Steps =>
-  then(engine.eval(node.left, s, f), (left, state) => {
+const logical = async (engine: Engine, node: BinaryExpression, s: State, f: Frame): Promise<Steps> =>
+  await then(await engine.eval(node.left, s, f), async (left, state) => {
     const k = engine.model.ts.SyntaxKind
     const op = node.operatorToken.kind
     if (op === k.QuestionQuestionToken) {
       if (isKind(left, "unknown")) return step(widen(state, "Nullish coalescing uses an unresolved left operand."), left)
-      return nullish(left) ? engine.eval(node.right, state, f) : step(state, left)
+      return nullish(left) ? await engine.eval(node.right, state, f) : step(state, left)
     }
     const condition = truth(engine.model, state, left)
     if (condition === undefined) return step(widen(state, "Short-circuit control depends on an unresolved value."), unknown("Short-circuit result is unresolved."))
     const [onTrue, onFalse] = engine.model.split(state, condition, node.left)
     const right = op === k.AmpersandAmpersandToken ? onTrue : onFalse
     const skipped = op === k.AmpersandAmpersandToken ? onFalse : onTrue
-    return [...(skipped === undefined ? [] : step(skipped, left)), ...(right === undefined ? [] : engine.eval(node.right, right, f))]
+    return [...(skipped === undefined ? [] : step(skipped, left)), ...(right === undefined ? [] : await engine.eval(node.right, right, f))]
   })
 
-const evalCall = (engine: Engine, node: import("typescript").CallExpression | import("typescript").NewExpression, s: State, f: Frame): Steps => {
+const evalCall = async (engine: Engine, node: import("../../../lang/ts").CallExpression | import("../../../lang/ts").NewExpression, s: State, f: Frame): Promise<Steps> => {
   const { ts } = engine.model
   const target = node.expression
   const memberCall = ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)
-  const lanes = memberCall ? member(engine, target, s, f) : engine.eval(target, s, f)
-  return lanes.flatMap(({ state, value }) => {
+  const lanes = memberCall ? await member(engine, target, s, f) : await engine.eval(target, s, f)
+  return await flatMapAsync(lanes, async ({ state, value }) => {
     const receiver = isMember(value) ? value.base : undefined
     let callee = isMember(value) ? readMember(engine.model, state, target, receiver, value.key) : value
     if (isKind(callee, "exception")) return step(state, callee)
     if (callee === shortCircuit || (ts.isCallExpression(node) && node.questionDotToken !== undefined && nullish(callee)))
       return step(state, chainResult(engine.model, node, shortCircuit))
     if (ts.isNewExpression(node) && isKind(callee, "intrinsic")) callee = intrinsic(`new ${callee.name}`)
-    return expressions(engine, node.arguments ?? [], state, f).flatMap(({ state: after, value: args }) => {
+    return await flatMapAsync(await expressions(engine, node.arguments ?? [], state, f), async ({ state: after, value: args }) => {
       const failure = args.find((argument) => isKind(argument, "exception"))
       let parent = node.parent
       while (parent !== undefined && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent))) parent = parent.parent
       return failure === undefined
-        ? engine.invoke(callee, args, receiver, after, { ...f, awaited: parent !== undefined && ts.isAwaitExpression(parent) }, node)
+        ? await engine.invoke(callee, args, receiver, after, { ...f, awaited: parent !== undefined && ts.isAwaitExpression(parent) }, node)
         : step(after, failure)
     })
   })
 }
 
-export const evaluate = (engine: Engine, node: Expression, state: State, frame: Frame): Steps => {
+export const evaluate = async (engine: Engine, node: Expression, state: State, frame: Frame): Promise<Steps> => {
   const { model } = engine
   const { ts } = model
   const k = ts.SyntaxKind
   model.tick()
   if (ts.isNonNullExpression(node))
-    return then(engine.eval(node.expression, state, frame), (v, s) => {
+    return await then(await engine.eval(node.expression, state, frame), async (v, s) => {
       weakAccess(model, s, node, v, false)
       return step(s, v)
     })
   if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node))
-    return engine.eval(node.expression, state, frame)
-  if (ts.isIdentifier(node)) return step(state, readIdentifier(model, node, state, frame))
+    return await engine.eval(node.expression, state, frame)
+  if (ts.isIdentifier(node)) return step(state, await readIdentifier(model, node, state, frame))
   if (ts.isNumericLiteral(node)) return step(state, num(numericLiteral(node.getText())))
   if (ts.isBigIntLiteral(node)) return step(state, BigInt(node.text.replaceAll("_", "").slice(0, -1)))
   if (ts.isStringLiteralLike(node)) return step(state, node.text)
@@ -428,36 +429,36 @@ export const evaluate = (engine: Engine, node: Expression, state: State, frame: 
     )
   }
   if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return step(state, { kind: "function", node, env: frame.env, arrow: ts.isArrowFunction(node) })
-  if (ts.isObjectLiteralExpression(node)) return objectLiteral(engine, node.properties, state, frame)
+  if (ts.isObjectLiteralExpression(node)) return await objectLiteral(engine, node.properties, state, frame)
   if (ts.isArrayLiteralExpression(node))
-    return expressions(engine, node.elements, state, frame).map(({ state: s, value }) => ({
+    return (await expressions(engine, node.elements, state, frame)).map(({ state: s, value }) => ({
       state: s,
       value: value.find((v) => isKind(v, "exception")) ?? model.alloc(s, { kind: "array", properties: noProperties, elements: value }),
     }))
   if (node.kind === k.OmittedExpression) return step(state, undefined)
-  if (ts.isCallExpression(node) || ts.isNewExpression(node)) return evalCall(engine, node, state, frame)
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) return await evalCall(engine, node, state, frame)
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
-    return member(engine, node, state, frame).map(({ state: s, value }) => ({
+    return (await member(engine, node, state, frame)).map(({ state: s, value }) => ({
       state: s,
       value: isMember(value) ? readMember(model, s, node, value.base, value.key) : chainResult(model, node, value),
     }))
-  if (ts.isPostfixUnaryExpression(node)) return update(engine, node.operand, node.operator === k.PlusPlusToken, false, state, frame)
+  if (ts.isPostfixUnaryExpression(node)) return await update(engine, node.operand, node.operator === k.PlusPlusToken, false, state, frame)
   if (ts.isPrefixUnaryExpression(node) && (node.operator === k.PlusPlusToken || node.operator === k.MinusMinusToken))
-    return update(engine, node.operand, node.operator === k.PlusPlusToken, true, state, frame)
-  if (ts.isPrefixUnaryExpression(node)) return then(engine.eval(node.operand, state, frame), (v, s) => step(s, unaryOperator(model, s, node.operator, v)))
-  if (ts.isVoidExpression(node)) return then(engine.eval(node.expression, state, frame), (_, s) => step(s, undefined))
-  if (ts.isTypeOfExpression(node)) return then(engine.eval(node.expression, state, frame), (v, s) => step(s, runtimeType(v)))
-  if (ts.isAwaitExpression(node)) return then(engine.eval(node.expression, state, frame), (v, s) => engine.awaitValue(v, s, frame))
+    return await update(engine, node.operand, node.operator === k.PlusPlusToken, true, state, frame)
+  if (ts.isPrefixUnaryExpression(node)) return await then(await engine.eval(node.operand, state, frame), async (v, s) => step(s, unaryOperator(model, s, node.operator, v)))
+  if (ts.isVoidExpression(node)) return await then(await engine.eval(node.expression, state, frame), async (_, s) => step(s, undefined))
+  if (ts.isTypeOfExpression(node)) return await then(await engine.eval(node.expression, state, frame), async (v, s) => step(s, runtimeType(v)))
+  if (ts.isAwaitExpression(node)) return await then(await engine.eval(node.expression, state, frame), async (v, s) => await engine.awaitValue(v, s, frame))
   if (ts.isConditionalExpression(node))
-    return then(engine.eval(node.condition, state, frame), (v, s) => {
+    return await then(await engine.eval(node.condition, state, frame), async (v, s) => {
       const test = truth(model, s, v)
       if (test === undefined) return step(widen(s, "A conditional branch depends on an unresolved value."), unknown("Conditional result is unresolved."))
       const [yes, no] = model.split(s, test, node.condition)
-      return [...(yes === undefined ? [] : engine.eval(node.whenTrue, yes, frame)), ...(no === undefined ? [] : engine.eval(node.whenFalse, no, frame))]
+      return [...(yes === undefined ? [] : await engine.eval(node.whenTrue, yes, frame)), ...(no === undefined ? [] : await engine.eval(node.whenFalse, no, frame))]
     })
   if (ts.isBinaryExpression(node)) {
     const op = node.operatorToken.kind
-    if (op === k.EqualsToken) return assign(engine, node, state, frame)
+    if (op === k.EqualsToken) return await assign(engine, node, state, frame)
     if (op === k.PlusEqualsToken || op === k.MinusEqualsToken || op === k.AsteriskEqualsToken || op === k.SlashEqualsToken || op === k.PercentEqualsToken) {
       const base = {
         [k.PlusEqualsToken]: k.PlusToken,
@@ -466,15 +467,16 @@ export const evaluate = (engine: Engine, node: Expression, state: State, frame: 
         [k.SlashEqualsToken]: k.SlashToken,
         [k.PercentEqualsToken]: k.PercentToken,
       }[op]
-      return assign(engine, node, state, frame, base)
+      return await assign(engine, node, state, frame, base)
     }
-    if (op === k.AmpersandAmpersandToken || op === k.BarBarToken || op === k.QuestionQuestionToken) return logical(engine, node, state, frame)
-    return then(engine.eval(node.left, state, frame), (a, s) =>
-      then(engine.eval(node.right, s, frame), (b, after) => step(after, op === k.CommaToken ? b : binary(model, after, op, a, b)))
+    if (op === k.AmpersandAmpersandToken || op === k.BarBarToken || op === k.QuestionQuestionToken) return await logical(engine, node, state, frame)
+    return await then(
+      await engine.eval(node.left, state, frame),
+      async (a, s) => await then(await engine.eval(node.right, s, frame), async (b, after) => step(after, op === k.CommaToken ? b : binary(model, after, op, a, b)))
     )
   }
   if (ts.isTemplateExpression(node)) {
-    const parts = expressions(
+    const parts = await expressions(
       engine,
       node.templateSpans.map((span) => span.expression),
       state,

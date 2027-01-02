@@ -2,7 +2,7 @@ import { expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "src/scanner.ts"
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath, backend: "native", resolveImports: false })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath, backend: "native", resolveImports: false })
 const search = String.raw`export function seek(text:string,needle:number,offset:number):number {
   //@ requires Number.isSafeInteger(offset)
   //@ requires 0 <= offset && offset <= text.length

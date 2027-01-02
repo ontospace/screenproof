@@ -1,5 +1,5 @@
 import { runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { RecordValue, type Value } from "../nav/values"
 import type { FetchHost } from "./host"
@@ -84,7 +84,7 @@ export const createHeaders = (host: FetchHost, input: Value, node: Node, guard: 
 export const headersMember = (host: FetchHost, receiver: Value, key: string): Member => {
   if (!(receiver instanceof HeaderValue) || !["get", "has", "set", "append", "delete"].includes(key)) return undefined
   return {
-    value: host.method(receiver, key, ([name, value], node) => {
+    value: host.method(receiver, key, async ([name, value], node) => {
       const header = host.string(name, node).toLowerCase()
       try {
         if (key === "get") return receiver.values.get(header)

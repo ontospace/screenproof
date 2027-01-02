@@ -16,13 +16,13 @@ export const walk = (ts: TsModule, node: TsNode, visit: (n: TsNode) => void): vo
   ts.forEachChild(node, (child) => walk(ts, child, visit))
 }
 
-export const getCalleeName = (ts: TsModule, call: import("typescript").CallExpression): string | undefined => {
+export const getCalleeName = (ts: TsModule, call: import("../../lang/ts").CallExpression): string | undefined => {
   const expr = unwrapExpr(ts, call.expression)
   if (ts.isIdentifier(expr)) return expr.text
   return ts.isPropertyAccessExpression(expr) ? expr.name.text : undefined
 }
 
-export const getReceiverExpr = (ts: TsModule, call: import("typescript").CallExpression): TsExpression | undefined => {
+export const getReceiverExpr = (ts: TsModule, call: import("../../lang/ts").CallExpression): TsExpression | undefined => {
   const expr = unwrapExpr(ts, call.expression)
   return ts.isPropertyAccessExpression(expr) ? unwrapExpr(ts, expr.expression) : undefined
 }
@@ -43,22 +43,22 @@ const hasCompletedDestroyNotifier = (clsText: string, fieldText: string): boolea
   return new RegExp(`\\b${escapeRe(m[1])}\\.complete\\s*\\(`).test(clsText)
 }
 
-const isNamedProp = (ts: TsModule, m: import("typescript").ClassElement, name: string): m is import("typescript").PropertyDeclaration =>
+const isNamedProp = (ts: TsModule, m: import("../../lang/ts").ClassElement, name: string): m is import("../../lang/ts").PropertyDeclaration =>
   ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && m.name.text === name
 
-const fieldInitText = (ts: TsModule, cls: import("typescript").ClassDeclaration, recvName: string | undefined): string | undefined => {
+const fieldInitText = (ts: TsModule, cls: import("../../lang/ts").ClassDeclaration, recvName: string | undefined): string | undefined => {
   if (recvName === undefined) return undefined
-  const prop = cls.members.find((m): m is import("typescript").PropertyDeclaration => isNamedProp(ts, m, recvName))
+  const prop = cls.members.find((m): m is import("../../lang/ts").PropertyDeclaration => isNamedProp(ts, m, recvName))
   return prop?.initializer?.getText()
 }
 
-const hasFieldFinitePipe = (ts: TsModule, cls: import("typescript").ClassDeclaration, recvName: string | undefined, clsText: string): boolean => {
+const hasFieldFinitePipe = (ts: TsModule, cls: import("../../lang/ts").ClassDeclaration, recvName: string | undefined, clsText: string): boolean => {
   const initText = fieldInitText(ts, cls, recvName)
   if (initText === undefined) return false
   return FINITE_ONLY_RE.test(initText) || hasCompletedDestroyNotifier(clsText, initText)
 }
 
-const isFiniteCloseStream = (ts: TsModule, call: import("typescript").CallExpression): boolean => {
+const isFiniteCloseStream = (ts: TsModule, call: import("../../lang/ts").CallExpression): boolean => {
   const recv = getReceiverExpr(ts, call)
   if (recv === undefined) return false
   const name = ts.isCallExpression(recv) ? getCalleeName(ts, recv) : leafIdent(ts, recv)
@@ -78,7 +78,7 @@ const monitorReceiverName = (ts: TsModule, recv: TsExpression): string | undefin
   return obj !== undefined ? leafIdent(ts, obj) : undefined
 }
 
-const isFocusMonitorStopped = (ts: TsModule, call: import("typescript").CallExpression, destroyText: string): boolean => {
+const isFocusMonitorStopped = (ts: TsModule, call: import("../../lang/ts").CallExpression, destroyText: string): boolean => {
   const recv = getReceiverExpr(ts, call)
   const name = recv !== undefined ? monitorReceiverName(ts, recv) : undefined
   return name !== undefined && new RegExp(`\\b${escapeRe(name)}\\??\\.stopMonitoring\\s*\\(`).test(destroyText)
@@ -87,7 +87,7 @@ const isFocusMonitorStopped = (ts: TsModule, call: import("typescript").CallExpr
 const keyManagerNameOf = (ts: TsModule, recv: TsExpression): string | undefined =>
   ts.isPropertyAccessExpression(recv) && recv.name.text === "change" ? leafIdent(ts, recv.expression) : undefined
 
-const isKeyManagerDestroyed = (ts: TsModule, call: import("typescript").CallExpression, destroyText: string): boolean => {
+const isKeyManagerDestroyed = (ts: TsModule, call: import("../../lang/ts").CallExpression, destroyText: string): boolean => {
   const recv = getReceiverExpr(ts, call)
   const kmName = recv !== undefined ? keyManagerNameOf(ts, recv) : undefined
   return kmName !== undefined && new RegExp(`\\b${escapeRe(kmName)}\\??\\.destroy\\s*\\(`).test(destroyText)
@@ -99,17 +99,18 @@ const pipeCleanupKind = (callText: string): string | undefined => {
   return FINITE_PIPE_RE.test(callText) ? "finite-operator" : undefined
 }
 
-const isNgOnDestroyMethod = (ts: TsModule, m: import("typescript").ClassElement): boolean => ts.isMethodDeclaration(m) && ts.isIdentifier(m.name) && m.name.text === "ngOnDestroy"
+const isNgOnDestroyMethod = (ts: TsModule, m: import("../../lang/ts").ClassElement): boolean =>
+  ts.isMethodDeclaration(m) && ts.isIdentifier(m.name) && m.name.text === "ngOnDestroy"
 
-const destroyMethodText = (ts: TsModule, cls: import("typescript").ClassDeclaration, sf: TsSourceFile): string => {
+const destroyMethodText = (ts: TsModule, cls: import("../../lang/ts").ClassDeclaration, sf: TsSourceFile): string => {
   const method = cls.members.find((m) => isNgOnDestroyMethod(ts, m))
   return method !== undefined ? method.getText(sf) : ""
 }
 
-const decoratorTextsOf = (ts: TsModule, cls: import("typescript").ClassDeclaration, sf: TsSourceFile): readonly string[] =>
+const decoratorTextsOf = (ts: TsModule, cls: import("../../lang/ts").ClassDeclaration, sf: TsSourceFile): readonly string[] =>
   ts.canHaveDecorators(cls) ? (ts.getDecorators(cls) ?? []).map((d) => d.getText(sf)) : []
 
-const recvTextOf = (ts: TsModule, call: import("typescript").CallExpression, sf: TsSourceFile): string => {
+const recvTextOf = (ts: TsModule, call: import("../../lang/ts").CallExpression, sf: TsSourceFile): string => {
   const recv = getReceiverExpr(ts, call)
   return recv !== undefined ? recv.getText(sf) : ""
 }
@@ -117,8 +118,8 @@ const recvTextOf = (ts: TsModule, call: import("typescript").CallExpression, sf:
 const classifyDestroyOrRootCleanup = (
   ts: TsModule,
   sf: TsSourceFile,
-  cls: import("typescript").ClassDeclaration,
-  call: import("typescript").CallExpression
+  cls: import("../../lang/ts").ClassDeclaration,
+  call: import("../../lang/ts").CallExpression
 ): string | undefined => {
   const decTexts = decoratorTextsOf(ts, cls, sf)
   if (isRootRouterEventsSub(recvTextOf(ts, call, sf), decTexts)) return "root-router-events"
@@ -129,8 +130,8 @@ const classifyDestroyOrRootCleanup = (
 
 const classifyFieldOrStreamCleanup = (
   ts: TsModule,
-  cls: import("typescript").ClassDeclaration,
-  call: import("typescript").CallExpression,
+  cls: import("../../lang/ts").ClassDeclaration,
+  call: import("../../lang/ts").CallExpression,
   clsText: string,
   recvName: string | undefined
 ): string | undefined => {
@@ -143,8 +144,8 @@ const classifyFieldOrStreamCleanup = (
 export const classifyExtendedCleanup = (
   ts: TsModule,
   sf: TsSourceFile,
-  cls: import("typescript").ClassDeclaration,
-  call: import("typescript").CallExpression,
+  cls: import("../../lang/ts").ClassDeclaration,
+  call: import("../../lang/ts").CallExpression,
   clsText: string
 ): string | undefined => {
   const direct = pipeCleanupKind(call.getText(sf))
@@ -156,7 +157,7 @@ export const classifyExtendedCleanup = (
 
 const isNonSignalInit = (initText: string): boolean => !SIGNAL_FACTORY_RE.test(initText) && (NON_SIGNAL_CTOR_RE.test(initText) || INJECT_HELPER_RE.test(initText))
 
-const isPropOrVarDecl = (ts: TsModule, node: TsNode): node is import("typescript").PropertyDeclaration | import("typescript").VariableDeclaration =>
+const isPropOrVarDecl = (ts: TsModule, node: TsNode): node is import("../../lang/ts").PropertyDeclaration | import("../../lang/ts").VariableDeclaration =>
   ts.isPropertyDeclaration(node) || ts.isVariableDeclaration(node)
 
 const initializedDecl = (ts: TsModule, node: TsNode): { readonly name: string; readonly init: TsExpression } | undefined => {
@@ -176,11 +177,16 @@ export const collectNonSignalNames = (ts: TsModule, sf: TsSourceFile): ReadonlyS
   return out
 }
 
-const isSingleArgWriter = (ts: TsModule, call: import("typescript").CallExpression, writerNames: ReadonlySet<string>): boolean =>
+const isSingleArgWriter = (ts: TsModule, call: import("../../lang/ts").CallExpression, writerNames: ReadonlySet<string>): boolean =>
   writerNames.has(getCalleeName(ts, call) ?? "") && call.arguments.length === 1
 
 /** True only when a call matches an Angular WritableSignal write (single arg, non-excluded receiver). */
-export const isProbableSignalWrite = (ts: TsModule, call: import("typescript").CallExpression, writerNames: ReadonlySet<string>, nonSignalNames: ReadonlySet<string>): boolean => {
+export const isProbableSignalWrite = (
+  ts: TsModule,
+  call: import("../../lang/ts").CallExpression,
+  writerNames: ReadonlySet<string>,
+  nonSignalNames: ReadonlySet<string>
+): boolean => {
   if (!isSingleArgWriter(ts, call, writerNames)) return false
   const recv = getReceiverExpr(ts, call)
   const recvName = recv !== undefined ? leafIdent(ts, recv) : undefined
@@ -192,7 +198,7 @@ const zeroArgCallCallee = (ts: TsModule, expr: TsExpression): string | undefined
   return ts.isCallExpression(init) && init.arguments.length === 0 ? leafIdent(ts, init.expression) : undefined
 }
 
-const recordSignalAlias = (ts: TsModule, decl: import("typescript").VariableDeclaration, map: Map<string, string>): void => {
+const recordSignalAlias = (ts: TsModule, decl: import("../../lang/ts").VariableDeclaration, map: Map<string, string>): void => {
   if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) return
   const sig = zeroArgCallCallee(ts, decl.initializer)
   if (sig !== undefined) map.set(decl.name.text, sig)
@@ -217,20 +223,20 @@ const identNamesFor = (sigName: string, aliases: ReadonlyMap<string, string>): r
 
 const exprMentionsAny = (exprText: string, names: readonly string[]): boolean => names.some((n) => new RegExp(`\\b${escapeRe(n)}\\b`).test(exprText))
 
-const lastStatementExits = (ts: TsModule, stmt: import("typescript").Block): boolean => {
+const lastStatementExits = (ts: TsModule, stmt: import("../../lang/ts").Block): boolean => {
   const last = stmt.statements[stmt.statements.length - 1]
   return last !== undefined && statementAlwaysExits(ts, last)
 }
 
-const statementAlwaysExits = (ts: TsModule, stmt: import("typescript").Statement): boolean => {
+const statementAlwaysExits = (ts: TsModule, stmt: import("../../lang/ts").Statement): boolean => {
   if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
   return ts.isBlock(stmt) && lastStatementExits(ts, stmt)
 }
 
-const isGuardIfStatement = (ts: TsModule, node: TsNode, names: readonly string[]): node is import("typescript").IfStatement =>
+const isGuardIfStatement = (ts: TsModule, node: TsNode, names: readonly string[]): node is import("../../lang/ts").IfStatement =>
   ts.isIfStatement(node) && exprMentionsAny(node.expression.getText(), names)
 
-const hasPrecedingExitGuard = (ts: TsModule, stmt: import("typescript").Statement, names: readonly string[]): boolean => {
+const hasPrecedingExitGuard = (ts: TsModule, stmt: import("../../lang/ts").Statement, names: readonly string[]): boolean => {
   const parent = stmt.parent
   if (parent === undefined || !ts.isBlock(parent)) return false
   const idx = parent.statements.indexOf(stmt)
@@ -269,7 +275,7 @@ const FLATTEN_OP_MAP: Readonly<Record<"mergeMap" | "switchMap" | "exhaustMap" | 
 
 const toFlattenObligation = (
   sf: TsSourceFile,
-  call: import("typescript").CallExpression,
+  call: import("../../lang/ts").CallExpression,
   file: string,
   lineOf: (sf: TsSourceFile, n: TsNode) => number
 ): import("./extract").AngularObligation | undefined => {
@@ -308,8 +314,8 @@ export const extractAngularFlattenObligations = (
   ts: TsModule,
   sf: TsSourceFile,
   file: string,
-  calls: readonly import("typescript").CallExpression[],
-  getCalleeName: (ts: TsModule, call: import("typescript").CallExpression) => string | undefined,
+  calls: readonly import("../../lang/ts").CallExpression[],
+  getCalleeName: (ts: TsModule, call: import("../../lang/ts").CallExpression) => string | undefined,
   lineOf: (sf: TsSourceFile, n: TsNode) => number
 ): readonly import("./extract").AngularObligation[] =>
   calls
@@ -323,11 +329,11 @@ export const collectAngularComputedBranches = (
   sf: TsSourceFile,
   body: TsNode,
   nonSignalNames: ReadonlySet<string>,
-  collectCalls: (ts: TsModule, root: TsNode) => readonly import("typescript").CallExpression[],
+  collectCalls: (ts: TsModule, root: TsNode) => readonly import("../../lang/ts").CallExpression[],
   writerNames: ReadonlySet<string>
 ): readonly PurityBranchSpec[] => {
   const out: PurityBranchSpec[] = []
-  const branchSpec = (label: string, ws: readonly import("typescript").CallExpression[]): PurityBranchSpec => ({
+  const branchSpec = (label: string, ws: readonly import("../../lang/ts").CallExpression[]): PurityBranchSpec => ({
     label,
     reads: 1,
     writes: ws.length,
@@ -368,7 +374,7 @@ export const collectAngularComputedBranches = (
 export const collectAngularSubscriptionBranches = (
   ts: TsModule,
   sf: TsSourceFile,
-  call: import("typescript").CallExpression,
+  call: import("../../lang/ts").CallExpression,
   disposes: boolean,
   strategy: string | undefined
 ): readonly CleanupBranchSpec[] => {

@@ -1,4 +1,4 @@
-import type { JsxElement, JsxFragment, JsxSelfClosingElement, JsxTagNameExpression, Node } from "typescript"
+import type { JsxElement, JsxFragment, JsxSelfClosingElement, JsxTagNameExpression, Node } from "../../../lang/ts"
 import { DomNode, Unsupported } from "./model"
 import { RecordValue, Scope, expectPrimitive, expectString, type Value } from "./values"
 import type { DomVm, Eval } from "./vm"
@@ -74,12 +74,12 @@ export const mount = (vm: DomVm, parent: DomNode, value: Value, site: DomNode["s
   throw new Unsupported(site, "The JSX child is not a resolved DOM element or primitive.")
 }
 
-const tagValue = function* (vm: DomVm, tag: JsxTagNameExpression, scope: Scope): Eval {
+const tagValue = async function* (vm: DomVm, tag: JsxTagNameExpression, scope: Scope): Eval {
   if (vm.ts.isIdentifier(tag) || vm.ts.isPropertyAccessExpression(tag)) return yield* vm.evaluate(tag, scope)
   throw new Unsupported(vm.site(tag), "Namespace-qualified JSX needs a foreign DOM model.")
 }
 
-export const evaluateJsx = function* (vm: DomVm, node: JsxElement | JsxSelfClosingElement | JsxFragment, scope: Scope): Eval {
+export const evaluateJsx = async function* (vm: DomVm, node: JsxElement | JsxSelfClosingElement | JsxFragment, scope: Scope): Eval {
   const { ts } = vm
   const site = vm.site(node)
   const children: Value[] = []
@@ -119,7 +119,7 @@ export const evaluateJsx = function* (vm: DomVm, node: JsxElement | JsxSelfClosi
   const name = ts.isIdentifier(tag) ? tag.text : undefined
   if (name === undefined || /^[A-Z]/.test(name)) {
     const component = yield* tagValue(vm, tag, scope)
-    return vm.invoke(component, [props], site)
+    return await vm.invoke(component, [props], site)
   }
   if (name.includes("-") || name === "svg" || name === "math" || name === "slot" || name === "template")
     throw new Unsupported(site, `JSX element <${name}> needs foreign or custom element semantics.`)

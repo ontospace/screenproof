@@ -1,4 +1,4 @@
-import type { ComputedPropertyName } from "typescript"
+import type { ComputedPropertyName } from "../../lang/ts"
 import { classAt, classMember, classKeyGap } from "./float-classes"
 import { observe } from "./float-demand"
 import { evaluate, one, readProperty, step, type ExprHost } from "./float-expr"
@@ -11,20 +11,20 @@ export const primitiveKey = (v: Value): boolean => v.kind === "nil" || v.kind ==
 
 /** ToPropertyKey first applies ToPrimitive with the string hint. Accessors
  * and calls run before the class installs any static fields or blocks. */
-export const computedKey = (host: ExprHost, node: ComputedPropertyName, s: FlowState, frame?: Frame): ExprFlow[] => {
+export const computedKey = async (host: ExprHost, node: ComputedPropertyName, s: FlowState, frame?: Frame): Promise<ExprFlow[]> => {
   const m = host.model
-  const thrown = (state: FlowState): ExprFlow[] => [{ state, value: OBJECT, thrown: true }]
-  const unresolved = (state: FlowState, object: Value): ExprFlow[] => {
+  const thrown = async (state: FlowState): Promise<ExprFlow[]> => [{ state, value: OBJECT, thrown: true }]
+  const unresolved = async (state: FlowState, object: Value): Promise<ExprFlow[]> => {
     state.gaps.add("computed member key ToPrimitive effects are unmodelled")
-    m.opaqueEffects(state, "computed member key conversion", [object], false)
-    return [...one(state, m.unknown("computed member key conversion")), ...thrown(state)]
+    await m.opaqueEffects(state, "computed member key conversion", [object], false)
+    return [...(await one(state, m.unknown("computed member key conversion"))), ...(await thrown(state))]
   }
-  return step(evaluate(host, node.expression, s, frame), (state, object) => {
+  return await step(await evaluate(host, node.expression, s, frame), async (state, object) => {
     observe(object)
-    if (primitiveKey(object)) return one(state, object)
-    if (constOf(object.nil) === true) return one(state, NULL)
-    if (constOf(object.undef) === true) return one(state, UNDEF)
-    if (object.kind !== "ref" || constOf(nullish(object)) !== false) return unresolved(state, object)
+    if (primitiveKey(object)) return await one(state, object)
+    if (constOf(object.nil) === true) return await one(state, NULL)
+    if (constOf(object.undef) === true) return await one(state, UNDEF)
+    if (object.kind !== "ref" || constOf(nullish(object)) !== false) return await unresolved(state, object)
     const cls = classAt(state, object)
     const store = state.heap.get(object.id)
     if (
@@ -39,56 +39,57 @@ export const computedKey = (host: ExprHost, node: ComputedPropertyName, s: FlowS
       store.classOpenDispatch ||
       cls?.definition.reason
     )
-      return unresolved(state, object)
+      return await unresolved(state, object)
 
     const builtinPrototype = cls?.role === "instance" ? state.heap.get(cls.definition.prototype) : undefined
-    if (builtinPrototype?.classInvalidated) return unresolved(state, object)
+    if (builtinPrototype?.classInvalidated) return await unresolved(state, object)
     const ownOrInherited = (at: FlowState, key: JsPropertyKey): boolean => {
       const own = at.heap.get(object.id)
       const proto = builtinPrototype && cls ? at.heap.get(cls.definition.prototype) : undefined
       return Boolean(own?.fields.has(key) || own?.getters?.has(key) || proto?.fields.has(key) || classMember(at, object, key) || classKeyGap(at, object, key))
     }
-    const read = (at: FlowState, key: JsPropertyKey) => readProperty(host, at, object, key, node, frame)
-    const call = (at: FlowState, method: Value, args: readonly Value[]): ExprFlow[] | undefined => {
-      if (method.kind === "fn") return [...applyFunction(host, method, node, args, at, frame, object)]
-      const native = callSymbol(m, at, method, args[0])
+    const read = async (at: FlowState, key: JsPropertyKey) => await readProperty(host, at, object, key, node, frame)
+    const call = async (at: FlowState, method: Value, args: readonly Value[]): Promise<ExprFlow[] | undefined> => {
+      if (method.kind === "fn") return [...(await applyFunction(host, method, node, args, at, frame, object))]
+      const native = await callSymbol(m, at, method, args[0])
       if (native) return native
-      if (classAt(at, method)?.role === "constructor") return thrown(at)
+      if (classAt(at, method)?.role === "constructor") return await thrown(at)
       if (method.kind === "opaque" || (method.kind === "known-object" && method.callable) || (method.kind === "ref" && at.heap.get(method.id)?.external))
-        return unresolved(at, object)
+        return await unresolved(at, object)
     }
-    const finish = (at: FlowState, result: Value, next: (state: FlowState) => ExprFlow[]): ExprFlow[] => {
-      if (primitiveKey(result)) return one(at, result)
-      if (result.kind === "opaque" || constOf(nullish(result)) === undefined) return unresolved(at, object)
-      if (constOf(result.nil) === true) return one(at, NULL)
-      if (constOf(result.undef) === true) return one(at, UNDEF)
-      return next(at)
+    const finish = async (at: FlowState, result: Value, next: (state: FlowState) => ExprFlow[] | Promise<ExprFlow[]>): Promise<ExprFlow[]> => {
+      if (primitiveKey(result)) return await one(at, result)
+      if (result.kind === "opaque" || constOf(nullish(result)) === undefined) return await unresolved(at, object)
+      if (constOf(result.nil) === true) return await one(at, NULL)
+      if (constOf(result.undef) === true) return await one(at, UNDEF)
+      return await next(at)
     }
-    const ordinary = (at: FlowState): ExprFlow[] => {
-      const valueOf = (end: FlowState) => {
-        if (!ownOrInherited(end, "valueOf")) return thrown(end)
-        return step(read(end, "valueOf"), (ready, method) => {
-          const applied = call(ready, method, [])
-          return applied ? step(applied, (done, item) => finish(done, item, thrown)) : thrown(ready)
+    const ordinary = async (at: FlowState): Promise<ExprFlow[]> => {
+      const valueOf = async (end: FlowState) => {
+        if (!ownOrInherited(end, "valueOf")) return await thrown(end)
+        return await step(await read(end, "valueOf"), async (ready, method) => {
+          const applied = await call(ready, method, [])
+          return applied ? await step(applied, async (done, item) => await finish(done, item, thrown)) : await thrown(ready)
         })
       }
       if (ownOrInherited(at, "toString"))
-        return step(read(at, "toString"), (ready, method) => {
-          const applied = call(ready, method, [])
-          return applied ? step(applied, (done, item) => finish(done, item, valueOf)) : valueOf(ready)
+        return await step(await read(at, "toString"), async (ready, method) => {
+          const applied = await call(ready, method, [])
+          return applied ? await step(applied, async (done, item) => await finish(done, item, valueOf)) : await valueOf(ready)
         })
-      return step(read(at, Symbol.toStringTag), (ready, tag) => {
-        if (tag.kind === "string" && tag.text !== undefined && constOf(nullish(tag)) === false) return one(ready, textValue(`[object ${tag.text}]`))
-        if (tag.kind === "opaque" || tag.kind === "string") return one(ready, m.fromType(ready, m.prog.checker.getStringType(), "dynamic object property tag", false))
-        return one(ready, textValue(cls?.role === "constructor" ? "[object Function]" : "[object Object]"))
+      return await step(await read(at, Symbol.toStringTag), async (ready, tag) => {
+        if (tag.kind === "string" && tag.text !== undefined && constOf(nullish(tag)) === false) return await one(ready, textValue(`[object ${tag.text}]`))
+        if (tag.kind === "opaque" || tag.kind === "string")
+          return await one(ready, await m.fromType(ready, await m.prog.checker.getStringType(), "dynamic object property tag", false))
+        return await one(ready, textValue(cls?.role === "constructor" ? "[object Function]" : "[object Object]"))
       })
     }
-    return step(read(state, Symbol.toPrimitive), (at, method) => {
+    return await step(await read(state, Symbol.toPrimitive), async (at, method) => {
       const nil = constOf(nullish(method))
-      if (nil === true) return ordinary(at)
-      if (nil === undefined) return unresolved(at, object)
-      const applied = call(at, method, [textValue("string")])
-      return applied ? step(applied, (ready, item) => finish(ready, item, thrown)) : thrown(at)
+      if (nil === true) return await ordinary(at)
+      if (nil === undefined) return await unresolved(at, object)
+      const applied = await call(at, method, [textValue("string")])
+      return applied ? await step(applied, async (ready, item) => await finish(ready, item, thrown)) : await thrown(at)
     })
   })
 }

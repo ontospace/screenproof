@@ -41,19 +41,19 @@ const differs = (r: MoneyValue): boolean => {
   return actual !== undefined && actual[0] * r.exact[1] !== r.exact[0] * actual[1]
 }
 
-export const checkRoundingWitness = (
+export const checkRoundingWitness = async (
   prog: DataflowProgram,
   expression: TsExpression
-): {
+): Promise<{
   readonly applicable: boolean
   readonly complete: boolean
   readonly witness?: string
-} => {
+}> => {
   const { ts } = prog
   const symbols = new Set<string>()
   let fractional = false
   let operation = false
-  const interpret = (raw: TsExpression, sample: ReadonlyMap<string, number>, depth = 0): MoneyValue | undefined => {
+  const interpret = async (raw: TsExpression, sample: ReadonlyMap<string, number>, depth = 0): Promise<MoneyValue | undefined> => {
     if (depth > 30) return undefined
     const node = unwrapExpr(ts, raw)
     if (ts.isNumericLiteral(node)) {
@@ -63,7 +63,7 @@ export const checkRoundingWitness = (
       return exact ? { js, exact } : undefined
     }
     if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
-      const symbol = ts.isIdentifier(node) ? prog.symbolOf(node) : undefined
+      const symbol = ts.isIdentifier(node) ? await prog.symbolOf(node) : undefined
       const dec = symbol?.valueDeclaration
       if (
         dec &&
@@ -73,9 +73,9 @@ export const checkRoundingWitness = (
         dec.getSourceFile() === node.getSourceFile() &&
         dec.getEnd() <= node.getStart()
       )
-        return interpret(dec.initializer, sample, depth + 1)
-      const owner = ts.isPropertyAccessExpression(node) ? prog.symbolOf(node.expression)?.valueDeclaration : undefined
-      if (((dec && (ts.isParameter(dec) || ts.isBindingElement(dec))) || (owner && ts.isParameter(owner))) && prog.isNumericType(node)) {
+        return await interpret(dec.initializer, sample, depth + 1)
+      const owner = ts.isPropertyAccessExpression(node) ? (await prog.symbolOf(node.expression))?.valueDeclaration : undefined
+      if (((dec && (ts.isParameter(dec) || ts.isBindingElement(dec))) || (owner && ts.isParameter(owner))) && (await prog.isNumericType(node))) {
         const name = node.getText()
         symbols.add(name)
         const js = sample.get(name) ?? 1
@@ -83,12 +83,12 @@ export const checkRoundingWitness = (
       }
     }
     if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
-      const value = interpret(node.operand, sample, depth + 1)
+      const value = await interpret(node.operand, sample, depth + 1)
       return value ? { js: -value.js, exact: neg(value.exact) } : undefined
     }
     if (ts.isBinaryExpression(node)) {
-      const lhs = interpret(node.left, sample, depth + 1)
-      const rhs = interpret(node.right, sample, depth + 1)
+      const lhs = await interpret(node.left, sample, depth + 1)
+      const rhs = await interpret(node.right, sample, depth + 1)
       if (!lhs || !rhs) return undefined
       const op = node.operatorToken.getText()
       if (!["+", "-", "*", "/"].includes(op)) return undefined
@@ -101,10 +101,10 @@ export const checkRoundingWitness = (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
       ts.isIdentifier(node.expression.expression) &&
-      knownGlobal(prog, node.expression.expression, "Math") &&
+      (await knownGlobal(prog, node.expression.expression, "Math")) &&
       node.arguments.length === 1
     ) {
-      const value = interpret(node.arguments[0]!, sample, depth + 1)
+      const value = await interpret(node.arguments[0]!, sample, depth + 1)
       if (!value) return undefined
       const method = node.expression.name.text
       if (method === "round") return { js: Math.round(value.js), exact: [floor(add(value.exact, [1n, 2n])), 1n] }
@@ -115,14 +115,14 @@ export const checkRoundingWitness = (
     return undefined
   }
 
-  const baseline = interpret(expression, new Map())
+  const baseline = await interpret(expression, new Map())
   if (!operation || !fractional) return { applicable: false, complete: false }
   if (!baseline) return { applicable: true, complete: false }
   const samples = [1, 100, 5, 0.1, 101, 0.2, 1.005, 10.075, 0, -1, 10_000]
   for (const varied of symbols.size > 0 ? symbols : [""]) {
     for (const sample of varied ? samples : [0]) {
       const assignment = new Map([...symbols].map((name) => [name, name === varied ? sample : 1]))
-      const value = interpret(expression, assignment)
+      const value = await interpret(expression, assignment)
       if (value && differs(value)) {
         const args = [...assignment].map(([key, n]) => `${key}=${n}`).join(", ")
         return {

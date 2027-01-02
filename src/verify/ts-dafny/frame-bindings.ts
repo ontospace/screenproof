@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { mapOperands, renameCallBody } from "./reference-call-ir"
 import type { IrType, IrStmt, IrExpr, IrCallFrame } from "./types"
 
@@ -11,7 +12,7 @@ export interface FrameCapture {
 // Fresh object IDs must NOT become the same ID at different call sites. Pass
 // every allocation as a mathematical integer argument. The frame method is
 // then checked under the stronger obligation of arbitrary identity values.
-export const bindFrame = (frame: IrCallFrame, stmts: readonly IrStmt[], captured: FrameCapture, reserved: ReadonlySet<string>, bigint: boolean) => {
+export const bindFrame = async (frame: IrCallFrame, stmts: readonly IrStmt[], captured: FrameCapture, reserved: ReadonlySet<string>, bigint: boolean) => {
   const { reads, writes } = captured
   let serial = 0
   const fresh = () => {
@@ -25,7 +26,7 @@ export const bindFrame = (frame: IrCallFrame, stmts: readonly IrStmt[], captured
   const rename: IrCallFrame = { ...frame, args: frame.args.map(param), slot: param(frame.slot), ready: param(frame.ready) }
   const mapped: FrameCapture = { reads: new Map([...reads].map(([k, t]) => [param(k), t])), writes: new Set([...writes].map(param)), locals: new Set() }
   const ids = new Map<number, string>()
-  const lift = (expr: IrExpr): IrExpr => {
+  const lift = async (expr: IrExpr): Promise<IrExpr> => {
     if (expr.kind === "int" && expr.allocationTag) {
       let name = ids.get(expr.value)
       if (!name) {
@@ -35,25 +36,25 @@ export const bindFrame = (frame: IrCallFrame, stmts: readonly IrStmt[], captured
       }
       return { kind: "var", name }
     }
-    return mapOperands(expr, lift)
+    return await mapOperands(expr, lift)
   }
-  const replace = (s: IrStmt): IrStmt => {
+  const replace = async (s: IrStmt): Promise<IrStmt> => {
     switch (s.kind) {
       case "block":
-        return { ...s, stmts: s.stmts.map(replace) }
+        return { ...s, stmts: await mapAsync(s.stmts, replace) }
       case "expr":
       case "assert":
-        return { ...s, expr: lift(s.expr) }
+        return { ...s, expr: await lift(s.expr) }
       case "varDecl":
-        return s.init ? { ...s, init: lift(s.init) } : s
+        return s.init ? { ...s, init: await lift(s.init) } : s
       case "assign":
-        return { ...s, value: lift(s.value), ...(s.index ? { index: lift(s.index) } : {}) }
+        return { ...s, value: await lift(s.value), ...(s.index ? { index: await lift(s.index) } : {}) }
       case "if":
-        return { ...s, cond: lift(s.cond), thenBranch: s.thenBranch.map(replace), ...(s.elseBranch ? { elseBranch: s.elseBranch.map(replace) } : {}) }
+        return { ...s, cond: await lift(s.cond), thenBranch: await mapAsync(s.thenBranch, replace), ...(s.elseBranch ? { elseBranch: await mapAsync(s.elseBranch, replace) } : {}) }
       default:
         return s
     }
   }
-  const code = renameCallBody(stmts, names, fresh, bigint ? "bigint" : "number").map(replace)
+  const code = await mapAsync(await renameCallBody(stmts, names, fresh, bigint ? "bigint" : "number"), replace)
   return { code, mapped, frame: rename, args: [...reads.keys(), ...ids.keys()].join(", "), lhs: [...writes].join(", ") }
 }

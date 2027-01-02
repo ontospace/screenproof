@@ -9,8 +9,8 @@ import { forkFlow, pendingCondition, unsupportedStatement, type FlowScope } from
 import { prepareSwitchBindings, type SwitchBindings, type SwitchSymbol } from "./switch-bindings"
 import type { IrExpr, IrStmt, IrType } from "./types"
 
-type Switch = import("typescript").SwitchStatement
-type Clause = import("typescript").CaseOrDefaultClause
+type Switch = import("../../lang/ts").SwitchStatement
+type Clause = import("../../lang/ts").CaseOrDefaultClause
 type Fresh = (prefix: string) => string
 
 const variable = (name: string): IrExpr => ({ kind: "var", name })
@@ -34,16 +34,16 @@ const save = (value: IrExpr, name: string, type: IrType): IrStmt => ({
 
 /** Selector effects happen before comparison and only when reached. Calls
  * keep the same IR as ordinary expressions, including reference effects. */
-const lowerSelector = (source: TsExpression, ctx: ExprLowerCtx, fresh: Fresh): Operand => {
+const lowerSelector = async (source: TsExpression, ctx: ExprLowerCtx, fresh: Fresh): Promise<Operand> => {
   const { ts } = ctx
   const expr = unwrapExpr(ts, source)
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
-    const right = lowerSelector(expr.right, ctx, fresh)
-    return { value: right.value, steps: [...lowerExprStmt(expr.left, ts, ctx), ...right.steps] }
+    const right = await lowerSelector(expr.right, ctx, fresh)
+    return { value: right.value, steps: [...(await lowerExprStmt(expr.left, ts, ctx)), ...right.steps] }
   }
 
   if (ts.isPostfixUnaryExpression(expr) || ts.isPrefixUnaryExpression(expr) || ts.isBinaryExpression(expr)) {
-    const steps = lowerIncrement(expr, ts, ctx)
+    const steps = await lowerIncrement(expr, ts, ctx)
     const assignment = steps[0]
     if (assignment?.kind === "assign") {
       const current = variable(assignment.target)
@@ -53,7 +53,7 @@ const lowerSelector = (source: TsExpression, ctx: ExprLowerCtx, fresh: Fresh): O
       return { value: variable(before), steps: [save(current, before, type), ...steps] }
     }
   }
-  return { steps: [], value: lowerTsExpr(source, ctx) }
+  return { steps: [], value: await lowerTsExpr(source, ctx) }
 }
 
 const family = (type: IrType, ctx: ExprLowerCtx): string | undefined => {
@@ -82,15 +82,15 @@ const strictEqual = (left: IrExpr, right: IrExpr, ctx: ExprLowerCtx): IrExpr => 
 /** Evaluate the discriminant once, then find the first matching selector.
  * The default is a fallback entry, independent of its position. The body
  * executes each reached clause once, without evaluating its selector again. */
-export const lowerSwitchStmt = (
+export const lowerSwitchStmt = async (
   stmt: Switch,
   ctx: ExprLowerCtx,
   fresh: Fresh,
   scope: FlowScope,
-  lowerClause: (clause: Clause, scope: FlowScope, bindings: SwitchBindings) => readonly IrStmt[],
+  lowerClause: (clause: Clause, scope: FlowScope, bindings: SwitchBindings) => readonly IrStmt[] | Promise<readonly IrStmt[]>,
   symbolOf: SwitchSymbol
-): readonly IrStmt[] => {
-  const bindings = prepareSwitchBindings(stmt.caseBlock.clauses, ctx, fresh, symbolOf)
+): Promise<readonly IrStmt[]> => {
+  const bindings = await prepareSwitchBindings(stmt.caseBlock.clauses, ctx, fresh, symbolOf)
   if (typeof bindings === "string") return [unsupportedStatement(stmt, ctx, bindings)]
   const { ts } = ctx
   const locals = new Map(bindings.ctx.irVarTypes)
@@ -102,7 +102,7 @@ export const lowerSwitchStmt = (
     locals.set(name, type)
     return { value: variable(name), steps: [...steps, save(value, name, type)] }
   }
-  const disc = capture(lowerSelector(stmt.expression, ctx, fresh), "spSwitchValue", ctx)
+  const disc = capture(await lowerSelector(stmt.expression, ctx, fresh), "spSwitchValue", ctx)
   if (!stmt.caseBlock.clauses.length) return disc.steps
 
   const matched = fresh("spSwitchMatched")
@@ -115,7 +115,7 @@ export const lowerSwitchStmt = (
     if (ts.isCaseClause(clause)) {
       const name = fresh("spSwitchEntry")
       starts = variable(name)
-      const value = capture(lowerSelector(clause.expression, exprCtx, fresh), "spSwitchCase", exprCtx)
+      const value = capture(await lowerSelector(clause.expression, exprCtx, fresh), "spSwitchCase", exprCtx)
       const compare = strictEqual(disc.value, value.value, exprCtx)
       selectors.push(flag(name), {
         kind: "if",
@@ -124,7 +124,7 @@ export const lowerSwitchStmt = (
       })
     }
     const flow = forkFlow(scope)
-    const body = lowerClause(clause, flow, bindings)
+    const body = await lowerClause(clause, flow, bindings)
     clauses.push({ starts, body, escaped: pendingCondition(flow.pending) })
     for (const transfer of flow.pending) clauseEffects.pending.add(transfer)
   }
@@ -138,5 +138,5 @@ export const lowerSwitchStmt = (
       thenBranch: [set(active, bool(true)), ...body, ...(stopped && escaped ? [set(stopped, escaped)] : [])],
     }
   })
-  return [{ kind: "block", stmts: [...disc.steps, ...bindings.prelude, ...bindings.lower([...selectors, ...(stopped ? [flag(stopped)] : []), ...execution])] }]
+  return [{ kind: "block", stmts: [...disc.steps, ...bindings.prelude, ...(await bindings.lower([...selectors, ...(stopped ? [flag(stopped)] : []), ...execution]))] }]
 }

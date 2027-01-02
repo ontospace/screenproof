@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "lib/select.ts"
@@ -14,7 +14,7 @@ const files = new Map([
  }`,
   ],
 ])
-const verify = (src: string) => verifyTsModuleWithBayleaf(src, { ts, files, filePath, backend: "native", timeoutMs: 15000 })
+const verify = async (src: string) => verifyTsModuleWithBayleaf(src, { ts, files, filePath, backend: "native", timeoutMs: 15000 })
 const filter = String.raw`import {fields as namesOf} from "./options"
 interface Cell {visible?:boolean; extra?:Record<string,string>}
 interface Shape { entries?:Record<string,Cell>; score?:number }

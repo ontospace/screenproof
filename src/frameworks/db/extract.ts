@@ -1,13 +1,14 @@
 // TypeScript AST extractor for database transaction, TOCTOU, webhook idempotency, and distributed lock obligations.
+import { forEachChildAsync } from "../../lang/ts/async"
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { createDataflowProgram, type DataflowProgram } from "../../verify/ts-dataflow"
 import { enclosingResourceFunction, lowerResourceFlow, type ResourceFlow } from "./resource-flow"
 import { nodeKey } from "./source-identity"
 import { findToctouMatches, type DbGuardMode, type ToctouFacts } from "./toctou-extract"
-import { extractSqlCalls, sanitizeSqlForScan } from "./toctou-sql"
-import { parseSqlStatement } from "./sql-ir"
+import { sqlOperationsOf } from "./toctou-sql"
+import { lowerSql } from "./sql-ir"
 import { lowerWebhookModel, type HookModel } from "./webhook-model"
-import { calleeName, isStrLit as isStringLike, MUTATION_METHODS, WRITE_SQL_RE } from "./webhook-cfg"
+import { calleeName, isStrLit as isStringLike, MUTATION_METHODS } from "./webhook-cfg"
 
 export type { DbGuardMode, ToctouFacts }
 
@@ -30,8 +31,8 @@ export interface DbObligation {
   readonly webhookModel?: HookModel
 }
 
-type FnNode = import("typescript").FunctionLikeDeclaration
-type CallNode = import("typescript").CallExpression
+type FnNode = import("../../lang/ts").FunctionLikeDeclaration
+type CallNode = import("../../lang/ts").CallExpression
 interface ExtractCtx {
   readonly ts: TsModule
   readonly sf: TsSourceFile
@@ -45,7 +46,6 @@ const DB_IMPORT_RE = /["'](?:drizzle-orm(?:\/[^"']*)?|@prisma\/client|prisma|pg|
 const DB_SQL_METHOD_CUE_RE = /\.(?:query|execute|\$queryRaw(?:Unsafe)?|\$executeRaw(?:Unsafe)?)\s*(?:<[^>\n]{0,80}>)?\s*[(`]/
 const DB_SQL_STMT_CUE_RE = /\b(?:SELECT\s+[^;]{1,120}\bFROM\b|UPDATE\s+["'`]?[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)?["'`]?\s+SET\b|INSERT\s+INTO\b|DELETE\s+FROM\b)/i
 const DB_DRIZZLE_CUE_RE = /\.\s*select\s*\([^)]*\)\s*\.\s*from\s*\(|\.\s*update\s*\([^)]*\)\s*\.\s*set\s*\(/
-const BEGIN_SQL_RE = /^\s*BEGIN(?:\s+(?:TRANSACTION|WORK))?\s*;?\s*$/i
 const WEBHOOK_NAME_RE = /(?:webhook|processJob|handleJob|handleEvent|onWebhook|consumeJob|stripeHandler)/i
 const TX_START_NAMES = new Set(["startTransaction", "beginTransaction", "begin"])
 const SQL_METHODS = new Set(["query", "execute", "sql"])
@@ -63,11 +63,17 @@ const firstSqlText = (ts: TsModule, call: CallNode): string | undefined => {
   const name = calleeName(ts, call)
   return name !== undefined && SQL_METHODS.has(name) ? literalText(ts, call.arguments[0]) : undefined
 }
-const isTaggedBegin = (ts: TsModule, n: TsNode): boolean =>
-  ts.isTaggedTemplateExpression(n) && ts.isNoSubstitutionTemplateLiteral(n.template) && BEGIN_SQL_RE.test(sanitizeSqlForScan(n.template.text))
-const isSqlMatch = (ts: TsModule, call: CallNode, re: RegExp): boolean => {
+const isTaggedBegin = (ts: TsModule, n: TsNode): boolean => {
+  if (!ts.isTaggedTemplateExpression(n) || !ts.isNoSubstitutionTemplateLiteral(n.template)) return false
+  const lowering = lowerSql({ sql: n.template.text, dialect: "postgresql" })
+  return lowering.status === "statement" && lowering.statement.kind === "begin"
+}
+/** A literal SQL call that changes data, or whose text the parser rejects. */
+const isSqlMutation = (ts: TsModule, call: CallNode): boolean => {
   const sql = firstSqlText(ts, call)
-  return sql !== undefined && re.test(sanitizeSqlForScan(sql))
+  if (sql === undefined) return false
+  const lowering = lowerSql({ sql, dialect: "postgresql" })
+  return lowering.status === "unparsed" || (lowering.status !== "fragment" && lowering.writes.length > 0)
 }
 const walkLocal = (ts: TsModule, root: TsNode, visit: (n: TsNode) => void): void => {
   const step = (n: TsNode): void => {
@@ -91,9 +97,10 @@ const containsMatch = (ts: TsModule, root: TsNode | undefined, pred: (n: TsNode)
 // ---- 1. Transaction lifecycle (db/transaction-leak) ----
 
 const isTxStartName = (name: string | undefined): boolean => name !== undefined && TX_START_NAMES.has(name)
+// These readers select candidates only. Each model lowers the text again with the dialect of its client.
 const command = (ts: TsModule, call: CallNode) => {
-  const statement = extractSqlCalls(ts, call).find((item) => item.node === call || ts.isTaggedTemplateExpression(item.node))
-  return statement !== undefined ? parseSqlStatement(statement.sql)?.kind : undefined
+  const lowering = sqlOperationsOf(ts, call, "postgresql")[0]?.lowering
+  return lowering?.status === "statement" ? lowering.statement.kind : undefined
 }
 const isTxStartCallExpr = (ts: TsModule, call: CallNode): boolean => isTxStartName(calleeName(ts, call)) || command(ts, call) === "begin"
 const isTxStartCall = (ts: TsModule, n: TsNode): boolean => {
@@ -109,22 +116,22 @@ const txSubject = (ctx: ExtractCtx, node: TsNode): string => {
   const name = ctx.ts.isCallExpression(node) ? calleeName(ctx.ts, node) : undefined
   return name ?? "BEGIN"
 }
-const resourceAt = (ctx: ExtractCtx, node: TsNode, mode: "lock" | "transaction"): ResourceFlow | undefined => {
+const resourceAt = async (ctx: ExtractCtx, node: TsNode, mode: "lock" | "transaction"): Promise<ResourceFlow | undefined> => {
   if (ctx.prog === undefined) return undefined
   const fn = enclosingResourceFunction(ctx.prog, node)
   if (fn === undefined) return undefined
   const existing = ctx.resources.get(fn) ?? new Map<"lock" | "transaction", ResourceFlow | undefined>()
   ctx.resources.set(fn, existing)
-  if (!existing.has(mode)) existing.set(mode, lowerResourceFlow(ctx.prog, fn, mode))
+  if (!existing.has(mode)) existing.set(mode, await lowerResourceFlow(ctx.prog, fn, mode))
   return existing.get(mode)
 }
 const enclosingVarName = (ts: TsModule, node: TsNode): string => {
   const p = node.parent
   return p !== undefined && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) ? p.name.text : ""
 }
-const checkToctouInFn = (ctx: ExtractCtx, fn: FnNode): void => {
+const checkToctouInFn = async (ctx: ExtractCtx, fn: FnNode): Promise<void> => {
   if (!isAsyncFn(ctx.ts, fn) || fn.body === undefined) return
-  for (const match of findToctouMatches(ctx.ts, ctx.sf, fn, (call) => isControlSql(ctx.ts, call), ctx.prog)) {
+  for (const match of await findToctouMatches(ctx.ts, ctx.sf, fn, (call) => isControlSql(ctx.ts, call), ctx.prog)) {
     const unmodeled = match.unmodeled.length > 0 ? { unmodeled: match.unmodeled } : {}
     pushOb(
       ctx,
@@ -153,21 +160,21 @@ const hasConstructEvent = (ts: TsModule, body: TsNode): boolean => containsMatch
 const isWebhookHandler = (ctx: ExtractCtx, fn: FnNode, body: TsNode): boolean =>
   WEBHOOK_NAME_RE.test(fnDisplayName(ctx, fn)) || isWorkerCallback(ctx.ts, fn) || hasConstructEvent(ctx.ts, body)
 const isMutationName = (name: string | undefined): boolean => name !== undefined && MUTATION_METHODS.has(name)
-const isMutationCall = (ctx: ExtractCtx, n: TsNode): boolean => ctx.ts.isCallExpression(n) && (isMutationName(calleeName(ctx.ts, n)) || isSqlMatch(ctx.ts, n, WRITE_SQL_RE))
+const isMutationCall = (ctx: ExtractCtx, n: TsNode): boolean => ctx.ts.isCallExpression(n) && (isMutationName(calleeName(ctx.ts, n)) || isSqlMutation(ctx.ts, n))
 
-const emitWebhookOb = (ctx: ExtractCtx, fn: FnNode): void => {
+const emitWebhookOb = async (ctx: ExtractCtx, fn: FnNode): Promise<void> => {
   const subject = fnDisplayName(ctx, fn) || "webhook"
-  const webhookModel = ctx.prog !== undefined ? lowerWebhookModel(ctx.prog, fn) : undefined
+  const webhookModel = ctx.prog !== undefined ? await lowerWebhookModel(ctx.prog, fn) : undefined
   pushOb(ctx, { ruleId: "db/webhook-non-idempotent", subject, webhookModel }, fn)
 }
-const checkWebhookInFn = (ctx: ExtractCtx, fn: FnNode): void => {
+const checkWebhookInFn = async (ctx: ExtractCtx, fn: FnNode): Promise<void> => {
   const body = fn.body
   if (body === undefined || !isWebhookHandler(ctx, fn, body)) return
   const transactionMutates = (n: TsNode): boolean =>
     ctx.ts.isCallExpression(n) &&
     ["transaction", "$transaction"].includes(calleeName(ctx.ts, n) ?? "") &&
     n.arguments.some((arg) => isFn(ctx.ts, arg) && containsMatch(ctx.ts, arg.body, (op) => isMutationCall(ctx, op)))
-  if (containsMatch(ctx.ts, body, (n) => isMutationCall(ctx, n) || transactionMutates(n))) emitWebhookOb(ctx, fn)
+  if (containsMatch(ctx.ts, body, (n) => isMutationCall(ctx, n) || transactionMutates(n))) await emitWebhookOb(ctx, fn)
 }
 
 // ---- 4. Distributed lock release (db/lock-unreleased) ----
@@ -204,48 +211,48 @@ const queryLifetimes = (ctx: ExtractCtx): void => {
     }
   }
 }
-const visitTxAndLock = (ctx: ExtractCtx, node: TsNode): void => {
+const visitTxAndLock = async (ctx: ExtractCtx, node: TsNode): Promise<void> => {
   if (isTxStartCall(ctx.ts, node)) {
     pushOb(
       ctx,
-      { ruleId: "db/transaction-leak", subject: txSubject(ctx, node), queryAfterEnd: false, resource: resourceAt(ctx, node, "transaction"), resourceSite: nodeKey(node) },
+      { ruleId: "db/transaction-leak", subject: txSubject(ctx, node), queryAfterEnd: false, resource: await resourceAt(ctx, node, "transaction"), resourceSite: nodeKey(node) },
       node
     )
   }
-  if (ctx.ts.isCallExpression(node) && calleeName(ctx.ts, node) === "release") resourceAt(ctx, node, "transaction")
+  if (ctx.ts.isCallExpression(node) && calleeName(ctx.ts, node) === "release") await resourceAt(ctx, node, "transaction")
   if (isLockAcquireCall(ctx.ts, node)) {
-    pushOb(ctx, { ruleId: "db/lock-unreleased", subject: lockSubject(ctx, node), resource: resourceAt(ctx, node, "lock"), resourceSite: nodeKey(node) }, node)
+    pushOb(ctx, { ruleId: "db/lock-unreleased", subject: lockSubject(ctx, node), resource: await resourceAt(ctx, node, "lock"), resourceSite: nodeKey(node) }, node)
   }
 }
-const visitFn = (ctx: ExtractCtx, node: FnNode): void => {
-  checkToctouInFn(ctx, node)
-  checkWebhookInFn(ctx, node)
+const visitFn = async (ctx: ExtractCtx, node: FnNode): Promise<void> => {
+  await checkToctouInFn(ctx, node)
+  await checkWebhookInFn(ctx, node)
 }
-const visitNode = (ctx: ExtractCtx, node: TsNode): void => {
-  visitTxAndLock(ctx, node)
-  if (isFn(ctx.ts, node)) visitFn(ctx, node)
+const visitNode = async (ctx: ExtractCtx, node: TsNode): Promise<void> => {
+  await visitTxAndLock(ctx, node)
+  if (isFn(ctx.ts, node)) await visitFn(ctx, node)
 }
-const runAnalysis = (ctx: ExtractCtx): readonly DbObligation[] => {
-  const walk = (n: TsNode): void => {
-    visitNode(ctx, n)
-    ctx.ts.forEachChild(n, walk)
+const runAnalysis = async (ctx: ExtractCtx): Promise<readonly DbObligation[]> => {
+  const walk = async (n: TsNode): Promise<void> => {
+    await visitNode(ctx, n)
+    await forEachChildAsync(n, walk)
   }
-  walk(ctx.sf)
+  await walk(ctx.sf)
   queryLifetimes(ctx)
   return ctx.obs
 }
 
 /** Extract database transaction, TOCTOU, webhook idempotency, and distributed lock obligations from a TS/JS source file. */
-export const extractDbObligationsFromCodeFile = (
+export const extractDbObligationsFromCodeFile = async (
   ts: TsModule,
   astCache: SharedAstCache | undefined,
   filePath: string,
   code: string,
   existingSf?: TsSourceFile,
   prog?: DataflowProgram
-): readonly DbObligation[] => {
-  const p = prog ?? createDataflowProgram(ts, [{ path: filePath, code }])
+): Promise<readonly DbObligation[]> => {
+  const p = prog ?? (await createDataflowProgram(ts, [{ path: filePath, code }]))
   const progSf = p.getSourceFile(filePath)
-  const sf = progSf ?? existingSf ?? getCachedAst(ts, astCache, filePath, code)
-  return runAnalysis({ ts, sf, file: filePath, obs: [], resources: new Map(), ...(progSf !== undefined ? { prog: p } : {}) })
+  const sf = progSf ?? existingSf ?? (await getCachedAst(ts, astCache, filePath, code))
+  return await runAnalysis({ ts, sf, file: filePath, obs: [], resources: new Map(), ...(progSf !== undefined ? { prog: p } : {}) })
 }

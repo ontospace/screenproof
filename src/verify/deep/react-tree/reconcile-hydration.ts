@@ -42,16 +42,16 @@ const flushEvents = async (fiber: Fiber, raw: readonly RuntimeEvent[], state: Ru
 
 const checkFlush = async (tree: TreePath, evidence: DeepEvidence, opts: ReactTreeDeepOptions) => {
   for (const fiber of tree.fibers) await flushEvents(fiber, fiber.renderEvents, fiber.state, evidence, opts)
-  for (const mount of mountTree(tree)) {
+  for (const mount of await mountTree(tree)) {
     if (mount.kind !== "done") continue
     for (const stage of mount.value.stages) await flushEvents(stage.fiber, stage.events, mount.state, evidence, opts)
-    for (const unmount of unmountTree(tree, mount.value))
+    for (const unmount of await unmountTree(tree, mount.value))
       if (unmount.kind === "done") for (const stage of unmount.value.stages) await flushEvents(stage.fiber, stage.events, unmount.state, evidence, opts)
     for (const host of tree.hosts) {
       if (host.hidden) continue
       for (const [attr, handler] of host.node.props) {
         if (!registeredEvent(host.node, attr) || !isCallable(handler)) continue
-        for (const result of withHostEvent(host, attr, handler, mount.state))
+        for (const result of await withHostEvent(host, attr, handler, mount.state))
           await flushEvents(host.fiber, result.state.events?.slice(mount.state.events?.length ?? 0) ?? [], result.state, evidence, opts)
       }
     }
@@ -64,7 +64,7 @@ const activityTransitions = async (paths: readonly TreePath[], evidence: DeepEvi
     const affected = visible.fibers.filter((fiber) => !fiber.hidden && hidden.has(fiber.id))
     if (affected.length === 0) continue
     const selected = new Set(affected)
-    for (const mount of mountTree(visible)) {
+    for (const mount of await mountTree(visible)) {
       if (mount.kind !== "done") continue
       const subset = {
         ...mount.value,
@@ -73,7 +73,7 @@ const activityTransitions = async (paths: readonly TreePath[], evidence: DeepEvi
       }
       if (subset.setups.length === 0) continue
       const startSites = new Set(mount.value.stages.filter((stage) => selected.has(stage.fiber)).flatMap((stage) => calls(stage.events).map((call) => call.node)))
-      for (const hiddenState of unmountTree({ ...visible, fibers: affected }, subset)) {
+      for (const hiddenState of await unmountTree({ ...visible, fibers: affected }, subset)) {
         if (hiddenState.kind !== "done") continue
         const after = hiddenState.state
         const gaps = [...after.gaps].filter(([key]) => !mount.state.gaps.has(key))
@@ -107,7 +107,7 @@ const activityTransitions = async (paths: readonly TreePath[], evidence: DeepEvi
   }
 }
 
-export const verifyReconcileHydration = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyReconcileHydration = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "identity-leak", [FLUSH, ACTIVITY, KEY, INDEX, FLIGHT, HYDRATION], async (source, evidence) => {
     const queries: ReconcileQueries = new Map()
 

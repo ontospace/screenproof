@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { EventTargetValue } from "../nav/events"
 import { Boundary } from "../nav/model"
 import { BFCACHE, term, textTerm, type PolicySink } from "./model"

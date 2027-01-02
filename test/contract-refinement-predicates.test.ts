@@ -2,7 +2,7 @@ import { expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "src/tagger.ts"
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, backend: "native" })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, backend: "native" })
 const source = String.raw`type Label = "seen" | "unused"
 type Row = { cursor:number, tags: Map<number,Label>, colors: Label[] }
 function change(s: Row, label:Label):Row {

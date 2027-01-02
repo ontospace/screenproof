@@ -2,7 +2,7 @@ import { test, expect } from "bun:test"
 import { verifyReconcileHydration } from "../src/verify/deep/react-tree"
 
 const id = "deep/react/react-hydration-nondeterministic-render"
-const run = (code: string, closed = false) => verifyReconcileHydration([{ path: "App.tsx", code }], closed ? {} : { renderEnvironment: "both" })
+const run = async (code: string, closed = false) => verifyReconcileHydration([{ path: "App.tsx", code }], closed ? {} : { renderEnvironment: "both" })
 test("hydration is a relation across clock values, including equal fixed samples", async () => {
   const result = await run('export function Widget(){return <strong>{Date.now() < 5 ? "earlier" : "later"}</strong>}')
   expect(result.findings.filter((f) => f.severity === "error").some((f) => f.counterexample?.includes("earlier") && f.counterexample?.includes("later"))).toBe(true)
@@ -38,7 +38,7 @@ test("tree budget exhaustion is reported per dependent rule without a proof", as
 })
 
 test("paired host entries compare the actual server and first client props across modules", async () => {
-  const pair = (message: string) =>
+  const pair = async (message: string) =>
     verifyReconcileHydration([
       { path: "Card.tsx", code: "export function Card({text}:{text:string}){return <b>{text}</b>}" },
       { path: "server.tsx", code: 'import {renderToString} from "react-dom/server";import {Card} from "./Card";export const html=renderToString(<Card text="server"/>)' },

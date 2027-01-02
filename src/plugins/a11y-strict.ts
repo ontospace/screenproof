@@ -9,9 +9,13 @@ import { type FocusNotObscuredSpec, type RtlMirrorPair, type VisualOrderItem } f
 import type { MotionAnimationSpec } from "../check/motion/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isCssFile, isTsxFile, makeDiag, readMatchingJson } from "./shared"
+import { hasAnyFile, isTsxFile, makeDiag, readMatchingJson } from "./shared"
 
 import { appliesToCss, appliesToCssGeometry, cssSourceAnalysis } from "./style-analysis"
+
+/** Extra Sass load paths, relative to the project root. */
+const sassLoadPaths = { type: "array" } as const
+const styleOptions = { type: "object", properties: { sassLoadPaths }, additionalProperties: false } as const
 
 const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
   id: "a11y/text-expansion",
@@ -24,7 +28,7 @@ const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
   needs: ["interval"],
   optionsSchema: {
     type: "object",
-    properties: { expansionFactor: { type: "number", min: 1.0, max: 2.5 } },
+    properties: { expansionFactor: { type: "number", min: 1.0, max: 2.5 }, sassLoadPaths },
     additionalProperties: false,
   },
   appliesTo: appliesToReflow,
@@ -40,6 +44,7 @@ const reflowRule = defineRule({
   proofLevel: "interval-proved",
   trustBoundary: "Computed box and scroll inequalities for a 320 CSS-pixel content viewport.",
   needs: ["interval"],
+  optionsSchema: styleOptions,
   appliesTo: appliesToReflow,
   ...sourceHandler(reflowAnalysis),
 })
@@ -55,10 +60,11 @@ const focusNotObscuredRule = defineRule({
   needs: ["interval"],
   analysis: cssSourceAnalysis,
   explicitModels: true,
+  optionsSchema: styleOptions,
   appliesTo: (p) => appliesToCssGeometry(p) || hasAnyFile(p, (f) => /focus-obscured\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<FocusNotObscuredSpec>(ctx, /focus-obscured\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<FocusNotObscuredSpec>(ctx, /focus-obscured\.json$/i, out)) {
       const { result: res, receipt } = ctx.check.focusObscured(data)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
@@ -82,16 +88,17 @@ const contrastRule = defineRule<{ readonly mode?: "wcag21" | "apca"; readonly mi
       minRatio: { type: "number", min: 1.0, max: 21.0 },
       minLc: { type: "number", min: 15, max: 108 },
       checkCvd: { type: "boolean" },
+      sassLoadPaths,
     },
     additionalProperties: false,
   },
   analysis: cssSourceAnalysis,
   explicitModels: true,
   appliesTo: (p) => appliesToCss(p) || hasAnyFile(p, (f) => /contrast\.json$/i.test(f)),
-  run: (ctx, options) => {
+  run: async (ctx, options) => {
     const out: RuleDiagnostic[] = []
     const includeApca = options.mode === "apca"
-    for (const { path, data } of readMatchingJson<{
+    for (const { path, data } of await readMatchingJson<{
       readonly pairs?: readonly { readonly id: string; readonly foreground: ColorInput; readonly background: ColorInput; readonly isLargeText?: boolean }[]
       readonly cvdPairs?: readonly CvdStatePair[]
     }>(ctx, /contrast\.json$/i, out)) {
@@ -127,11 +134,11 @@ const readingFlowRule = defineRule<{ readonly readingFlowSupported?: boolean }>(
   needs: ["interval", "model-checker"],
   analysis: visualOrderAnalysis,
   explicitModels: true,
-  optionsSchema: { type: "object", properties: { readingFlowSupported: { type: "boolean" } }, additionalProperties: false },
+  optionsSchema: { type: "object", properties: { readingFlowSupported: { type: "boolean" }, sassLoadPaths }, additionalProperties: false },
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /reading-flow\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly items: readonly VisualOrderItem[] }>(ctx, /reading-flow\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly items: readonly VisualOrderItem[] }>(ctx, /reading-flow\.json$/i, out)) {
       if (!Array.isArray(data.items)) continue
       const { result: res, receipt } = ctx.check.focusOrder(data.items)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: path + ":" + d.location, receipt })
@@ -165,9 +172,9 @@ const ariaLiveAntiStormRule = defineRule<AriaLivePolicy>({
   },
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /aria-live\.json$/i.test(f) || isTsxFile(f)),
-  run: (ctx, options) => {
+  run: async (ctx, options) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{
+    for (const { path, data } of await readMatchingJson<{
       readonly events?: readonly AriaLiveEvent[]
       readonly automaton?: AriaLiveAutomaton
       readonly regionId?: string
@@ -210,10 +217,11 @@ const motionFlashRule = defineRule({
   needs: ["interval"],
   analysis: cssSourceAnalysis,
   explicitModels: true,
-  appliesTo: (p) => hasAnyFile(p, (f) => /motion\.json$/i.test(f) || isCssFile(f)),
-  run: (ctx) => {
+  optionsSchema: styleOptions,
+  appliesTo: (p) => appliesToCss(p) || hasAnyFile(p, (f) => /motion\.json$/i.test(f)),
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<MotionAnimationSpec>(ctx, /motion\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<MotionAnimationSpec>(ctx, /motion\.json$/i, out)) {
       const { result: res, receipt } = ctx.check.motion(data)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
@@ -232,10 +240,11 @@ const rtlBidiRule = defineRule({
   needs: ["interval"],
   analysis: visualOrderAnalysis,
   explicitModels: true,
+  optionsSchema: styleOptions,
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /rtl\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly pairs: readonly RtlMirrorPair[]; readonly viewportWidth?: number }>(ctx, /rtl\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly pairs: readonly RtlMirrorPair[]; readonly viewportWidth?: number }>(ctx, /rtl\.json$/i, out)) {
       if (!Array.isArray(data.pairs)) continue
       const { result: res, receipt } = ctx.check.rtlMirror(data.pairs, data.viewportWidth ?? 1024)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })

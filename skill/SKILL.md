@@ -1,17 +1,17 @@
 ---
 name: screenproof
-description: Read-only agent guidance for @ontoapp/screenproof — formal verification for the rest of us across 12 frameworks (19 Dafny kernels: 1 core + 18 frameworks), backend servers and data layers, 5 deep suites, proofs, ESLint/Oxlint, bundler hooks, and optional live CDP browser oracle.
+description: Read-only agent guidance for @ontoapp/screenproof — formal verification for TypeScript, JavaScript, CSS, SCSS/Sass, and Tailwind across 13 frameworks (26 Dafny kernels: 1 core + 25 frameworks), backend servers and data layers, 5 deep suites, proofs, ESLint/Oxlint, bundler hooks, and optional live CDP browser oracle.
 ---
 
 # Screenproof
 
-Formal verification for the rest of us. Use `@ontoapp/screenproof` to formally verify any TypeScript codebase — frontend UIs, backend servers, data layers, libraries, and plain TypeScript — with explicit proof levels and trust boundaries.
+Formal verification for the rest of us. Use `@ontoapp/screenproof` to formally verify TypeScript, JavaScript (plain, JSDoc, CommonJS, `//@` contracts), CSS, SCSS/Sass, and Tailwind codebases — frontend UIs, backend servers, data layers, libraries, and stylesheets — with explicit proof levels and trust boundaries.
 This skill is read-only. Do not run commands that download browsers or guess localhost ports.
 
 ## Agent loop
 
 1. **Discover.** Run `screenproof doctor --agent` and `screenproof rules --agent`; inspect `screenproof.config.{json,jsonc,mjs,ts,mts,cts}` (or pass `--no-config`). Scaffold configs, agent rules, or CI workflows with `screenproof init`, `screenproof init --agents`, or `screenproof init --ci`.
-2. **Check everything in one pass.** Run `screenproof check [PATH] --agent` (or shorthand `screenproof [PATH] --agent`). It runs static checks, formal verifiers, auto-extract, all 12 framework plugins (19 Dafny kernels: 1 core + 18 frameworks), the 5 deep suites, UI machine/lens proving, regex-gated auto-fuzzing, and built-in plugins together. Use `--skip <step>` (`static|formal|extract|deep|smt|prove|fuzz|plugins|crawl`), `--no-deep`, `--no-smt`, `--no-prove`, `--no-fuzz`, `--no-extract`, `--no-plugins`, `--profile fast`, `--changed`, `--staged`, `--library`, `--watch`, `--rule <pattern>`, or `--quiet` while editing.
+2. **Check everything in one pass.** Run `screenproof check [PATH] --agent` (or shorthand `screenproof [PATH] --agent`). It runs static checks, formal verifiers, auto-extract, all 13 framework plugins (26 Dafny kernels: 1 core + 25 frameworks), the 5 deep suites, UI machine/lens proving, regex-gated auto-fuzzing, and built-in plugins (8 packs, including `css/*` stylesheet rules) together. Use `--skip <step>` (`static|formal|extract|deep|smt|prove|fuzz|plugins|crawl`), `--no-deep`, `--no-smt`, `--no-prove`, `--no-fuzz`, `--no-extract`, `--no-plugins`, `--profile fast`, `--changed`, `--staged`, `--library`, `--watch`, `--rule <pattern>`, or `--quiet` while editing.
 3. **Include live browser checks when needed.** Pass `--crawl <url> --engine auto` (or `screenproof --crawl <url>`) only against an explicit `http://` or `https://` URL. Pass `--strict-layout` when Blink parity is required. Use `confirmWitnessInBrowser` / `refineFindingsWithBrowser` to confirm static witnesses over CDP.
 4. **Fix and replay.** Read counterexamples, code frames, and `sp1_...` tokens. Preview safe edits with `--fix --dry-run` or inspect targeted diffs with `--fix --diff`. Verify a token with `screenproof replay <token>`. Keep changes minimal and re-run only the affected command.
 5. **Standalone step aliases.** Use `screenproof prove [PATH]`, `screenproof fuzz <file> --runs 1000 --seed 1337 --twice`, or `screenproof crawl <url>` only when isolating a single step.
@@ -37,7 +37,7 @@ Missing or invalid solver receipts are downgraded to `static-ir-proved` and reco
 
 ## Presets: `recommended` vs opt-in policy
 
-By default, runs without a config file use `presets.recommended`, which enables correctness rules plus high-signal security, jank, auth, and server policy rules across all 12 framework plugins. Team-budget policies live in `a11yStrict`, `securityStrict`, `compliance`, `agentic`, and `performance`.
+By default, runs without a config file use `presets.recommended`, which enables correctness rules plus high-signal security, jank, auth, and server policy rules across all 13 framework plugins. Team-budget policies live in `a11yStrict`, `securityStrict`, `compliance`, `agentic`, and `performance`.
 
 | Category      | Presets                                                                | Behavior                                                                                                                   |
 | ------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -99,7 +99,7 @@ If Chromium is required but missing, Screenproof reports `skipped-needs-chromium
 
 ## Reference docs
 
-Run `screenproof skill <topic>` for details across all 16 topics:
+Run `screenproof skill <topic>` for details across all 15 topics:
 
 - `react` — React 18/19 hooks, StrictMode, SSR snapshots, projection oracle
 - `expo` — Expo / React Native `AppState`, `44pt`/`48dp` geometry, `idb`/Maestro drivers
@@ -112,7 +112,6 @@ Run `screenproof skill <topic>` for details across all 16 topics:
 - `db` — Drizzle/SQL TOCTOU double-spend, leaked transactions, idempotency, distributed locks
 - `prisma` — Schema-aware Prisma `$transaction` escape, tenant `where` scope, `find`-then-`create`, sensitive fields
 - `effect` — Effect 3.x and 4.2 `effect/ui`, `TaggedEnum`, `TestHostBridge`
-- `exact` — Exact `0.x` `.contract` compilation and `unmodeled` diagnostics
 - `pillars` — Verification domains across `@ontoapp/screenproof/check`
 - `browser` — CDP oracle (`blood-browser` and Chromium), live probes, jank oracle, crawler rollback, HTML reports
 - `prove` — Compiling TypeScript source to Dafny proofs, plus vacuity checks

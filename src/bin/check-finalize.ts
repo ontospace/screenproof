@@ -57,14 +57,14 @@ const originOptions = (config: ScreenproofConfig) => {
   return allowedOrigins === undefined ? {} : { allowedOrigins }
 }
 
-const writeAutofixOutput = (input: FinalizeCheckInput, findings: readonly ReceiptFinding[]): number | undefined => {
+const writeAutofixOutput = async (input: FinalizeCheckInput, findings: readonly ReceiptFinding[]): Promise<number | undefined> => {
   const { cli, rootDir, sources } = input
   if (!cli.fix) return undefined
   if (input.didTimeout || input.capHit || input.callerAborted) {
     process.stderr.write("Auto-fix skipped because analysis was interrupted.\n")
     return 0
   }
-  const fixRes = applyAutofixes(
+  const fixRes = await applyAutofixes(
     findings.filter((f) => f.severity !== "inconclusive"),
     { baseDir: rootDir, dryRun: cli.dryRun, ...(sources === undefined ? {} : { sources }), ...originOptions(input.effectiveConfig) }
   )
@@ -145,7 +145,7 @@ const applyFilters = (input: FinalizeCheckInput, mode: "app" | "library", trust:
   return findings
 }
 
-const KNOWN_FRAMEWORK_PREFIXES: readonly string[] = ["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "exact", "node", "web"]
+const KNOWN_FRAMEWORK_PREFIXES: readonly string[] = ["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "node", "web"]
 
 const collectActiveFrameworks = (base: readonly string[], findings: readonly ReceiptFinding[]): readonly string[] => {
   const seen = new Set<string>(base)
@@ -157,11 +157,13 @@ const collectActiveFrameworks = (base: readonly string[], findings: readonly Rec
   return [...seen].sort((a, b) => a.localeCompare(b))
 }
 
-const computeFixableKeys = (findings: readonly ReceiptFinding[], baseDir: string, suppressFixHint: boolean, config: ScreenproofConfig): ReadonlySet<string> => {
+const computeFixableKeys = async (findings: readonly ReceiptFinding[], baseDir: string, suppressFixHint: boolean, config: ScreenproofConfig): Promise<ReadonlySet<string>> => {
   if (suppressFixHint) return new Set()
-  return applyAutofixes(
-    findings.filter((f) => f.severity !== "inconclusive"),
-    { baseDir, dryRun: true, ...originOptions(config) }
+  return (
+    await applyAutofixes(
+      findings.filter((f) => f.severity !== "inconclusive"),
+      { baseDir, dryRun: true, ...originOptions(config) }
+    )
   ).fixableKeys
 }
 
@@ -221,11 +223,11 @@ const filterProvedByRules = (proved: readonly ReceiptClaim[], patterns: readonly
 export const RESCAN_AFTER_FIX = -1
 
 /** Finalize filters, metadata, autofix output, receipt emission, and exit code for `screenproof check`. */
-export const finalizeCheckRun = (input: FinalizeCheckInput): number => {
+export const finalizeCheckRun = async (input: FinalizeCheckInput): Promise<number> => {
   const mode = resolveProjectMode(input.cli, input.effectiveConfig, input.features)
   const trustBoundary: TrustBoundaryItem[] = [...input.trustBoundary, ...warningTrustItems(input.discoveredWarnings)]
   const filteredFindings = applyFilters(input, mode, trustBoundary)
-  const appliedFixCount = writeAutofixOutput(input, filteredFindings)
+  const appliedFixCount = await writeAutofixOutput(input, filteredFindings)
   if (appliedFixCount !== undefined && !input.cli.dryRun) {
     if (appliedFixCount > 0) return RESCAN_AFTER_FIX
     if (input.cli.updateBaseline !== undefined)
@@ -283,11 +285,11 @@ export const finalizeCheckRun = (input: FinalizeCheckInput): number => {
   }
   const format: OutputFormat = input.cli.json ? "json" : (input.cli.format ?? "pretty")
   const needFixKeys = input.cli.agent || format === "pretty"
-  const fixableKeys = needFixKeys ? computeFixableKeys(findings, agentScoped.baseDir, suppressFixHint, input.effectiveConfig) : undefined
+  const fixableKeys = needFixKeys ? await computeFixableKeys(findings, agentScoped.baseDir, suppressFixHint, input.effectiveConfig) : undefined
   writeReceiptFile(input.cli.receipt, receipt)
   if (input.cli.agent) {
     process.stdout.write(
-      formatAgentReceiptOutput(receipt, exitCode, {
+      await formatAgentReceiptOutput(receipt, exitCode, {
         cli: input.cli,
         baseDir: agentScoped.baseDir,
         mode,
@@ -299,7 +301,7 @@ export const finalizeCheckRun = (input: FinalizeCheckInput): number => {
     return exitCode
   }
   process.stdout.write(
-    formatReceiptOutput(receipt, {
+    await formatReceiptOutput(receipt, {
       format,
       quiet: input.cli.quiet,
       verbose: input.cli.verbose,

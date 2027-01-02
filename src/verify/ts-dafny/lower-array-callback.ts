@@ -8,7 +8,7 @@ import { PRIM_INT, resolveTypeAlias } from "./lower-types"
 import { evaluateSourceOnce } from "./source-evaluation"
 import type { IrExpr, IrType } from "./types"
 
-type Lower = (e: TsExpression, ctx: ExprLowerCtx) => IrExpr
+type Lower = (e: TsExpression, ctx: ExprLowerCtx) => Promise<IrExpr>
 
 export const indexedOrBlock = (cb: TsExpression | undefined, { ts }: ExprLowerCtx): boolean =>
   !!cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && (cb.parameters.length !== 1 || ts.isBlock(cb.body) || !!cb.asteriskToken || !!cb.modifiers?.length)
@@ -20,9 +20,9 @@ const pure = (expr: IrExpr): boolean => {
   return isSafeFilterBody(expr)
 }
 
-const callbackBody = (node: import("typescript").ConciseBody, ctx: ExprLowerCtx, lower: Lower): IrExpr | undefined => {
+const callbackBody = async (node: import("../../lang/ts").ConciseBody, ctx: ExprLowerCtx, lower: Lower): Promise<IrExpr | undefined> => {
   const { ts, freshTemp } = ctx
-  if (!ts.isBlock(node)) return lower(node, ctx)
+  if (!ts.isBlock(node)) return await lower(node, ctx)
   const last = node.statements.at(-1)
   if (!freshTemp || !last || !ts.isReturnStatement(last) || !last.expression) return
   const lexicals = new Map(ctx.localNameMap)
@@ -43,20 +43,20 @@ const callbackBody = (node: import("typescript").ConciseBody, ctx: ExprLowerCtx,
   const deferred = (e: IrExpr): boolean => (e.kind === "var" && unbound.has(e.name)) || childrenOf(e).some(deferred)
   const values: { name: string; value: IrExpr; bindingType: IrType }[] = []
   for (const { name, initializer } of bindings) {
-    const value = lower(initializer, { ...scope, expectedType: undefined })
+    const value = await lower(initializer, { ...scope, expectedType: undefined })
     const bindingType = inferExprType(value, scope)
     if (bindingType.kind === "unknown" || deferred(value)) return
     unbound.delete(name)
     values.push({ name, value, bindingType })
     scope = callbackContext(scope, name, bindingType)
   }
-  return values.reduceRight<IrExpr>((body, binding) => ({ kind: "let", ...binding, body }), lower(last.expression, scope))
+  return values.reduceRight<IrExpr>((body, binding) => ({ kind: "let", ...binding, body }), await lower(last.expression, scope))
 }
 
 /** Supply map's element and numeric index at the same occupied source slot.
  * Each mapped result has independent storage. The ordinary callback lowering
  * guards the entire body by slot presence, including its local declarations. */
-export const lowerMappedCallback = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lower: Lower): IrExpr | undefined => {
+export const lowerMappedCallback = async (node: import("../../lang/ts").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lower: Lower): Promise<IrExpr | undefined> => {
   const { ts, freshTemp } = ctx
   const cb = node.arguments[0]
   if (!freshTemp || node.arguments.length !== 1 || !cb || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return
@@ -75,15 +75,15 @@ export const lowerMappedCallback = (node: import("typescript").CallExpression, t
   const output = expected?.kind === "seq" ? expected.elem : undefined
   const child = callbackContext({ ...ctx, localNameMap: lexical, expectedType: output }, element, input.kind === "option" && input.holeOnly ? input.inner : input)
   const scope = callbackContext(child, key, PRIM_INT)
-  const body = callbackBody(cb.body, scope, lower)
+  const body = await callbackBody(cb.body, scope, lower)
   if (!body || !pure(body)) return
   const index: IrExpr = { kind: "var", name: key }
   let supported = true
-  const result = evaluateSourceOnce(
+  const result = await evaluateSourceOnce(
     target,
     ctx,
     "spMapSource",
-    (source) => {
+    async (source) => {
       const guard: IrExpr = {
         kind: "binop",
         op: "&&",

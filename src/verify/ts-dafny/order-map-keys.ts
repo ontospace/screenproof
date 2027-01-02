@@ -12,9 +12,9 @@ export const collectionKey = (t: IrType, v: Term, ctx: NumericContext): IrExpr =
 }
 
 type Bin = Extract<IrExpr, { kind: "binop" }>
-export const collectionOperation = (e: Bin, l: Term, ctx: NumericContext): Term | undefined => {
+export const collectionOperation = async (e: Bin, l: Term, ctx: NumericContext): Promise<Term | undefined> => {
   if (e.op === "in" || e.op === "!in") {
-    const r = ctx.value(e.right)
+    const r = await ctx.value(e.right)
     const target = ctx.base(r.type)
     const key = target?.kind === "map" ? target.key : target?.kind === "set" ? target.elem : undefined
     if (key) return term({ ...e, left: collectionKey(key, l, ctx), right: r.expr }, "other", PRIM_BOOL)
@@ -23,7 +23,7 @@ export const collectionOperation = (e: Bin, l: Term, ctx: NumericContext): Term 
     const t = ctx.base(l.type)
     if (t?.kind === "set" || t?.kind === "map") {
       const domain: IrType = t.kind === "map" && e.op === "-" ? { kind: "set", elem: t.key } : t
-      return term({ ...e, left: l.expr, right: ctx.value(e.right, domain).expr }, "other", l.type)
+      return term({ ...e, left: l.expr, right: (await ctx.value(e.right, domain)).expr }, "other", l.type)
     }
   }
   return undefined

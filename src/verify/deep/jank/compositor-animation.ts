@@ -1,3 +1,4 @@
+import { readSmtInteger } from "../../smt-output"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -5,9 +6,9 @@ import { runZ3Smt2 } from "../../smt"
 import { cancelableScroll, nodeLine, siteId, type UiRun } from "./browser-schedule"
 import { isLayerHint, lowerCss, type AnimationTarget, type LayerTarget } from "./compositor-css"
 import { classifyCompositorProperty, type CompositorFinding } from "./compositor-animation-model"
-import { LAYOUT_ITEM_BOUND } from "./execution"
 import { describeFacts, isReference, isScalar, type Effect, type Heap, type Value } from "./execution-values"
 import { browserProgram, runBrowserProgram, type BrowserProgram } from "./source-model"
+import { LAYOUT_ITEM_BOUND } from "./execution-context"
 
 export { classifyCompositorProperty, type CompositorFinding, type CompositorFindingCode, type CompositorTier } from "./compositor-animation-model"
 
@@ -244,6 +245,7 @@ export const analyzeCompositorAnimations = async (
     if (validCount) {
       const model = lowerCss(source, maxItems)
       model.animations.forEach((target) => addTarget({ ...target, level: "static-ir-proved" }))
+      for (const { line, property, origin } of model.discrete) checked.add(`${line}:${property}:${origin}`)
       model.layers.forEach(addLayer)
       model.incomplete.forEach((message) => incomplete.add(message))
     }
@@ -251,10 +253,10 @@ export const analyzeCompositorAnimations = async (
     const ts = await loadTypeScript()
     if (!ts) incomplete.add("TypeScript is unavailable.")
     else {
-      const model = shared ?? browserProgram(ts, [{ path: fileName, code: opts.sourceFile?.text ?? source }])
+      const model = shared ?? (await browserProgram(ts, [{ path: fileName, code: opts.sourceFile?.text ?? source }]))
       const counts = layerItemCounts(maxItems)
       for (const count of model.hasCandidates ? counts : []) {
-        const schedule = runBrowserProgram(model, count, opts.signal)
+        const schedule = await runBrowserProgram(model, count, opts.signal)
         schedule.issues.forEach((message) => incomplete.add(message))
         for (const run of schedule.runs) {
           const unresolvedGuard = run.state.issues.filter((reason) => reason.startsWith("Guard depends on an opaque value"))
@@ -327,13 +329,13 @@ export const analyzeCompositorAnimations = async (
         if (result.status !== "unsat") incomplete.add(`Layer budget at line ${target.line}: ${result.reason ?? result.status}.`)
         continue
       }
-      const count = /\(define-fun\s+layers\s+\(\)\s+Int\s+(\d+)\)/.exec(result.model ?? "")?.[1]
-      if (count === undefined || BigInt(count) > BigInt(target.maxLayers) || BigInt(count) * bytesPerLayer <= BigInt(budgetBytes)) {
+      const count = readSmtInteger(result.model, "layers")
+      if (count === undefined || count > BigInt(target.maxLayers) || count * bytesPerLayer <= BigInt(budgetBytes)) {
         incomplete.add(`Layer counterexample at line ${target.line} could not be replayed.`)
         continue
       }
       smtQuery = query
-      const bytes = BigInt(count) * bytesPerLayer
+      const bytes = count * bytesPerLayer
       const witness = `${target.origin}: ${count} simultaneous ${width}×${height} RGBA layers require ${bytes} bytes (budget ${budgetBytes} bytes).`
       record({
         code: "gpu-layer-explosion",

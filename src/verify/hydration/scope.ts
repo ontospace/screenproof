@@ -1,4 +1,6 @@
-import type { Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile, Symbol, VariableDeclaration } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import type { Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile, Symbol, VariableDeclaration } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import type { Execution } from "./execute"
 import {
@@ -56,17 +58,17 @@ export const ownerFrame = (ctx: RenderContext, frame: Frame, declaration: Node):
   return undefined
 }
 
-export const bindingKey = (ctx: RenderContext, frame: Frame, identifier: Identifier): string | undefined => {
-  const symbol = ctx.program.symbolOf(identifier)
+export const bindingKey = async (ctx: RenderContext, frame: Frame, identifier: Identifier): Promise<string | undefined> => {
+  const symbol = await ctx.program.symbolOf(identifier)
   const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
   const owner = declaration && ownerFrame(ctx, frame, declaration)
-  const id = ctx.program.symbolId(identifier)
+  const id = await ctx.program.symbolId(identifier)
   return owner && id ? `${owner.id}:${id}` : undefined
 }
 
-const imported = (ctx: Pick<RenderContext, "program">, ident: Identifier): { readonly from: string; readonly name: string } | undefined => {
+const imported = async (ctx: Pick<RenderContext, "program">, ident: Identifier): Promise<{ readonly from: string; readonly name: string } | undefined> => {
   const { ts, checker } = ctx.program
-  const declaration = checker.getSymbolAtLocation(ident)?.declarations?.[0]
+  const declaration = (await checker.getSymbolAtLocation(ident))?.declarations?.[0]
   if (!declaration) return undefined
   const specifier = ts.isImportSpecifier(declaration)
     ? declaration.parent.parent.parent.moduleSpecifier
@@ -78,23 +80,23 @@ const imported = (ctx: Pick<RenderContext, "program">, ident: Identifier): { rea
   return { from: specifier.text, name }
 }
 
-export const reactImportName = (ctx: Pick<RenderContext, "program">, ident: Identifier): string | undefined => {
-  const binding = imported(ctx, ident)
+export const reactImportName = async (ctx: Pick<RenderContext, "program">, ident: Identifier): Promise<string | undefined> => {
+  const binding = await imported(ctx, ident)
   if (binding?.from === "react") return binding.name === "default" ? "*" : binding.name
   if (binding?.from === "react/jsx-runtime" || binding?.from === "react/jsx-dev-runtime") return binding.name
-  if (ident.text === "React" && !ctx.program.symbolOf(ident)) return "*"
+  if (ident.text === "React" && !(await ctx.program.symbolOf(ident))) return "*"
   return undefined
 }
 
 const isAmbient = (symbol: Symbol | undefined): boolean =>
   !symbol || (symbol.declarations?.every((decl) => decl.getSourceFile().fileName === "/__sp_dataflow_lib/lib.sp-dataflow.d.ts") ?? false)
 
-const moduleFile = (ex: Execution, specifier: Node): SourceFile | undefined => {
+const moduleFile = async (ex: Execution, specifier: Node): Promise<SourceFile | undefined> => {
   const { checker, ts } = ex.ctx.program
-  return checker.getSymbolAtLocation(specifier)?.declarations?.find(ts.isSourceFile)
+  return (await checker.getSymbolAtLocation(specifier))?.declarations?.find(ts.isSourceFile)
 }
 
-export const initializeModule = (ex: Execution, state: RenderState, file: SourceFile, before?: Node): Branch<Value>[] => {
+export const initializeModule = async (ex: Execution, state: RenderState, file: SourceFile, before?: Node): Promise<Branch<Value>[]> => {
   const { ts } = ex.ctx.program
   const visited = `module-status:${file.fileName}`
   if (state.slots.has(visited)) return [branch(state, UNDEFINED)]
@@ -105,14 +107,10 @@ export const initializeModule = (ex: Execution, state: RenderState, file: Source
     if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue
     const specifier = statement.moduleSpecifier
     if (!specifier || !ts.isStringLiteral(specifier)) continue
-    if (ts.isImportDeclaration(statement) ? statement.importClause?.isTypeOnly : statement.isTypeOnly) continue
-    const linked = moduleFile(ex, specifier)
+    if (ts.isImportDeclaration(statement) ? isTypeOnlyImport(statement.importClause) : statement.isTypeOnly) continue
+    const linked = await moduleFile(ex, specifier)
     if (linked) {
-      paths = cap(
-        ex.ctx,
-        statement,
-        paths.flatMap((entry) => (isError(entry.value) ? [entry] : initializeModule(ex, entry.state, linked)))
-      )
+      paths = cap(ex.ctx, statement, await flatMapAsync(paths, async (entry) => (isError(entry.value) ? [entry] : await initializeModule(ex, entry.state, linked))))
     } else if (ts.isImportDeclaration(statement) && !statement.importClause && !/\.(?:css|scss|sass|less)$/.test(specifier.text)) {
       paths = paths.map((entry) => branch(attachIssue(entry.state, sourceSite(statement), "A side-effect import could not be resolved."), entry.value))
     }
@@ -125,10 +123,10 @@ export const initializeModule = (ex: Execution, state: RenderState, file: Source
   return cap(
     ex.ctx,
     file,
-    paths.flatMap((entry) => {
+    await flatMapAsync(paths, async (entry) => {
       const finish = (next: RenderState, value: Value) => branch({ ...next, frame: state.frame, initializingModule: state.initializingModule }, value)
       if (isError(entry.value)) return [finish(entry.state, entry.value)]
-      return executeStatements(ex, entry.state, executable).map((outcome) => {
+      return (await executeStatements(ex, entry.state, executable)).map((outcome) => {
         const { value } = outcome
         if (value.kind === "throw") return finish(outcome.state, value.value)
         if (value.kind === "return") {
@@ -151,7 +149,7 @@ export const allocateFunction = (ex: Execution, state: RenderState, declaration:
   return branch(identity.state, { tag: "function", declaration, closure, ref: identity.value })
 }
 
-export const readModuleBinding = (ex: Execution, state: RenderState, declaration: VariableDeclaration): Branch<Value>[] => {
+export const readModuleBinding = async (ex: Execution, state: RenderState, declaration: VariableDeclaration): Promise<Branch<Value>[]> => {
   const { ts } = ex.ctx.program
   if (
     !ts.isIdentifier(declaration.name) ||
@@ -164,12 +162,12 @@ export const readModuleBinding = (ex: Execution, state: RenderState, declaration
   }
   const file = declaration.getSourceFile()
   const frame = globalFrame(file.fileName)
-  const id = bindingKey(ex.ctx, frame, declaration.name)
+  const id = await bindingKey(ex.ctx, frame, declaration.name)
   if (!id) return [branch(state, opaque(declaration, "Cannot resolve the module binding."))]
   const known = state.slots.get(id)
   if (known) return [branch(state, known)]
   if (state.initializingModule) return [branch(state, { tag: "error", site: sourceSite(declaration), message: "A module binding was read before initialization." })]
-  return initializeModule(ex, state, file).map((entry) =>
+  return (await initializeModule(ex, state, file)).map((entry) =>
     isError(entry.value) ? entry : branch(entry.state, entry.state.slots.get(id) ?? opaque(declaration, "The module binding did not initialize."))
   )
 }
@@ -182,15 +180,15 @@ const browserGlobal = (ex: Execution, state: RenderState, name: string, at: Node
   return branch(next, { tag: "error", site, message: `${name} is absent in the modeled server environment.` })
 }
 
-export const readIdentifier = (ex: Execution, state: RenderState, ident: Identifier, forTypeof = false): Branch<Value>[] => {
+export const readIdentifier = async (ex: Execution, state: RenderState, ident: Identifier, forTypeof = false): Promise<Branch<Value>[]> => {
   const { ctx } = ex
   const { ts, checker, symbolOf } = ctx.program
-  const symbol = symbolOf(ident)
-  const sourceImport = imported(ctx, ident)
-  const react = reactImportName(ctx, ident)
+  const symbol = await symbolOf(ident)
+  const sourceImport = await imported(ctx, ident)
+  const react = await reactImportName(ctx, ident)
   if (react) return [branch(state, { tag: "builtin", name: react === "*" ? "react" : `react.${react}` })]
   const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
-  const id = bindingKey(ctx, state.frame, ident)
+  const id = await bindingKey(ctx, state.frame, ident)
   if (declaration && sourceImport?.name === "*" && ts.isSourceFile(declaration)) {
     return [branch(state, { tag: "builtin", name: `module:${declaration.fileName}` })]
   }
@@ -203,10 +201,10 @@ export const readIdentifier = (ex: Execution, state: RenderState, ident: Identif
         return [branch({ ...fn.state, frame: state.frame }, fn.value)]
       }
     }
-    if (ts.isVariableDeclaration(declaration) && ts.isSourceFile(declaration.parent.parent.parent)) return readModuleBinding(ex, state, declaration)
+    if (ts.isVariableDeclaration(declaration) && ts.isSourceFile(declaration.parent.parent.parent)) return await readModuleBinding(ex, state, declaration)
     if (ts.isNamespaceImport(declaration)) {
-      const resolved = checker.getSymbolAtLocation(ident)
-      const target = resolved && checker.getAliasedSymbol(resolved).declarations?.find(ts.isSourceFile)
+      const resolved = await checker.getSymbolAtLocation(ident)
+      const target = resolved && (await checker.getAliasedSymbol(resolved)).declarations?.find(ts.isSourceFile)
       if (target) return [branch(state, { tag: "builtin", name: `module:${target.fileName}` })]
     }
     if (!sourceImport && !ts.isFunctionDeclaration(declaration)) return [branch(state, opaque(ident, `Binding ${ident.text} has no modeled runtime value.`))]
@@ -223,22 +221,22 @@ export const readIdentifier = (ex: Execution, state: RenderState, ident: Identif
   return [branch(state, { tag: "builtin", name: `external:${sourceImport ? `${sourceImport.from}:${sourceImport.name}` : ident.text}` })]
 }
 
-export const readTypeofTarget = (ex: Execution, state: RenderState, expression: Expression): Branch<Value>[] => {
+export const readTypeofTarget = async (ex: Execution, state: RenderState, expression: Expression): Promise<Branch<Value>[]> => {
   const target = unwrapExpr(ex.ctx.program.ts, expression)
-  return ex.ctx.program.ts.isIdentifier(target) ? readIdentifier(ex, state, target, true) : ex.evaluate(state, target)
+  return ex.ctx.program.ts.isIdentifier(target) ? await readIdentifier(ex, state, target, true) : await ex.evaluate(state, target)
 }
 
 export const browserProperty = (ex: Execution, state: RenderState, name: string, at: Node): Branch<Value> | undefined =>
   BROWSER_GLOBALS.has(name) ? browserGlobal(ex, state, name, at, true) : undefined
 
-export const moduleMember = (ex: Execution, state: RenderState, receiver: string, key: string, at: Node): Branch<Value>[] => {
+export const moduleMember = async (ex: Execution, state: RenderState, receiver: string, key: string, at: Node): Promise<Branch<Value>[]> => {
   const { ts, checker, program } = ex.ctx.program
   const file = program.getSourceFile(receiver.slice("module:".length))
-  const module = file && checker.getSymbolAtLocation(file)
-  const exported = module && checker.getExportsOfModule(module).find((symbol) => symbol.name === key)
-  const symbol = exported && exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
+  const module = file && (await checker.getSymbolAtLocation(file))
+  const exported = module && (await checker.getExportsOfModule(module)).find((symbol) => symbol.name === key)
+  const symbol = exported && exported.flags & ts.SymbolFlags.Alias ? await checker.getAliasedSymbol(exported) : exported
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
-  if (decl && ts.isVariableDeclaration(decl)) return readModuleBinding(ex, state, decl)
+  if (decl && ts.isVariableDeclaration(decl)) return await readModuleBinding(ex, state, decl)
   if (decl && functionNode(ex.ctx, decl)) {
     const fn = allocateFunction(ex, { ...state, frame: globalFrame(decl.getSourceFile().fileName) }, decl)
     return [branch({ ...fn.state, frame: state.frame }, fn.value)]

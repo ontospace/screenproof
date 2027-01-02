@@ -4,6 +4,9 @@ import { analyzeMotionFlash } from "../check/motion/flash"
 import { lowerCssBundle, lowerCssDocumentFocus } from "../extract/css"
 import { checkCssFocusClearance, cssFocusLocation } from "../extract/css/focus"
 import { caseId, type CssRuleKind } from "../extract/css/model"
+import { isStyledComponent, isStylePath } from "../extract/css/paths"
+import { readProjectStyles, sassLoadPaths } from "../extract/css/project-styles"
+import { parseStylesheets } from "../extract/css/syntax"
 import { emptyAnalysis, type Analysis, type AnalysisReport } from "../kernel/analysis"
 import type { RuleDiagnostic } from "../kernel/types"
 import type { ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
@@ -13,9 +16,10 @@ export const cssRuleIds = {
   motion: "a11y/motion-flash",
   focus: "a11y/focus-not-obscured",
 } as const
+type ColorScheme = "light" | "dark"
 type CssRuleId = (typeof cssRuleIds)[CssRuleKind]
 
-const isCss = (file: string): boolean => /\.css$/i.test(file)
+const isCss = (file: string): boolean => isStylePath(file) || isStyledComponent(file)
 const isHtml = (file: string): boolean => /\.html?$/i.test(file)
 export const appliesToCss = (project: { readonly files: readonly string[] }): boolean => project.files.some(isCss)
 export const appliesToCssGeometry = (project: { readonly files: readonly string[] }): boolean => project.files.some((file) => isCss(file) || isHtml(file))
@@ -31,21 +35,26 @@ const fromDiagnostic = (code: CssRuleId, diagnostic: RuleDiagnostic, counterexam
 
 const cssAnalysis: Analysis = {
   phase: "extract",
-  run: (options): Promise<AnalysisReport> => {
+  run: async (options): Promise<AnalysisReport> => {
     const kinds = new Set((Object.keys(cssRuleIds) as CssRuleKind[]).filter((kind) => options.enabledRuleIds.has(cssRuleIds[kind])))
     if (kinds.size === 0 || !(appliesToCss(options.project) || (kinds.has("focus") && appliesToCssGeometry(options.project)))) return Promise.resolve(emptyAnalysis())
     const paths = [...new Set([...(options.allProjectPaths ?? []), ...options.project.files])]
-    const files = paths.filter(isCss)
     const findings: ReceiptFinding[] = []
     const proved: ReceiptClaim[] = []
     const trustBoundary: TrustBoundaryItem[] = []
     const coveredRuleIds = new Set([...kinds].map((kind) => cssRuleIds[kind]))
-    const present = files.flatMap((filePath) => {
-      const source = options.project.readFile(filePath)
-      if (source !== undefined) return [{ filePath, source }]
-      for (const code of coveredRuleIds) findings.push({ code, location: filePath, severity: "inconclusive", level: "unverified", message: "CSS source is unavailable." })
-      return []
+    const styles = await readProjectStyles(options.project, paths, {
+      components: true,
+      sassLoadPaths: sassLoadPaths(options.options, coveredRuleIds),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
+    trustBoundary.push(...styles.trustBoundary)
+    const unread = (location: string, message: string): void => {
+      for (const code of coveredRuleIds) findings.push({ code, location, severity: "inconclusive", level: "unverified", message })
+    }
+    for (const path of styles.unavailable) unread(path, "CSS source is unavailable.")
+    for (const path of styles.unusedPartials) unread(path, "No stylesheet entry loads this Sass partial, so its rules were not checked.")
+    const present = [...styles.files, ...styles.components.filter(({ scoped }) => !scoped).flatMap(({ sheets }) => sheets)]
     if (options.capHit !== undefined)
       for (const code of coveredRuleIds)
         findings.push({
@@ -55,24 +64,45 @@ const cssAnalysis: Analysis = {
           level: "unverified",
           message: `Project snapshot was truncated by ${options.capHit}.`,
         })
-    const report = lowerCssBundle(present, {
+    const bundleOptions = {
       rules: kinds,
       knownFileOrder: false,
       ...(options.maxStates === undefined ? {} : { maxStates: options.maxStates }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
-    })
+    }
+    const shared = lowerCssBundle(present, bundleOptions)
+    const report = { contrast: [...shared.contrast], motion: [...shared.motion], focus: [...shared.focus], incomplete: [...shared.incomplete] }
+    for (const { file, sheets, scoped } of styles.components) {
+      if (!scoped) continue
+      // Scoped rules see the shared stylesheets, but never the scoped rules of another component.
+      const own = new Set([file, ...parseStylesheets(sheets, present).rules.map((rule) => rule.file)])
+      const local = lowerCssBundle([...present, ...sheets], bundleOptions)
+      report.contrast.push(...local.contrast.filter(({ site }) => own.has(site.file)))
+      report.motion.push(...local.motion.filter(({ site }) => own.has(site.file)))
+      report.focus.push(...local.focus.filter(({ site }) => own.has(site.file)))
+      report.incomplete.push(...local.incomplete.filter((issue) => own.has(issue.file)))
+    }
     const checked = new Map<CssRuleId, number>()
     const executed = (code: CssRuleId, count = 1): void => {
       checked.set(code, (checked.get(code) ?? 0) + count)
     }
-    for (const { rule, file, line, selector, environment, message } of report.incomplete)
-      findings.push({
-        code: cssRuleIds[rule],
-        location: `${file}:${line}${selector === undefined ? "" : ` (${selector})`}`,
-        severity: "inconclusive",
-        level: "unverified",
-        message: environment === undefined ? message : `${message} [${environment}]`,
-      })
+    // One scheme can pass while the other fails, so each contrast finding keeps the scheme of its case.
+    const schemeOf = new Map<ReceiptFinding, ColorScheme>()
+    const addContrast = (finding: ReceiptFinding, scheme: ColorScheme | undefined): void => {
+      findings.push(finding)
+      if (scheme !== undefined) schemeOf.set(finding, scheme)
+    }
+    for (const { rule, file, line, selector, environment, colorScheme, message } of report.incomplete)
+      addContrast(
+        {
+          code: cssRuleIds[rule],
+          location: `${file}:${line}${selector === undefined ? "" : ` (${selector})`}`,
+          severity: "inconclusive",
+          level: "unverified",
+          message: environment === undefined ? message : `${message} [${environment}]`,
+        },
+        rule === "contrast" ? colorScheme : undefined
+      )
 
     const configured = (options.options?.get(cssRuleIds.contrast) ?? {}) as { readonly minRatio?: number; readonly mode?: "wcag21" | "apca"; readonly minLc?: number }
     for (const contrast of report.contrast) {
@@ -86,24 +116,28 @@ const cssAnalysis: Analysis = {
       executed(cssRuleIds.contrast)
       const { ratio } = result
       if (textSize === "unknown" && configured.minRatio === undefined && ratio.hi >= 3 && ratio.lo < 4.5) {
-        findings.push({
-          code: cssRuleIds.contrast,
-          location: input.id,
-          severity: "inconclusive",
-          level: "unverified",
-          message: "The contrast depends on the computed text size and weight. The large-text threshold cannot be selected from the CSS evidence.",
-          meta: { ratio, environment: site.environment, selectorMatch: site.match },
-        })
+        addContrast(
+          {
+            code: cssRuleIds.contrast,
+            location: input.id,
+            severity: "inconclusive",
+            level: "unverified",
+            message: "The contrast depends on the computed text size and weight. The large-text threshold cannot be selected from the CSS evidence.",
+            meta: { ratio, environment: site.environment, selectorMatch: site.match },
+          },
+          site.colorScheme
+        )
       } else
         for (const diagnostic of result.diagnostics) {
-          findings.push(
+          addContrast(
             fromDiagnostic(
               cssRuleIds.contrast,
               diagnostic,
               diagnostic.severity === "error"
                 ? JSON.stringify({ foreground: input.foreground, background: input.background, ratio, environment: site.environment, selectorMatch: site.match })
                 : undefined
-            )
+            ),
+            site.colorScheme
           )
         }
     }
@@ -207,12 +241,22 @@ const cssAnalysis: Analysis = {
       if (count === 0 || findings.some((finding) => finding.code === code)) return
       proved.push({ ruleId: code, subject: code, property, level, detail: `${count} evaluated CSS cases. ${detail}` })
     }
-    addClaim(
-      cssRuleIds.contrast,
-      "Contrast of computed CSS text paint over its modeled backdrop",
-      "Outward-rounded sRGB contrast intervals over the author cascade, screen media and selector states.",
-      "interval-proved"
-    )
+    const contrastProperty = "Contrast of computed CSS text paint over its modeled backdrop"
+    const contrastDetail = "Outward-rounded sRGB contrast intervals over the author cascade, screen media and selector states."
+    const schemes = [...new Set(report.contrast.flatMap(({ site }) => site.colorScheme ?? []))]
+    if (new Set([...schemes, ...schemeOf.values()]).size < 2) addClaim(cssRuleIds.contrast, contrastProperty, contrastDetail, "interval-proved")
+    else
+      for (const scheme of schemes) {
+        const count = report.contrast.filter(({ site }) => site.colorScheme === scheme).length
+        if (findings.some((finding) => finding.code === cssRuleIds.contrast && (schemeOf.get(finding) ?? scheme) === scheme)) continue
+        proved.push({
+          ruleId: cssRuleIds.contrast,
+          subject: `${cssRuleIds.contrast} (${scheme} color scheme)`,
+          property: contrastProperty,
+          level: "interval-proved",
+          detail: `${count} evaluated CSS cases with prefers-color-scheme: ${scheme}. ${contrastDetail}`,
+        })
+      }
     addClaim(
       cssRuleIds.motion,
       "CSS animation flash windows and reduced-motion cascade",
@@ -235,16 +279,23 @@ const cssAnalysis: Analysis = {
             ? "CSS edge clearance describes root scroll alignment. Actual focused target boxes, paint order, containing blocks, and scrollbar geometry depend on the rendered document."
             : kind === "motion"
               ? "CSS cases model individual author animation trajectories for matched elements. Screen area, dynamic script, and composited page rendering require runtime evidence."
-              : "CSS cases assume the supplied author stylesheets are loaded. Actual text, inline styles, user styles, and surrounding paint depend on the rendered document.",
+              : "CSS cases assume the supplied author stylesheets are loaded, and an initial font size of 16px for media lengths in em and rem. Actual text, inline styles, user styles, and surrounding paint depend on the rendered document.",
         mitigation: "Supply a rendered document or an explicit portable model for the remaining behavior.",
       })
     }
-    const deduped = new Map<string, ReceiptFinding>()
+    const deduped = new Map<string, { readonly finding: ReceiptFinding; readonly schemes: Set<ColorScheme> }>()
     for (const finding of findings) {
       const key = JSON.stringify([finding.code, finding.location, finding.severity, finding.message.replace(/ \[(?:[^\]]+)\]$/, "")])
-      if (!deduped.has(key)) deduped.set(key, finding)
+      const entry = deduped.get(key) ?? { finding, schemes: new Set<ColorScheme>() }
+      deduped.set(key, entry)
+      const scheme = schemeOf.get(finding)
+      if (scheme !== undefined) entry.schemes.add(scheme)
     }
-    return Promise.resolve({ findings: [...deduped.values()], proved, trustBoundary, coveredRuleIds })
+    const modeled = new Set([...schemes, ...schemeOf.values()])
+    const unique = [...deduped.values()].map(({ finding, schemes: [only, other] }) =>
+      modeled.size < 2 || only === undefined || other !== undefined ? finding : { ...finding, message: `${finding.message} This result applies to the ${only} color scheme.` }
+    )
+    return Promise.resolve({ findings: unique, proved, trustBoundary, coveredRuleIds })
   },
 }
 

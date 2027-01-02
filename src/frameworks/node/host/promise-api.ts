@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { RuntimeThrow, callable, isRef, type Code, type PromiseState, type Ref, type Value } from "./model"
 import { asPromise, newPromise, settle } from "./scheduler"
 import type { Vm } from "./vm"
@@ -27,7 +27,7 @@ export const invokePromise = (vm: Vm, receiver: Value, name: string, args: reado
   const next = newPromise(r)
   const onFulfilled = name === "catch" ? undefined : args[0]
   const onRejected = name === "catch" ? args[0] : args[1]
-  upon(vm, receiver, node, "internal promise reaction", [next, ...args], function* (status, value) {
+  upon(vm, receiver, node, "internal promise reaction", [next, ...args], async function* (status, value) {
     const fn = name === "finally" ? args[0] : status === "resolved" ? onFulfilled : onRejected
     try {
       if (!callable(fn)) settle(r, next, status, value)

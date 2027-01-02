@@ -6,7 +6,7 @@ import type { IrExpr, IrModule, IrType } from "./types"
 
 type Quantifier = Extract<IrExpr, { kind: "quant" }>
 type Capture = { readonly target: IrExpr; readonly type: IrType; readonly path: string }
-type Render = (expr: IrExpr, ctx: EmitCtx) => string
+type Render = (expr: IrExpr, ctx: EmitCtx) => Promise<string>
 type Infer = (expr: IrExpr, ctx: EmitCtx) => IrType | undefined
 
 const pathTo = (expr: IrExpr, binder: string): string | undefined => {
@@ -31,12 +31,12 @@ export const refinementPredicates = (mod: IrModule) => {
   const methods = new Map<string, string>()
   const known = new Map<string, string>()
   let next = 0
-  const factor = (quant: Quantifier, ctx: EmitCtx, infer: Infer, render: Render): string | undefined => {
+  const factor = async (quant: Quantifier, ctx: EmitCtx, infer: Infer, render: Render): Promise<string | undefined> => {
     const binder = quant.vars[0]
     if (!quant.elementRefinement || !binder || quant.vars.length !== 1) return undefined
     let capture: Capture | undefined
     let valid = true
-    const replace = (expr: IrExpr): IrExpr => {
+    const replace = async (expr: IrExpr): Promise<IrExpr> => {
       if (!valid) return expr
       if (expr.kind === "var" && expr.name === binder.name) return { kind: "var", name: "spItem" }
       if (expr.kind === "field" || expr.kind === "var" || expr.kind === "result") {
@@ -52,14 +52,14 @@ export const refinementPredicates = (mod: IrModule) => {
         }
       }
       if (["var", "result", "raw", "old", "quant", "let", "seqInit", "mapInit"].includes(expr.kind)) valid = false
-      return mapOperands(expr, replace)
+      return await mapOperands(expr, replace)
     }
-    const body = replace(quant.body)
+    const body = await replace(quant.body)
     if (!valid || !capture) return undefined
     const { target, type } = capture
     const formal = { name: "spData", type }
     const { elementRefinement: _tag, ...inner } = quant
-    const code = render({ ...inner, body, vars: [{ ...binder, name: "spItem" }] }, withEmitBindings(ctx, [formal]))
+    const code = await render({ ...inner, body, vars: [{ ...binder, name: "spItem" }] }, withEmitBindings(ctx, [formal]))
     const signature = `(spData: ${formatIrType(type)}) { ${code} }`
     let name = known.get(signature)
     if (!name) {
@@ -69,7 +69,7 @@ export const refinementPredicates = (mod: IrModule) => {
       declarations.push(`  ghost predicate ${name}${signature}`)
     }
     if (ctx.varTypes.has(name)) return undefined
-    return `${name}(${render(target, ctx)})`
+    return `${name}(${await render(target, ctx)})`
   }
   return { factor, declarations, methods, extract: extractFrames(mod, reserved, methods) }
 }

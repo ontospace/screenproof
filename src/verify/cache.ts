@@ -111,7 +111,7 @@ const isValidCacheMember = (raw: unknown): raw is VcCacheMember => {
 
 /** Monotonic schema version included in every VC cache key to invalidate stale serialized entries. */
 // Retire earlier results obtained with unrestricted cross-sort boxing.
-export const VC_CACHE_SCHEMA_VERSION = 4
+export const VC_CACHE_SCHEMA_VERSION = 5
 
 /** Compute a deterministic SHA-256 hex digest over all VC cache key fields. */
 export const computeVcCacheKey = (key: VcCacheKey): string => {

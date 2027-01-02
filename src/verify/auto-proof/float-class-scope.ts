@@ -1,4 +1,5 @@
-import type { ClassLikeDeclaration } from "typescript"
+import { forEachChildAsync } from "../../lang/ts/async"
+import type { ClassLikeDeclaration } from "../../lang/ts"
 import type { TsNode } from "../ast-utils"
 import { symbolCell, type FloatModel, type FlowState, type Value } from "./float-model"
 
@@ -44,30 +45,30 @@ export const inferredClassName = (m: FloatModel, node: ClassLikeDeclaration): st
   return ""
 }
 
-export const classScope = (m: FloatModel, s: FlowState, node: ClassLikeDeclaration, self: Value, brand: number, outer?: ClassScope): ClassScope => {
+export const classScope = async (m: FloatModel, s: FlowState, node: ClassLikeDeclaration, self: Value, brand: number, outer?: ClassScope): Promise<ClassScope> => {
   const { ts } = m
   const scope = new Map<string, Value | null>()
   const privateBrands = new Map(outer?.privateBrands)
-  const name = node.name && symbolCell(m, node.name)
+  const name = node.name && (await symbolCell(m, node.name))
   if (name !== undefined) scope.set(name, self)
   const wrapper = surroundingExpression(m, node)
   const decl = wrapper.parent
   const deferredAlias =
     ts.isVariableDeclaration(decl) && decl.initializer === wrapper && ts.isIdentifier(decl.name) && (decl.parent.flags & ts.NodeFlags.Const) !== 0
-      ? symbolCell(m, decl.name)
+      ? await symbolCell(m, decl.name)
       : undefined
   if (deferredAlias !== undefined) scope.set(deferredAlias, self)
   for (const member of node.members) {
     if (!member.name || !ts.isPrivateIdentifier(member.name)) continue
-    const id = m.prog.symbolId(member.name)
+    const id = await m.prog.symbolId(member.name)
     if (id !== undefined) privateBrands.set(id, brand)
   }
-  const visit = (n: TsNode) => {
+  const visit = async (n: TsNode) => {
     if (ts.isTypeNode(n)) return
     if (ts.isIdentifier(n)) {
-      const id = symbolCell(m, n)
+      const id = await symbolCell(m, n)
       if (id !== undefined && !scope.has(id)) {
-        const decl = m.prog.symbolOf(n)?.valueDeclaration
+        const decl = (await m.prog.symbolOf(n))?.valueDeclaration
         if (decl && !contains(decl, node)) {
           // The value declaration of an imported namespace is the module's
           // SourceFile itself. It belongs to the module environment.
@@ -84,9 +85,9 @@ export const classScope = (m: FloatModel, s: FlowState, node: ClassLikeDeclarati
         }
       }
     }
-    ts.forEachChild(n, visit)
+    await forEachChildAsync(n, visit)
   }
-  if (!ts.isSourceFile(node.parent)) visit(node)
+  if (!ts.isSourceFile(node.parent)) await visit(node)
   return { brand, bindings: scope, privateBrands, deferredAlias }
 }
 

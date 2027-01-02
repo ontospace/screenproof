@@ -1,4 +1,5 @@
-import type { CallExpression, FunctionLikeDeclaration, Node, Statement } from "typescript"
+import { filterAsync, mapAsync, someAsync } from "../../../lang/ts/async"
+import type { CallExpression, FunctionLikeDeclaration, Node, Statement } from "../../../lang/ts"
 import { ModelLimit, type Actor, type Observation } from "./model-check"
 import { network, parameter } from "./network"
 import { runtime } from "./runtime"
@@ -45,7 +46,7 @@ const diagnostic = function (out: Observation[], code: string, source: SourceMod
   })
 }
 
-export const idbTransactionScenario = function (model: SourceModel, root: FunctionLikeDeclaration, candidates: readonly CallExpression[]) {
+export const idbTransactionScenario = async function (model: SourceModel, root: FunctionLikeDeclaration, candidates: readonly CallExpression[]) {
   const observations: Observation[] = []
   const transactions = new Set<Transaction>()
   let outsideTask = false
@@ -120,16 +121,19 @@ export const idbTransactionScenario = function (model: SourceModel, root: Functi
     0
   )
   const database = new Connection()
-  const args = root.parameters.map((arg, index) => {
+  const args = await mapAsync(root.parameters, async (arg, index) => {
     const name = arg.name.getText()
-    const used = candidates.some((call) => model.ts.isPropertyAccessExpression(call.expression) && model.expression(call.expression.expression).getText() === name)
+    const used = await someAsync(
+      candidates,
+      async (call) => model.ts.isPropertyAccessExpression(call.expression) && (await model.expression(call.expression.expression)).getText() === name
+    )
     return used || arg.type?.getText() === "IDBDatabase" ? database : parameter(arg, index, 0)
   })
   const actors: Actor[] = [
     {
       name: "Run the transaction callback",
       channel: "tab",
-      *run() {
+      async *run() {
         try {
           yield* ctx.invoke(new FunctionValue(root, ctx.ambientScope(root)), args, root)
         } catch (error) {
@@ -160,10 +164,10 @@ const enclosingBlock = function (model: SourceModel, node: Node): Statement[] {
   return []
 }
 
-const registrationStatements = function (model: SourceModel, open: CallExpression): Statement[] {
+const registrationStatements = async function (model: SourceModel, open: CallExpression): Promise<Statement[]> {
   const { ts } = model
-  return enclosingBlock(model, open).filter((stmt) =>
-    ownNodes(model, stmt).some((node) => {
+  return await filterAsync(enclosingBlock(model, open), async (stmt) =>
+    (await ownNodes(model, stmt)).some((node) => {
       if (ts.isBinaryExpression(node) && ts.isPropertyAccessExpression(node.left)) {
         return ["onsuccess", "onversionchange"].includes(node.left.name.text)
       }
@@ -221,7 +225,7 @@ export const idbVersionScenario = function (model: SourceModel, open: CallExpres
     0
   )
   const scope = ctx.ambientScope(open)
-  const dispatch = function* (target: OpenRequest | Connection, event: string, args: readonly Value[]): Eval<void> {
+  const dispatch = async function* (target: OpenRequest | Connection, event: string, args: readonly Value[]): Eval<void> {
     const handler = target.properties.get(`on${event}`)
     const callbacks = [...(handler === undefined || handler === null ? [] : [handler]), ...(target.listeners.get(event) ?? [])]
     for (const callback of callbacks) {
@@ -233,10 +237,10 @@ export const idbVersionScenario = function (model: SourceModel, open: CallExpres
     {
       name: "Tab 1 opens IndexedDB and installs its handlers",
       channel: "tab",
-      *run() {
+      async *run() {
         // Evaluate the actual listener-registration branches and resolve aliases to their request.
-        for (const stmt of registrationStatements(model, open)) yield* ctx.execute(stmt, scope)
-        if (model.api(open.expression) === "idb.openDB" && openOptions === undefined) yield* ctx.evaluate(open, scope)
+        for (const stmt of await registrationStatements(model, open)) yield* ctx.execute(stmt, scope)
+        if ((await model.api(open.expression)) === "idb.openDB" && openOptions === undefined) yield* ctx.evaluate(open, scope)
         yield* dispatch(req, "success", [new ObjectValue("IDBEvent", { target: req, currentTarget: req })])
         issued = true
       },
@@ -245,7 +249,7 @@ export const idbVersionScenario = function (model: SourceModel, open: CallExpres
       name: "Tab 2 requests a newer version",
       channel: "tab",
       initiallyEnabled: () => issued,
-      *run() {
+      async *run() {
         if (!db.closed) {
           const event = new ObjectValue("IDBVersionChangeEvent", { target: db, currentTarget: db, oldVersion: 1, newVersion: 2 })
           try {

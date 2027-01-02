@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { verifyReactComponent, verifyReactTree } from "../src/verify/react"
 import { verifyReactComponent as portableReact } from "../src/verify/react/portable"
 
-const check = (source: string, opts: Parameters<typeof verifyReactComponent>[1] = {}) => verifyReactComponent(source, { fileName: "Probe.tsx", ...opts })
+const check = async (source: string, opts: Parameters<typeof verifyReactComponent>[1] = {}) => verifyReactComponent(source, { fileName: "Probe.tsx", ...opts })
 
 describe("React proof depth", () => {
   test("only credits rules with an examined obligation", async () => {
@@ -259,7 +259,7 @@ describe("React proof depth", () => {
   })
 
   test("checks composed providers by actual context identity and resolves supplied lazy modules", async () => {
-    const tree = (root: string, fallback: string) =>
+    const tree = async (root: string, fallback: string) =>
       verifyReactTree({
         rootComponent: "App",
         compositionOnly: true,

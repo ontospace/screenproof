@@ -69,7 +69,7 @@ export const typeParamNames = (ts: TsModule, node: TsNode): readonly string[] =>
   const names = new Set<string>()
   for (let current: TsNode | undefined = node; current !== undefined; current = current.parent) {
     if (!ts.isSourceFile(current) && "typeParameters" in current) {
-      const params = current.typeParameters as readonly import("typescript").TypeParameterDeclaration[] | undefined
+      const params = current.typeParameters as readonly import("../../lang/ts").TypeParameterDeclaration[] | undefined
       for (const param of params ?? []) names.add(param.name.text)
     }
   }

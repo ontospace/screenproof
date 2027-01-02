@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
 import { extractVueObligationsFromCodeFile, extractVueObligationsFromSfc, VUE_RULE_IDS } from "../src/frameworks/vue/extract"
 import { vueFrameworkPlugin } from "../src/frameworks/vue/plugin"
@@ -40,12 +40,12 @@ describe("Vue 3 framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThanOrEqual(15)
   })
 
-  test("SFC extractor maps exact line offsets and skips comments and src scripts", () => {
+  test("SFC extractor maps exact line offsets and skips comments", () => {
     const sfc = [
       "<!--",
       '<script lang="ts">const ignored = 1</script>',
       "-->",
-      '<script src="./external.ts"></script>',
+      "",
       '<script lang="ts">',
       "export interface Props { count: number }",
       "</script>",
@@ -65,11 +65,14 @@ describe("Vue 3 framework plugin", () => {
     expect(blocks[1]!.lang).toBe("ts")
     expect(mapSfcLine(blocks[1]!, 3)).toBe(10)
     expect(syntheticSfcPath("src/App.vue", blocks[1]!)).toBe("src/App.vue.__script1.ts")
+    expect(extractVueScriptBlocks('<script src="./external.ts"></script>\n<template><p /></template>')).toEqual([])
+    // Vue permits one normal script, so a src script beside an inline script is an invalid component.
+    expect(() => extractVueScriptBlocks('<script src="./external.ts"></script>\n<script>\nexport default {}\n</script>')).toThrow("rejected this component")
   })
 
-  test("cue returns false quickly on non-Vue projects and true for .vue or Pinia imports", () => {
+  test("cue returns false quickly on non-Vue projects and true for .vue or Pinia imports", async () => {
     const start = performance.now()
-    const noCue = vueFrameworkPlugin.cue({
+    const noCue = await vueFrameworkPlugin.cue({
       codeFiles: [{ path: "src/app.ts", code: 'import { useState } from "react"\nexport const x = 1' }],
       tsxFiles: [],
       allProjectPaths: ["src/app.ts", "src/utils.ts"],
@@ -79,7 +82,7 @@ describe("Vue 3 framework plugin", () => {
     expect(elapsedMs).toBeLessThan(10)
 
     expect(
-      vueFrameworkPlugin.cue({
+      await vueFrameworkPlugin.cue({
         codeFiles: [],
         tsxFiles: [],
         allProjectPaths: ["src/App.vue"],
@@ -87,7 +90,7 @@ describe("Vue 3 framework plugin", () => {
     ).toBe(true)
 
     expect(
-      vueFrameworkPlugin.cue({
+      await vueFrameworkPlugin.cue({
         codeFiles: [{ path: "src/useUser.ts", code: 'import { storeToRefs } from "pinia"' }],
         tsxFiles: [],
         allProjectPaths: ["src/useUser.ts"],
@@ -95,7 +98,7 @@ describe("Vue 3 framework plugin", () => {
     ).toBe(true)
   })
 
-  test("rule 1: reactive-destructure-loss detects raw destructure and proves toRefs/storeToRefs safe", () => {
+  test("rule 1: reactive-destructure-loss detects raw destructure and proves toRefs/storeToRefs safe", async () => {
     const bad = [
       'import { reactive } from "vue"',
       'import { defineStore } from "pinia"',
@@ -104,7 +107,7 @@ describe("Vue 3 framework plugin", () => {
       "const { count } = state",
       "const { name } = useUserStore()",
     ].join("\n")
-    const badObs = extractVueObligationsFromCodeFile(ts, undefined, "bad.ts", bad).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
+    const badObs = (await extractVueObligationsFromCodeFile(ts, undefined, "bad.ts", bad)).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
     expect(badObs.filter((o) => !o.safe).length).toBe(2)
 
     const good = [
@@ -116,7 +119,7 @@ describe("Vue 3 framework plugin", () => {
       "const store = useUserStore()",
       "const { name } = storeToRefs(store)",
     ].join("\n")
-    const goodObs = extractVueObligationsFromCodeFile(ts, undefined, "good.ts", good).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
+    const goodObs = (await extractVueObligationsFromCodeFile(ts, undefined, "good.ts", good)).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(2)
 
@@ -139,7 +142,7 @@ describe("Vue 3 framework plugin", () => {
       "  return { params, paramsAssign, paramsMethod }",
       "}",
     ].join("\n")
-    const trackedObs = extractVueObligationsFromCodeFile(ts, undefined, "tracked.ts", insideTracked).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
+    const trackedObs = (await extractVueObligationsFromCodeFile(ts, undefined, "tracked.ts", insideTracked)).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
     expect(trackedObs.filter((o) => !o.safe)).toEqual([])
 
     const composableTopLevel = [
@@ -150,11 +153,11 @@ describe("Vue 3 framework plugin", () => {
       "  return { count }",
       "}",
     ].join("\n")
-    const compObs = extractVueObligationsFromCodeFile(ts, undefined, "composable.ts", composableTopLevel).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
+    const compObs = (await extractVueObligationsFromCodeFile(ts, undefined, "composable.ts", composableTopLevel)).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
     expect(compObs.filter((o) => !o.safe).length).toBe(1)
 
     const storeLoopSource = readFileSync(resolve(REPO_ROOT, "examples/vue/ReactiveStoreLoop.vue"), "utf8")
-    const storeLoopObs = extractVueObligationsFromSfc(ts, undefined, "examples/vue/ReactiveStoreLoop.vue", storeLoopSource)
+    const storeLoopObs = await extractVueObligationsFromSfc(ts, undefined, "examples/vue/ReactiveStoreLoop.vue", storeLoopSource)
     expect(storeLoopObs.filter((o) => o.ruleId === "vue/reactive-destructure-loss" && !o.safe).length).toBe(3)
     expect(storeLoopObs.filter((o) => o.ruleId === "vue/watch-cycle-divergence" && !o.safe).length).toBe(2)
   })
@@ -183,7 +186,7 @@ describe("Vue 3 framework plugin", () => {
     expect(external.every((f) => f.severity === "inconclusive" && f.message.includes("outside the modeled flush"))).toBe(true)
   })
 
-  test("rule 2: watch-effect-async-tracking-loss flags post-await reads and late lifecycle hooks", () => {
+  test("rule 2: watch-effect-async-tracking-loss flags post-await reads and late lifecycle hooks", async () => {
     const bad = [
       '<script setup lang="ts">',
       'import { onMounted, ref, watchEffect } from "vue"',
@@ -196,7 +199,7 @@ describe("Vue 3 framework plugin", () => {
       "onMounted(() => {})",
       "</script>",
     ].join("\n")
-    const badObs = extractVueObligationsFromSfc(ts, undefined, "Bad.vue", bad).filter((o) => o.ruleId === "vue/watch-effect-async-tracking-loss")
+    const badObs = (await extractVueObligationsFromSfc(ts, undefined, "Bad.vue", bad)).filter((o) => o.ruleId === "vue/watch-effect-async-tracking-loss")
     expect(badObs.filter((o) => !o.safe).map((o) => o.line)).toEqual([4])
 
     const good = [
@@ -210,11 +213,11 @@ describe("Vue 3 framework plugin", () => {
       "})",
       "</script>",
     ].join("\n")
-    const goodObs = extractVueObligationsFromSfc(ts, undefined, "Good.vue", good).filter((o) => o.ruleId === "vue/watch-effect-async-tracking-loss")
+    const goodObs = (await extractVueObligationsFromSfc(ts, undefined, "Good.vue", good)).filter((o) => o.ruleId === "vue/watch-effect-async-tracking-loss")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
   })
 
-  test("rule 3: watch-async-stale-race flags unguarded post-await write and accepts onCleanup/AbortSignal", () => {
+  test("rule 3: watch-async-stale-race flags unguarded post-await write and accepts onCleanup/AbortSignal", async () => {
     const bad = [
       'import { ref, watch } from "vue"',
       "const id = ref(1)",
@@ -224,7 +227,7 @@ describe("Vue 3 framework plugin", () => {
       "  data.value = await res.text()",
       "})",
     ].join("\n")
-    const badObs = extractVueObligationsFromCodeFile(ts, undefined, "race.ts", bad).filter((o) => o.ruleId === "vue/watch-async-stale-race")
+    const badObs = (await extractVueObligationsFromCodeFile(ts, undefined, "race.ts", bad)).filter((o) => o.ruleId === "vue/watch-async-stale-race")
     expect(badObs.filter((o) => !o.safe).length).toBe(1)
 
     const good = [
@@ -247,12 +250,12 @@ describe("Vue 3 framework plugin", () => {
       "  if (!cancelled) data.value = content",
       "})",
     ].join("\n")
-    const goodObs = extractVueObligationsFromCodeFile(ts, undefined, "safe-race.ts", good).filter((o) => o.ruleId === "vue/watch-async-stale-race")
+    const goodObs = (await extractVueObligationsFromCodeFile(ts, undefined, "safe-race.ts", good)).filter((o) => o.ruleId === "vue/watch-async-stale-race")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(2)
   })
 
-  test("rule 4: watch-cycle-divergence flags unguarded SCC cycle and allows guarded or acyclic watchers", () => {
+  test("rule 4: watch-cycle-divergence flags unguarded SCC cycle and allows guarded or acyclic watchers", async () => {
     const bad = [
       'import { ref, watch } from "vue"',
       "const a = ref(0)",
@@ -260,7 +263,7 @@ describe("Vue 3 framework plugin", () => {
       "watch(a, () => { b.value = a.value + 1 })",
       "watch(b, () => { a.value = b.value + 1 })",
     ].join("\n")
-    const badObs = extractVueObligationsFromCodeFile(ts, undefined, "cycle.ts", bad).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
+    const badObs = (await extractVueObligationsFromCodeFile(ts, undefined, "cycle.ts", bad)).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
     expect(badObs.filter((o) => !o.safe).length).toBe(2)
 
     const good = [
@@ -270,12 +273,12 @@ describe("Vue 3 framework plugin", () => {
       "watch(a, () => { if (b.value < a.value) b.value = a.value })",
       "watch(b, () => { if (a.value < b.value) a.value = b.value })",
     ].join("\n")
-    const goodObs = extractVueObligationsFromCodeFile(ts, undefined, "guarded.ts", good).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
+    const goodObs = (await extractVueObligationsFromCodeFile(ts, undefined, "guarded.ts", good)).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(2)
   })
 
-  test("rule 5: computed-impure-write flags getter mutation and ignores writable computed setter", () => {
+  test("rule 5: computed-impure-write flags getter mutation and ignores writable computed setter", async () => {
     const bad = [
       'import { computed, ref } from "vue"',
       "const a = ref(1)",
@@ -285,7 +288,7 @@ describe("Vue 3 framework plugin", () => {
       "  return a.value * 2",
       "})",
     ].join("\n")
-    const badObs = extractVueObligationsFromCodeFile(ts, undefined, "impure.ts", bad).filter((o) => o.ruleId === "vue/computed-impure-write")
+    const badObs = (await extractVueObligationsFromCodeFile(ts, undefined, "impure.ts", bad)).filter((o) => o.ruleId === "vue/computed-impure-write")
     expect(badObs.filter((o) => !o.safe).length).toBe(1)
 
     const good = [
@@ -296,7 +299,7 @@ describe("Vue 3 framework plugin", () => {
       "  set: (v: number) => { a.value = v / 2 },",
       "})",
     ].join("\n")
-    const goodObs = extractVueObligationsFromCodeFile(ts, undefined, "pure.ts", good).filter((o) => o.ruleId === "vue/computed-impure-write")
+    const goodObs = (await extractVueObligationsFromCodeFile(ts, undefined, "pure.ts", good)).filter((o) => o.ruleId === "vue/computed-impure-write")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })

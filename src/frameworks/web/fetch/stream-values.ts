@@ -1,5 +1,5 @@
 import { runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { BrowserPromise, JavaScriptThrow, RecordValue, type Value } from "../nav/values"
 import type { FetchHost } from "./host"
 

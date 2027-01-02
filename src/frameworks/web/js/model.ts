@@ -1,5 +1,6 @@
+import { flatMapAsync } from "../../../lang/ts/async"
 import { computeDigest } from "../../../receipt"
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
 import type { SourceBatch } from "../../../standard/define"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
 import { and, constant, not, type Bool, type Integer, type Num, type Witness } from "./numeric"
@@ -33,17 +34,17 @@ interface Observation {
 export interface GroundObservation extends Observation {
   readonly kind: "ground"
   readonly proposition: string
-  readonly replay: () => Readonly<Record<string, unknown>> | undefined
+  readonly replay: () => Promise<Readonly<Record<string, unknown>> | undefined>
 }
 export interface SymbolicObservation extends Observation {
   readonly kind: "symbolic"
   readonly condition: Bool
-  readonly replay: (w: Witness) => Readonly<Record<string, unknown>> | undefined
+  readonly replay: (w: Witness) => Promise<Readonly<Record<string, unknown>> | undefined>
 }
 export interface BoundedObservation extends Observation {
   readonly kind: "bounded"
   readonly status: "holds" | "violated"
-  readonly replay: () => Readonly<Record<string, unknown>> | undefined
+  readonly replay: () => Promise<Readonly<Record<string, unknown>> | undefined>
 }
 export type Result = GroundObservation | SymbolicObservation | BoundedObservation
 export interface Issue {
@@ -177,10 +178,10 @@ export interface Resource {
 }
 export interface Engine {
   readonly model: Model
-  readonly eval: (node: import("typescript").Expression, state: State, frame: Frame) => Steps
-  readonly invoke: (callee: Value, args: readonly Value[], receiver: Value, state: State, frame: Frame, node: Node) => Steps
+  readonly eval: (node: import("../../../lang/ts").Expression, state: State, frame: Frame) => Promise<Steps>
+  readonly invoke: (callee: Value, args: readonly Value[], receiver: Value, state: State, frame: Frame, node: Node) => Promise<Steps>
   readonly turn: (state: State, frame: Frame) => State
-  readonly awaitValue: (value: Value, state: State, frame: Frame) => Steps
+  readonly awaitValue: (value: Value, state: State, frame: Frame) => Promise<Steps>
 }
 
 export const num = (term: number | Num): NumberValue => ({ kind: "number", term: typeof term === "number" ? constant<number>(term) : term })
@@ -190,8 +191,8 @@ export const intrinsic = (name: string, receiver?: Value): Intrinsic => ({ kind:
 export const isKind = <K extends Tagged["kind"]>(v: Value, kind: K): v is Extract<Tagged, { kind: K }> => typeof v === "object" && v !== null && v.kind === kind
 export const nullish = (v: Value): boolean => v === undefined || v === null || isKind(v, "weak-missing")
 export const step = <T>(state: State, value: T): Steps<T> => [{ state, value }]
-export const then = (steps: Steps, next: (value: Value, state: State) => Steps): Steps =>
-  steps.flatMap(({ value, state }) => (isKind(value, "exception") ? step(state, value) : next(value, state)))
+export const then = async (steps: Steps, next: (value: Value, state: State) => Steps | Promise<Steps>): Promise<Steps> =>
+  await flatMapAsync(steps, async ({ value, state }) => (isKind(value, "exception") ? step(state, value) : await next(value, state)))
 export const numeric = (v: Value): Num | undefined => (isKind(v, "number") ? v.term : undefined)
 export const scalar = (v: Value): string | number | boolean | bigint | symbol | null | undefined => {
   if (isKind(v, "number") || isKind(v, "bool")) return v.term.literal
@@ -234,7 +235,6 @@ export const fork = (s: State, path = s.path): State => ({
 export const widen = (s: State, reason: string): State => ({ ...s, opaque: s.opaque ?? reason })
 
 export class Model {
-  readonly program: DataflowProgram
   readonly modules = new Map<SourceFile, Env>()
   readonly rows: Result[] = []
   readonly issues: Issue[] = []
@@ -246,11 +246,14 @@ export class Model {
   #steps = 0
   readonly #limit: number
 
-  constructor(
+  static async create(ctx: SourceBatch, enabled: ReadonlySet<Rule>): Promise<Model> {
+    return new Model(ctx, enabled, await getOrCreateDataflowProgram(ctx.ts, ctx.codeFiles))
+  }
+  private constructor(
     readonly ctx: SourceBatch,
-    enabled: ReadonlySet<Rule>
+    enabled: ReadonlySet<Rule>,
+    readonly program: DataflowProgram
   ) {
-    this.program = getOrCreateDataflowProgram(ctx.ts, ctx.codeFiles)
     this.enabled = enabled
     this.selected = ctx.opts.onlyFiles
     this.snapshotDigest = computeDigest(JSON.stringify(ctx.codeFiles.toSorted((a, b) => a.path.localeCompare(b.path))))
@@ -310,10 +313,10 @@ export class Model {
     const location = "getSourceFile" in site ? this.location(site) : site
     if (this.enabled.has(rule) && (this.selected === undefined || this.selected.has(location.file))) this.issues.push({ rule, site: location, reason })
   }
-  cell(node: Node, env: Env, declaration?: Node): string | undefined {
-    const sym = this.program.symbolOf(node)
+  async cell(node: Node, env: Env, declaration?: Node): Promise<string | undefined> {
+    const sym = await this.program.symbolOf(node)
     const decl = declaration ?? sym?.valueDeclaration ?? sym?.declarations?.[0]
-    const id = this.program.symbolId(node)
+    const id = await this.program.symbolId(node)
     if (id === undefined || decl === undefined) return undefined
     const owner = this.owner(decl)
     for (let frame: Env | undefined = env; frame !== undefined; frame = frame.parent) {

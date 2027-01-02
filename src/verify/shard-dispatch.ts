@@ -6,6 +6,7 @@ import { isMainThread, Worker } from "node:worker_threads"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { isCodeRel, isCssRel } from "./ast-utils"
+import { isScriptFile } from "./script-files"
 import { emptyWorkerOutput, opt, type ShardWorkerInput, type ShardWorkerOutput } from "./shard-worker"
 
 const MIN_CODE_FILES_FOR_SHARDS = 60
@@ -238,8 +239,6 @@ const mergeOutputs = (outputs: readonly ShardWorkerOutput[], shardCount: number)
   }
 }
 
-const FUZZ_EXT_RE = /\.(?:ts|tsx|mts|cts)$/
-
 const buildFeatures = (project: ProjectSnapshot): ShardWorkerInput["features"] => ({
   frameworks: project.frameworks ?? [],
   capabilities: project.capabilities ?? {},
@@ -324,7 +323,7 @@ export const runShardedCheck = async (opts: ShardDispatchOptions): Promise<Shard
     })
   }
   if (runFuzzStandaloneJob) {
-    const fuzzFiles = codeFiles.filter((rel) => FUZZ_EXT_RE.test(rel) && !rel.endsWith(".d.ts"))
+    const fuzzFiles = codeFiles.filter((rel) => isScriptFile(rel))
     jobs.push({ kind: "fuzz", files: fuzzFiles, deepEnabledRuleIds: [], runFuzz: true, ...baseFields })
   }
 

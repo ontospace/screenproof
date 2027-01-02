@@ -4,4 +4,4 @@ import { verifyHydration as verifyPortable, type HydrationOptions, type Hydratio
 export { hasSsrCues } from "./portable"
 export type { HydrationFinding, HydrationFindingCode, HydrationOptions, HydrationReport } from "./portable"
 
-export const verifyHydration = (source: string, opts: HydrationOptions = {}): Promise<HydrationReport> => verifyPortable(source, { ...opts, runZ3Smt2: runRenderSmt2 })
+export const verifyHydration = async (source: string, opts: HydrationOptions = {}): Promise<HydrationReport> => verifyPortable(source, { ...opts, runZ3Smt2: runRenderSmt2 })

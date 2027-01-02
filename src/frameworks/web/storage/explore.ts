@@ -1,5 +1,6 @@
+import { mapAsync } from "../../../lang/ts/async"
 import { performance } from "node:perf_hooks"
-import type { Node, ParameterDeclaration } from "typescript"
+import type { Node, ParameterDeclaration } from "../../../lang/ts"
 import type { SourceBatch } from "../../../standard/define"
 import { Host } from "./host"
 import { raceProjections } from "./memory"
@@ -24,19 +25,19 @@ interface Execution {
   readonly incomplete?: { readonly site: ReturnType<typeof siteOf>; readonly reason: string; readonly rule?: StorageRule }
 }
 
-const enterArgs = (project: Project, schedule: Scheduler, parameter: ParameterDeclaration): Value => {
+const enterArgs = async (project: Project, schedule: Scheduler, parameter: ParameterDeclaration): Promise<Value> => {
   const { ts, checker } = project.df
   if (parameter.initializer !== undefined || parameter.questionToken !== undefined) return undef
-  const type = checker.getTypeAtLocation(parameter.name)
+  const type = await checker.getTypeAtLocation(parameter.name)
   if ((type.flags & ts.TypeFlags.Boolean) !== 0) return scalar(schedule.pick([false, true]))
-  if ((type.flags & ts.TypeFlags.BooleanLiteral) !== 0) return scalar(checker.typeToString(type) === "true")
-  if ((type.flags & ts.TypeFlags.StringLiteral) !== 0) return scalar((type as import("typescript").StringLiteralType).value)
-  if ((type.flags & ts.TypeFlags.NumberLiteral) !== 0) return scalar((type as import("typescript").NumberLiteralType).value)
+  if ((type.flags & ts.TypeFlags.BooleanLiteral) !== 0) return scalar((await checker.typeToString(type)) === "true")
+  if ((type.flags & ts.TypeFlags.StringLiteral) !== 0) return scalar(type.value as string)
+  if ((type.flags & ts.TypeFlags.NumberLiteral) !== 0) return scalar(type.value as number)
   if (parameter.dotDotDotToken !== undefined) return undef
   return new Unknown("An external entry argument is outside the finite input projection.")
 }
 
-export const replayStorage = (project: Project, scene: Scene, choices: readonly number[], signal?: AbortSignal, deadline?: number): Execution => {
+export const replayStorage = async (project: Project, scene: Scene, choices: readonly number[], signal?: AbortSignal, deadline?: number): Promise<Execution> => {
   const schedule = new Scheduler(choices, signal, deadline)
   // The closed fixture uses one secure storage key. Shared buffer operations
   // are conditional on cross-origin isolation and a successfully loaded worker.
@@ -45,21 +46,21 @@ export const replayStorage = (project: Project, scene: Scene, choices: readonly 
   const entry = scene.libraryEntry
   const source = scene.doc.scripts[0] === undefined ? undefined : project.df.getSourceFile(scene.doc.scripts[0].path)
   const fallback: Node = source ?? scene.candidates[0]!.node
-  const callEntry = function* (): Run<void> {
+  const callEntry = async function* (): Run<void> {
     if (entry === undefined) return
     const input = project.df.getSourceFile(entry)
     const module = realm.modules.get(entry)
     if (input === undefined || module === undefined) return
-    const funcs = host.vm.exported(input, realm)
+    const funcs = await host.vm.exported(input, realm)
     const selected = schedule.pick([undefined, ...funcs])
     if (selected === undefined) return
-    const args = selected.value.node.parameters.map((param) => enterArgs(project, schedule, param))
+    const args = await mapAsync(selected.value.node.parameters, async (param) => await enterArgs(project, schedule, param))
     schedule.note("Invoke exported browser entry", selected.value.node, { export: selected.name })
     yield* host.vm.invoke(selected.value, args, undef, selected.value.node, host.vm.frame(realm, module.scope))
   }
   host.startDocument(realm, scene.doc, fallback, entry === undefined ? undefined : callEntry)
   try {
-    schedule.drain()
+    await schedule.drain()
   } catch (error) {
     if (error instanceof Choice) throw error
     if (!(error instanceof Opaque || error instanceof Bound)) throw error
@@ -82,7 +83,7 @@ export interface Exploration {
   readonly blocked: ReadonlySet<StorageRule>
 }
 
-export const exploreStorage = (ctx: SourceBatch, project: Project, scene: Scene, active: ReadonlySet<StorageRule>): Exploration => {
+export const exploreStorage = async (ctx: SourceBatch, project: Project, scene: Scene, active: ReadonlySet<StorageRule>): Promise<Exploration> => {
   const rows: Witnessed[] = []
   const issues: Incomplete[] = []
   const blocked = new Set<StorageRule>()
@@ -113,7 +114,7 @@ export const exploreStorage = (ctx: SourceBatch, project: Project, scene: Scene,
       break
     }
     try {
-      const execution = replayStorage(project, scene, prefix, ctx.opts.signal, deadline)
+      const execution = await replayStorage(project, scene, prefix, ctx.opts.signal, deadline)
       if (execution.incomplete === undefined) closed += 1
       else report(execution.incomplete.reason, undefined, execution.incomplete.site)
       for (const row of execution.rows) if (active.has(row.rule)) rows.push({ ...row, replay: execution.replay })

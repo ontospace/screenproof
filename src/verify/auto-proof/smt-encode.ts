@@ -100,7 +100,7 @@ const numericBoundsOf = (ts: TsModule, expr: TsExpression, env: SmtEnv): { reado
     return Number.isFinite(n) ? { min: n, max: n } : undefined
   }
   if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(unwrapExpr(ts, u.operand))) {
-    const n = -Number((unwrapExpr(ts, u.operand) as import("typescript").NumericLiteral).text)
+    const n = -Number((unwrapExpr(ts, u.operand) as import("../../lang/ts").NumericLiteral).text)
     return Number.isFinite(n) ? { min: n, max: n } : undefined
   }
   const k = symKey(ts, u)
@@ -135,7 +135,7 @@ const evalSmallInt = (ts: TsModule, expr: TsExpression): number | undefined => {
   return undefined
 }
 
-const callToSmt = (ts: TsModule, u: import("typescript").CallExpression, env: SmtEnv): string | undefined => {
+const callToSmt = (ts: TsModule, u: import("../../lang/ts").CallExpression, env: SmtEnv): string | undefined => {
   if (!ts.isPropertyAccessExpression(u.expression)) return undefined
   const m = u.expression.name.text
   const recvText = u.expression.expression.getText()

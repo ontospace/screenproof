@@ -1,9 +1,9 @@
-import type { FunctionLikeDeclaration, Node } from "typescript"
+import type { FunctionLikeDeclaration, Node } from "../../../lang/ts"
 import { Boundary } from "./model"
 
 export type Primitive = string | number | boolean | bigint | null | undefined
 export type Value = Primitive | Value[] | RecordValue | Closure | Native | BrowserPromise | ProjectedInput | ParsedURL | URLPart | VirtualElement
-export type Evaluation<T = Value> = Generator<Wait, T, Value>
+export type Evaluation<T = Value> = AsyncGenerator<Wait, T, Value>
 
 export class RecordValue {
   readonly fields = new Map<string, Value>()
@@ -124,7 +124,7 @@ export class Closure {
 export class Native {
   constructor(
     readonly name: string,
-    readonly call: (args: readonly Value[], site: Node, receiver: Value) => Value
+    readonly call: (args: readonly Value[], site: Node, receiver: Value) => Value | Promise<Value>
   ) {}
 }
 

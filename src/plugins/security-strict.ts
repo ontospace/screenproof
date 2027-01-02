@@ -4,9 +4,12 @@ import { sourceHandler } from "../kernel/analysis"
 import { verifyCssExfilSurface, type CssExfilPolicy } from "../check/css-exfil/index"
 import { type RouteHeaderPolicy } from "../check/headers/index"
 import { type ClickjackingSpec } from "../check/layout/index"
+import { readProjectStyles, sassLoadPaths } from "../extract/css/project-styles"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isCodeFile, isCssFile, isHtmlFile, makeDiag, readMatchingJson, readTextFiles } from "./shared"
+import type { CompiledSource } from "../lang/scss/origin"
+import { hasAnyFile, isCodeFile, isHtmlFile, makeDiag, readMatchingJson } from "./shared"
+import { appliesToCss } from "./style-analysis"
 
 const inContextClickjackingRule = defineRule({
   id: "security/incontext-clickjacking",
@@ -18,9 +21,9 @@ const inContextClickjackingRule = defineRule({
   trustBoundary: "declarative stacking specs for sensitive actions",
   needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /clickjacking\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<ClickjackingSpec>(ctx, /clickjacking\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<ClickjackingSpec>(ctx, /clickjacking\.json$/i, out)) {
       const { result: res, receipt } = ctx.check.clickjacking(data)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
@@ -51,9 +54,9 @@ const xsLeakHeadersRule = defineRule({
   trustBoundary: "declared route header policy specs",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /headers\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly routes: readonly RouteHeaderPolicy[] }>(ctx, /headers\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly routes: readonly RouteHeaderPolicy[] }>(ctx, /headers\.json$/i, out)) {
       if (!Array.isArray(data.routes)) continue
       const { result: report, receipt } = ctx.check.headers(data.routes)
       for (const f of report.findings) {
@@ -101,14 +104,31 @@ const cssExfilRule = defineRule({
   proofLevel: "static-ir-proved",
   trustBoundary: "CSS source files scanned against P26 exfiltration policy",
   needs: [],
-  appliesTo: (p) => hasAnyFile(p, isCssFile),
-  run: (ctx) => {
+  optionsSchema: { type: "object", properties: { sassLoadPaths: { type: "array" } }, additionalProperties: false },
+  appliesTo: appliesToCss,
+  run: async (ctx, options) => {
     const out: RuleDiagnostic[] = []
     const policy: CssExfilPolicy = { hasUntrustedCss: true }
-    for (const file of readTextFiles(ctx.project, isCssFile)) {
-      const report = verifyCssExfilSurface(file.content, policy)
+    const loadPaths = sassLoadPaths(new Map([[ctx.ruleId, { ...options }]]), [ctx.ruleId])
+    const styles = await readProjectStyles(ctx.project, ctx.project.files, {
+      components: true,
+      sassLoadPaths: loadPaths,
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    })
+    const unread = (location: string, message: string): void => void out.push(makeDiag({ ctx, location, message, proofLevel: "unverified", severity: "inconclusive" }))
+    for (const path of styles.unavailable) unread(path, "CSS source is unavailable.")
+    for (const path of styles.unusedPartials) unread(path, "No stylesheet entry loads this Sass partial, so its rules were not checked.")
+    const sheets: readonly CompiledSource[] = [...styles.files, ...styles.components.flatMap((component) => component.sheets)]
+    for (const { filePath, source, origin } of sheets) {
+      if (origin?.failure !== undefined) {
+        unread(`${origin.failure.file}:${origin.failure.line}`, origin.failure.message)
+        continue
+      }
+      const path = filePath.split("?")[0]!
+      const report = verifyCssExfilSurface(source, policy)
       for (const f of report.findings) {
-        out.push(makeDiag({ ctx, location: file.path, message: f.message, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" }))
+        if (f.severity === "inconclusive") unread(path, f.message)
+        else out.push(makeDiag({ ctx, location: path, message: f.message, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" }))
       }
     }
     return out

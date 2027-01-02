@@ -12,7 +12,7 @@ import { replayFeedback } from "./feedback-replay"
 
 type Projection = FeedbackGraph & { readonly replay?: CycleDecision }
 const projections = new WeakMap<SvelteObligation, Projection>()
-export const projectFeedback = (program: ReactiveProgram, site: ReactiveCycleSite, dom: ReadonlyMap<string, string>): Projection | undefined => {
+export const projectFeedback = async (program: ReactiveProgram, site: ReactiveCycleSite, dom: ReadonlyMap<string, string>): Promise<Projection | undefined> => {
   if (site.decision.status === "refuted" || site.callback.kind !== "effect" || site.callback.fn.params.length || site.componentSize !== 1) return
   const access = reactiveFootprint(program, site.callback.fn)
   if (!access.heapMutation && !(site.decision.status === "unknown" && [...access.writes].some((id) => access.reads.has(id)))) return
@@ -23,9 +23,9 @@ export const projectFeedback = (program: ReactiveProgram, site: ReactiveCycleSit
       const writes = reactiveFootprint(program, other.fn).writes
       if ([...access.reads].some((id) => writes.has(id))) return
     }
-  const graph = feedbackGraph(program, site.callback.fn, dom)
+  const graph = await feedbackGraph(program, site.callback.fn, dom)
   if (![...access.reads].some((id) => dom.has(id)) && (graph.incomplete.length || graph.pairs.some((pair) => constOf(pair) !== false))) {
-    const replay = replayFeedback(program, site.callback.fn, access)
+    const replay = await replayFeedback(program, site.callback.fn, access)
     if (replay) return { ...graph, replay }
   }
   return graph

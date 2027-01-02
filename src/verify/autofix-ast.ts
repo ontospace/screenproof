@@ -1,6 +1,8 @@
 // Source locations, bindings and text edits shared by the autofix rules.
-import { createRequire } from "node:module"
-import type { ArrowFunction, CallExpression, Expression, FunctionExpression, Identifier, ImportDeclaration, Node, SourceFile, Symbol } from "typescript"
+import { syntaxErrorsOf } from "../lang/ts"
+import { everyAsync, forEachChildAsync } from "../lang/ts/async"
+import { isTypeOnlyImport } from "../lang/ts/compat"
+import type { ArrowFunction, CallExpression, Expression, FunctionExpression, Identifier, ImportDeclaration, Node, SourceFile, Symbol } from "../lang/ts"
 import { parseSourceFile, type TsModule, type TsNode } from "./ast-utils"
 import type { DataflowProgram } from "./ts-dataflow"
 import { SYNTHETIC_LIB_PATH } from "./ts-dataflow/lib-source"
@@ -25,34 +27,21 @@ export interface FindingSite {
   readonly column?: number
 }
 
-const req = createRequire(import.meta.url)
-let cachedTs: TsModule | null | undefined
+export const hasParseErrors = (sf: SourceFile): boolean => syntaxErrorsOf(sf).length > 0
 
-/** Load TypeScript without an eager dependency for users of the receipt formatter. */
-export const loadTypeScriptSync = (): TsModule | undefined => {
-  if (cachedTs === undefined) {
-    try {
-      const mod = req("typescript") as TsModule & { readonly default?: TsModule }
-      cachedTs = mod.default ?? mod
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error
-      cachedTs = null
-    }
-  }
-  return cachedTs ?? undefined
-}
+export const hasSyntaxErrors = async (ts: TsModule, file: string, text: string): Promise<boolean> => hasParseErrors(await parseSourceFile(ts, file, text))
 
-export const hasParseErrors = (sf: SourceFile): boolean => ((sf as SourceFile & { readonly parseDiagnostics?: readonly object[] }).parseDiagnostics?.length ?? 0) > 0
-
-export const hasSyntaxErrors = (ts: TsModule, file: string, text: string): boolean => hasParseErrors(parseSourceFile(ts, file, text))
-
-export const collectNodes = <T extends Node>(ctx: FixContext, root: Node, matches: (node: Node) => node is T): T[] => {
+export const collectNodes = async <T extends Node>(
+  ctx: FixContext,
+  root: Node,
+  matches: ((node: Node) => node is T) | ((node: Node) => boolean | Promise<boolean>)
+): Promise<T[]> => {
   const nodes: T[] = []
-  const visit = (node: Node): void => {
-    if (matches(node)) nodes.push(node)
-    ctx.ts.forEachChild(node, visit)
+  const visit = async (node: Node): Promise<void> => {
+    if (await matches(node)) nodes.push(node as T)
+    await forEachChildAsync(node, visit)
   }
-  visit(root)
+  await visit(root)
   return nodes
 }
 
@@ -64,8 +53,11 @@ export const atSite = (ctx: FixContext, node: Node, site: FindingSite): boolean 
 
 export const only = <T>(values: readonly T[]): T | undefined => (values.length === 1 ? values[0] : undefined)
 
-export const uniqueAtSite = <T extends Node>(ctx: FixContext, site: FindingSite, matches: (node: Node) => node is T): T | undefined =>
-  only(collectNodes(ctx, ctx.sf, matches).filter((node) => atSite(ctx, node, site)))
+export const uniqueAtSite = async <T extends Node>(
+  ctx: FixContext,
+  site: FindingSite,
+  matches: ((node: Node) => node is T) | ((node: Node) => boolean | Promise<boolean>)
+): Promise<T | undefined> => only((await collectNodes(ctx, ctx.sf, matches)).filter((node) => atSite(ctx, node, site)))
 
 export const insert = (at: number, replacement: string): TextEdit => ({ start: at, end: at, replacement })
 
@@ -89,28 +81,28 @@ export const applyTextEdits = (source: string, edits: readonly TextEdit[]): stri
 
 /** Comments in source trivia intersecting a range that would be removed by a rewrite. */
 export const hasCommentsBetween = (ctx: FixContext, start: number, end: number): boolean => {
-  const scanner = ctx.ts.createScanner(ctx.ts.ScriptTarget.ES2024, false, ctx.ts.LanguageVariant.Standard, ctx.sf.text, undefined, start, end - start)
-  for (let token = scanner.scan(); token !== ctx.ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+  const scanner = ctx.ts.createScanner(false, ctx.ts.LanguageVariant.Standard, ctx.sf.text, start, end - start)
+  for (let token = scanner.scan(); token !== ctx.ts.SyntaxKind.EndOfFile; token = scanner.scan()) {
     if (token === ctx.ts.SyntaxKind.SingleLineCommentTrivia || token === ctx.ts.SyntaxKind.MultiLineCommentTrivia) return true
   }
   return false
 }
 
-export const isBinding = (ctx: FixContext, name: Identifier, symbol: Symbol): boolean => {
+export const isBinding = async (ctx: FixContext, name: Identifier, symbol: Symbol): Promise<boolean> => {
   if (ctx.ts.isShorthandPropertyAssignment(name.parent) && name.parent.name === name) {
-    return ctx.program.checker.getShorthandAssignmentValueSymbol(name.parent) === symbol
+    return (await ctx.program.checker.getShorthandAssignmentValueSymbol(name.parent)) === symbol
   }
-  return ctx.program.checker.getSymbolAtLocation(name) === symbol
+  return (await ctx.program.checker.getSymbolAtLocation(name)) === symbol
 }
 
 const isGlobalSymbol = (symbol: Symbol | undefined): boolean =>
   symbol === undefined || (symbol.declarations?.every((decl) => decl.getSourceFile().fileName === SYNTHETIC_LIB_PATH) ?? false)
 
-export const isGlobalIdentifier = (ctx: FixContext, node: TsNode, name: string): boolean =>
-  ctx.ts.isIdentifier(node) && node.text === name && isGlobalSymbol(ctx.program.checker.getSymbolAtLocation(node)) && !hasMemberWrite(ctx, name)
+export const isGlobalIdentifier = async (ctx: FixContext, node: TsNode, name: string): Promise<boolean> =>
+  ctx.ts.isIdentifier(node) && node.text === name && isGlobalSymbol(await ctx.program.checker.getSymbolAtLocation(node)) && !(await hasMemberWrite(ctx, name))
 
-export const globalNameIsAvailable = (ctx: FixContext, node: Node, name: string): boolean =>
-  isGlobalSymbol(ctx.program.checker.resolveName(name, node, ctx.ts.SymbolFlags.Value, false))
+export const globalNameIsAvailable = async (ctx: FixContext, node: Node, name: string): Promise<boolean> =>
+  isGlobalSymbol(await ctx.program.checker.resolveName(name, node, ctx.ts.SymbolFlags.Value, false))
 
 const isWriteTarget = (ctx: FixContext, expr: Expression): boolean => {
   const { ts } = ctx
@@ -134,14 +126,14 @@ const isWriteTarget = (ctx: FixContext, expr: Expression): boolean => {
 const writesTo = new WeakMap<SourceFile, Set<string>>()
 
 /** Reject a native member assumption when a visible write replaces an API of that name. */
-export const hasMemberWrite = (ctx: FixContext, member: string): boolean => {
+export const hasMemberWrite = async (ctx: FixContext, member: string): Promise<boolean> => {
   let names = writesTo.get(ctx.sf)
   if (names === undefined) {
     const { ts } = ctx
-    const accesses = collectNodes(
+    const accesses = await collectNodes(
       ctx,
       ctx.sf,
-      (node): node is import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression =>
+      (node): node is import("../lang/ts").PropertyAccessExpression | import("../lang/ts").ElementAccessExpression =>
         ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
     )
     names = new Set<string>()
@@ -155,8 +147,8 @@ export const hasMemberWrite = (ctx: FixContext, member: string): boolean => {
   return names.has(member)
 }
 
-export const isUnassignedBinding = (ctx: FixContext, symbol: Symbol): boolean =>
-  collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier).every((id) => !isBinding(ctx, id, symbol) || !isWriteTarget(ctx, id))
+export const isUnassignedBinding = async (ctx: FixContext, symbol: Symbol): Promise<boolean> =>
+  await everyAsync(await collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier), async (id) => !(await isBinding(ctx, id, symbol)) || !isWriteTarget(ctx, id))
 
 const enclosingImport = (ctx: FixContext, node: Node): ImportDeclaration | undefined => {
   let cur: Node | undefined = node
@@ -166,16 +158,18 @@ const enclosingImport = (ctx: FixContext, node: Node): ImportDeclaration | undef
 
 const isReactImport = (ctx: FixContext, declaration: Node): boolean => {
   const statement = enclosingImport(ctx, declaration)
-  return statement !== undefined && ctx.ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "react" && statement.importClause?.isTypeOnly !== true
+  return (
+    statement !== undefined && ctx.ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "react" && isTypeOnlyImport(statement.importClause) !== true
+  )
 }
 
 /** Recognize named imports, their aliases, and default or namespace React imports. */
-export const isReactCall = (ctx: FixContext, call: CallExpression, hook: string): boolean => {
+export const isReactCall = async (ctx: FixContext, call: CallExpression, hook: string): Promise<boolean> => {
   if (call.questionDotToken !== undefined) return false
   const { ts } = ctx
   const callee = call.expression
   if (ts.isIdentifier(callee)) {
-    const declaration = ctx.program.checker.getSymbolAtLocation(callee)?.declarations?.[0]
+    const declaration = (await ctx.program.checker.getSymbolAtLocation(callee))?.declarations?.[0]
     return (
       declaration !== undefined &&
       ts.isImportSpecifier(declaration) &&
@@ -185,8 +179,8 @@ export const isReactCall = (ctx: FixContext, call: CallExpression, hook: string)
     )
   }
   if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken !== undefined || callee.name.text !== hook || !ts.isIdentifier(callee.expression)) return false
-  const declaration = ctx.program.checker.getSymbolAtLocation(callee.expression)?.declarations?.[0]
-  return declaration !== undefined && (ts.isImportClause(declaration) || ts.isNamespaceImport(declaration)) && isReactImport(ctx, declaration) && !hasMemberWrite(ctx, hook)
+  const declaration = (await ctx.program.checker.getSymbolAtLocation(callee.expression))?.declarations?.[0]
+  return declaration !== undefined && (ts.isImportClause(declaration) || ts.isNamespaceImport(declaration)) && isReactImport(ctx, declaration) && !(await hasMemberWrite(ctx, hook))
 }
 
 export const isInlineFunction = (ts: TsModule, node: Node | undefined): node is ArrowFunction | FunctionExpression =>
@@ -195,8 +189,8 @@ export const isInlineFunction = (ts: TsModule, node: Node | undefined): node is 
 export const isSynchronousCallback = (ts: TsModule, callback: ArrowFunction | FunctionExpression): boolean =>
   !callback.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) && (!ts.isFunctionExpression(callback) || callback.asteriskToken === undefined)
 
-export const freshName = (ctx: FixContext, stem: string): string => {
-  const used = new Set(collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier).map((name) => name.text))
+export const freshName = async (ctx: FixContext, stem: string): Promise<string> => {
+  const used = new Set((await collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier)).map((name) => name.text))
   let name = stem
   for (let suffix = 2; used.has(name); suffix++) name = `${stem}${suffix}`
   return name
@@ -215,7 +209,7 @@ export const newlineNear = (ctx: FixContext, offset: number): string => {
 }
 
 /** Insert a final statement without replacing the block's comments, spacing, or line endings. */
-export const appendStatement = (ctx: FixContext, block: import("typescript").Block, statement: string): TextEdit => {
+export const appendStatement = (ctx: FixContext, block: import("../lang/ts").Block, statement: string): TextEdit => {
   const text = ctx.sf.text
   const close = block.end - 1
   const line = ctx.sf.getLineAndCharacterOfPosition(close).line

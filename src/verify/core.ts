@@ -1,3 +1,4 @@
+import { readSource } from "../lang/sources"
 // Core verification facade wiring lazy EngineProviders, shared TS AST cache, and zero-lsc proveUiMachineSource.
 import type { EngineProviders } from "../kernel/runner"
 import { createPluginAstSync } from "../plugins/ast"
@@ -35,9 +36,10 @@ export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): Engine
   const tsMod = opts.ts
   return {
     solverVersionTag: "lazy",
+    source: readSource,
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.astCache !== undefined ? { astCache: opts.astCache } : {}),
-    ...(tsMod !== undefined ? { ts: tsMod, parseAst: (rel: string, source: string) => createPluginAstSync(tsMod, rel, source, undefined, opts.astCache) } : {}),
+    ...(tsMod !== undefined ? { ts: tsMod, parseAst: async (rel: string, source: string) => await createPluginAstSync(tsMod, rel, source, undefined, opts.astCache) } : {}),
     smtCheck: async (smt2, smtOpts) => {
       const res = await runZ3Smt2(smt2, {
         logic: smtOpts.logic,

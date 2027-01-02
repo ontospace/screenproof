@@ -1,4 +1,4 @@
-import type { SourceFile } from "typescript"
+import type { SourceFile } from "../lang/ts"
 import type { EffectUiSpec } from "../effect/ui-types"
 import { createEffectBindings } from "../frameworks/effect/bindings"
 import { extractFilePipelines } from "../frameworks/effect/extract"
@@ -45,7 +45,7 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
   const source = options.sourceFile?.getFullText() ?? options.source
   const ts = await loadTypeScript(options.ts)
   if (source === undefined || ts === undefined) return empty
-  const program = createDataflowProgram(ts, [{ path: options.filePath, code: source }])
+  const program = await createDataflowProgram(ts, [{ path: options.filePath, code: source }])
   const file = program.getSourceFile(options.filePath)
   if (file === undefined) return empty
   const bindings = createEffectBindings(program)
@@ -53,7 +53,7 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
   const hazards: EffectHazard[] = []
   const subjectLines: Record<string, number> = {}
   const incomplete = new Set<string>()
-  for (const pipeline of extractFilePipelines(bindings, file, options.filePath)) {
+  for (const pipeline of await extractFilePipelines(bindings, file, options.filePath)) {
     subjectLines[pipeline.id] = pipeline.line
     const outcome = runEffectModel(pipeline)
     for (const reason of outcome.incomplete) incomplete.add(`${pipeline.id}: ${reason}`)

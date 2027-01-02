@@ -24,7 +24,7 @@ const driver = (body: string, prefix = "") => ({
    })}>{state.count}</button>
  }`,
 })
-const run = (body: string, prefix = "") => verifyBailoutContracts([driver(body, prefix)])
+const run = async (body: string, prefix = "") => verifyBailoutContracts([driver(body, prefix)])
 
 test("all-path frame separates the unchanged guard from work on a fresh result", async () => {
   const safe = await run("if(!prev)return prev; const rows=mapRecords();return {...prev,rows}")
@@ -52,7 +52,7 @@ test("changing or unresolved helpers cannot earn a frame on an old-identity exit
 })
 test("the kernel rejects the abstract exit allowing an arbitrary new heap and prior identity", async () => {
   const ts = (await loadTypeScript())!
-  const f = createDataflowProgram(ts, [driver("return prev")]).getSourceFile("Widget.tsx")!
+  const f = (await createDataflowProgram(ts, [driver("return prev")])).getSourceFile("Widget.tsx")!
   const result = await decideKernel({ kernelId: "react/UpdateQueue", ruleId, proposition: frameProposition([{ fresh: false, changed: true, node: f }]) })
   expect(result.status).toBe("violated")
 })
@@ -113,7 +113,7 @@ const calendar = (edit: string) => ({
 }`,
 })
 test("summarize both normal returns of a memoized local factory through a path alias", async () => {
-  const analyze = (edit: string, config?: string) => {
+  const analyze = async (edit: string, config?: string) => {
     const files = [component, calendar(edit)]
     const all = files.map((f) => f.path)
     return getFrameworkPlugin("react")!.verify!({
@@ -135,14 +135,10 @@ test("changing only the import graph invalidates a cached program", async () => 
   const ts = (await loadTypeScript())!
   const cache = createDataflowProgramCache()
   const files = [component, calendar(""), { path: "web/deps/calendar.ts", code: "export const create=0" }]
-  const load = (dir: string) =>
-    cache.get(
-      ts,
-      projectPaths(ts, files, (path) => (path === "web/tsconfig.json" ? paths.replace("./*", dir + "/*") : undefined))
-    )
-  const one = load(".")
-  const two = load("./deps")
-  expect(one.resolveSourceFile(component.path, "@/calendar")?.fileName).toBe("/web/calendar.ts")
-  expect(two.resolveSourceFile(component.path, "@/calendar")?.fileName).toBe("/web/deps/calendar.ts")
+  const load = async (dir: string) => await cache.get(ts, await projectPaths(ts, files, (path) => (path === "web/tsconfig.json" ? paths.replace("./*", dir + "/*") : undefined)))
+  const one = await load(".")
+  const two = await load("./deps")
+  expect<string | undefined>(one.resolveSourceFile(component.path, "@/calendar")?.fileName).toBe("/web/calendar.ts")
+  expect<string | undefined>(two.resolveSourceFile(component.path, "@/calendar")?.fileName).toBe("/web/deps/calendar.ts")
   expect(cache.size()).toBe(2)
 })

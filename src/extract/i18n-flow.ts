@@ -1,4 +1,5 @@
-import type * as ts from "typescript"
+import { flatMapAsync, forEachChildAsync } from "../lang/ts/async"
+import type * as ts from "../lang/ts"
 import { allocateBinding, legacyParameter, makeEnum, nearestFunction, resolveIdentifier } from "./i18n-binding"
 import { executeLoop, executeSwitch, executeTry } from "./i18n-flow-branches"
 import { evaluate } from "./i18n-expressions"
@@ -17,20 +18,20 @@ export const completion = (state: State, kind: Completion["kind"] = "next", valu
 
 export const childScope = (ctx: Context): Context => ({ ...ctx, env: { cells: new Map(), parent: ctx.env, module: ctx.env.module } })
 
-const eachName = (ctx: Context, name: ts.BindingName, run: (identifier: ts.Identifier) => void): void => {
+const eachName = async (ctx: Context, name: ts.BindingName, run: (identifier: ts.Identifier) => Promise<unknown>): Promise<void> => {
   const { ts: api } = ctx.execution.program
-  if (api.isIdentifier(name)) run(name)
-  else for (const element of name.elements) if (api.isBindingElement(element)) eachName(ctx, element.name, run)
+  if (api.isIdentifier(name)) await run(name)
+  else for (const element of name.elements) if (api.isBindingElement(element)) await eachName(ctx, element.name!, run)
 }
 
-const hoistVars = (ctx: Context, state: State, node: ts.Node): void => {
+const hoistVars = async (ctx: Context, state: State, node: ts.Node): Promise<void> => {
   const { ts: api } = ctx.execution.program
-  const visit = (item: ts.Node): void => {
+  const visit = async (item: ts.Node): Promise<void> => {
     if (item !== node && (api.isFunctionLike(item) || api.isClassLike(item))) return
     if (api.isVariableDeclarationList(item) && !(item.flags & api.NodeFlags.BlockScoped)) {
       for (const variable of item.declarations) {
-        eachName(ctx, variable.name, (name) => {
-          const symbol = resolveIdentifier(ctx, name)
+        await eachName(ctx, variable.name, async (name) => {
+          const symbol = await resolveIdentifier(ctx, name)
           if (symbol) {
             const cell = allocateBinding(ctx, symbol, nearestFunction(ctx.env))
             if (!state.cells.has(cell)) state.cells.set(cell, undefined)
@@ -38,21 +39,21 @@ const hoistVars = (ctx: Context, state: State, node: ts.Node): void => {
         })
       }
     }
-    api.forEachChild(item, visit)
+    await forEachChildAsync(item, visit)
   }
-  visit(node)
+  await visit(node)
 }
 
-const prepareScope = (ctx: Context, state: State, statements: readonly ts.Statement[]): void => {
+const prepareScope = async (ctx: Context, state: State, statements: readonly ts.Statement[]): Promise<void> => {
   const { ts: api } = ctx.execution.program
   for (const stmt of statements) {
     if (api.isFunctionDeclaration(stmt) && stmt.body) {
-      const symbol = stmt.name ? resolveIdentifier(ctx, stmt.name) : api.getCombinedModifierFlags(stmt) & api.ModifierFlags.Default ? defaultSymbol(ctx) : undefined
+      const symbol = stmt.name ? await resolveIdentifier(ctx, stmt.name) : api.getCombinedModifierFlags(stmt) & api.ModifierFlags.Default ? await defaultSymbol(ctx) : undefined
       if (symbol) state.cells.set(allocateBinding(ctx, symbol), { kind: "closure", declaration: stmt, env: ctx.env })
     } else if (api.isVariableStatement(stmt) && stmt.declarationList.flags & api.NodeFlags.BlockScoped) {
       for (const declaration of stmt.declarationList.declarations) {
-        eachName(ctx, declaration.name, (name) => {
-          const symbol = resolveIdentifier(ctx, name)
+        await eachName(ctx, declaration.name, async (name) => {
+          const symbol = await resolveIdentifier(ctx, name)
           if (symbol) allocateBinding(ctx, symbol)
         })
       }
@@ -60,34 +61,30 @@ const prepareScope = (ctx: Context, state: State, statements: readonly ts.Statem
   }
 }
 
-const defaultSymbol = (ctx: Context): ts.Symbol | undefined => {
+const defaultSymbol = async (ctx: Context): Promise<ts.Symbol | undefined> => {
   const { checker } = ctx.execution.program
-  const source = checker.getSymbolAtLocation(ctx.env.module)
-  return source ? checker.getExportsOfModule(source).find((sym) => sym.getName() === "default") : undefined
+  const source = await checker.getSymbolAtLocation(ctx.env.module)
+  return source ? (await checker.getExportsOfModule(source)).find((sym) => sym.getName() === "default") : undefined
 }
 
-export const executeList = (ctx: Context, state: State, statements: readonly ts.Statement[], scoped = false): Completion[] => {
+export const executeList = async (ctx: Context, state: State, statements: readonly ts.Statement[], scoped = false): Promise<Completion[]> => {
   const scope = scoped ? childScope(ctx) : ctx
-  prepareScope(scope, state, statements)
+  await prepareScope(scope, state, statements)
   let current = [completion(state)]
   for (const stmt of statements) {
-    current = cap(
-      scope,
-      stmt,
-      current.flatMap((row) => (row.kind === "next" ? executeStatement(scope, row.state, stmt) : [row]))
-    )
+    current = cap(scope, stmt, await flatMapAsync(current, async (row) => (row.kind === "next" ? await executeStatement(scope, row.state, stmt) : [row])))
     if (current.every((row) => row.kind !== "next")) break
   }
   return current
 }
 
-export const executeSourceFile = (ctx: Context, state: State): Completion[] => {
+export const executeSourceFile = async (ctx: Context, state: State): Promise<Completion[]> => {
   const file = ctx.env.module
-  hoistVars(ctx, state, file)
-  return executeList(ctx, state, file.statements)
+  await hoistVars(ctx, state, file)
+  return await executeList(ctx, state, file.statements)
 }
 
-export const executeDeclarations = (ctx: Context, state: State, list: ts.VariableDeclarationList): Completion[] => {
+export const executeDeclarations = async (ctx: Context, state: State, list: ts.VariableDeclarationList): Promise<Completion[]> => {
   const { ts: api, checker } = ctx.execution.program
   const isVar = (list.flags & api.NodeFlags.BlockScoped) === 0
   let paths = [completion(state)]
@@ -95,19 +92,19 @@ export const executeDeclarations = (ctx: Context, state: State, list: ts.Variabl
     paths = cap(
       ctx,
       decl,
-      paths.flatMap((entry) => {
+      await flatMapAsync(paths, async (entry) => {
         if (entry.kind !== "next") return [entry]
         const declared = api.isVariableStatement(list.parent) && list.parent.modifiers?.some((modifier) => modifier.kind === api.SyntaxKind.DeclareKeyword) === true
         if (!decl.initializer && isVar && !declared) return [entry]
         const evaluated = decl.initializer
-          ? evaluate(ctx, entry.state, decl.initializer)
+          ? await evaluate(ctx, entry.state, decl.initializer)
           : declared
-            ? typedInput(ctx, entry.state, decl, decl.name.getText(), checker.getTypeAtLocation(decl.name))
+            ? await typedInput(ctx, entry.state, decl, decl.name.getText(), await checker.getTypeAtLocation(decl.name))
             : [{ state: entry.state, value: undefined }]
-        return evaluated.flatMap((row) =>
+        return await flatMapAsync(evaluated, async (row) =>
           row.thrown
             ? [completion(row.state, "throw", row.value)]
-            : bindPattern(ctx, row.state, decl.name, row.value, isVar).map((result) => completion(result.state, result.thrown ? "throw" : "next", result.value))
+            : (await bindPattern(ctx, row.state, decl.name, row.value, isVar)).map((result) => completion(result.state, result.thrown ? "throw" : "next", result.value))
         )
       })
     )
@@ -115,49 +112,49 @@ export const executeDeclarations = (ctx: Context, state: State, list: ts.Variabl
   return paths
 }
 
-const executeStatement = (ctx: Context, state: State, stmt: ts.Statement): Completion[] => {
+const executeStatement = async (ctx: Context, state: State, stmt: ts.Statement): Promise<Completion[]> => {
   const { ts: api } = ctx.execution.program
   if (!budget(ctx, stmt)) return []
-  if (api.isBlock(stmt)) return executeList(ctx, state, stmt.statements, true)
-  if (api.isVariableStatement(stmt)) return executeDeclarations(ctx, state, stmt.declarationList)
-  if (api.isExpressionStatement(stmt)) return evaluate(ctx, state, stmt.expression).map((row) => completion(row.state, row.thrown ? "throw" : "next", row.value))
+  if (api.isBlock(stmt)) return await executeList(ctx, state, stmt.statements, true)
+  if (api.isVariableStatement(stmt)) return await executeDeclarations(ctx, state, stmt.declarationList)
+  if (api.isExpressionStatement(stmt)) return (await evaluate(ctx, state, stmt.expression)).map((row) => completion(row.state, row.thrown ? "throw" : "next", row.value))
   if (api.isReturnStatement(stmt) || api.isThrowStatement(stmt)) {
-    const result = stmt.expression ? evaluate(ctx, state, stmt.expression) : [{ state, value: undefined }]
+    const result = stmt.expression ? await evaluate(ctx, state, stmt.expression) : [{ state, value: undefined }]
     return result.map((row) => completion(row.state, row.thrown || api.isThrowStatement(stmt) ? "throw" : "return", row.value))
   }
   if (api.isIfStatement(stmt)) {
     return cap(
       ctx,
       stmt,
-      evaluate(ctx, state, stmt.expression).flatMap((guard) => {
+      await flatMapAsync(await evaluate(ctx, state, stmt.expression), async (guard) => {
         if (guard.thrown) return [completion(guard.state, "throw", guard.value)]
-        const then = assume(ctx, guard.state, guard.value, true, stmt.expression).flatMap((branch) => executeStatement(ctx, branch, stmt.thenStatement))
-        const otherwise = assume(ctx, guard.state, guard.value, false, stmt.expression).flatMap((branch) =>
-          stmt.elseStatement ? executeStatement(ctx, branch, stmt.elseStatement) : [completion(branch)]
+        const then = await flatMapAsync(assume(ctx, guard.state, guard.value, true, stmt.expression), async (branch) => await executeStatement(ctx, branch, stmt.thenStatement))
+        const otherwise = await flatMapAsync(assume(ctx, guard.state, guard.value, false, stmt.expression), async (branch) =>
+          stmt.elseStatement ? await executeStatement(ctx, branch, stmt.elseStatement) : [completion(branch)]
         )
         return [...then, ...otherwise]
       })
     )
   }
-  if (api.isTryStatement(stmt)) return executeTry(ctx, state, stmt, executeStatement)
-  if (api.isSwitchStatement(stmt)) return executeSwitch(ctx, state, stmt)
-  if (api.isIterationStatement(stmt, false)) return executeLoop(ctx, state, stmt, executeStatement)
+  if (api.isTryStatement(stmt)) return await executeTry(ctx, state, stmt, executeStatement)
+  if (api.isSwitchStatement(stmt)) return await executeSwitch(ctx, state, stmt)
+  if (api.isIterationStatement(stmt, false)) return await executeLoop(ctx, state, stmt, executeStatement)
   if (api.isBreakStatement(stmt)) return [completion(state, "break", undefined, stmt.label?.text)]
   if (api.isContinueStatement(stmt)) return [completion(state, "continue", undefined, stmt.label?.text)]
   if (api.isLabeledStatement(stmt)) {
     const rows = api.isIterationStatement(stmt.statement, false)
-      ? executeLoop(ctx, state, stmt.statement, executeStatement, stmt.label.text)
-      : executeStatement(ctx, state, stmt.statement)
+      ? await executeLoop(ctx, state, stmt.statement, executeStatement, stmt.label.text)
+      : await executeStatement(ctx, state, stmt.statement)
     return rows.map((row) => (row.kind === "break" && row.label === stmt.label.text ? completion(row.state) : row))
   }
   if (api.isEnumDeclaration(stmt)) {
-    const symbol = resolveIdentifier(ctx, stmt.name)
-    if (symbol) state.cells.set(allocateBinding(ctx, symbol), makeEnum(ctx, state, stmt))
+    const symbol = await resolveIdentifier(ctx, stmt.name)
+    if (symbol) state.cells.set(allocateBinding(ctx, symbol), await makeEnum(ctx, state, stmt))
     return [completion(state)]
   }
   if (api.isExportAssignment(stmt)) {
-    const symbol = defaultSymbol(ctx)
-    return evaluate(ctx, state, stmt.expression).map((row) => {
+    const symbol = await defaultSymbol(ctx)
+    return (await evaluate(ctx, state, stmt.expression)).map((row) => {
       if (row.thrown) return completion(row.state, "throw", row.value)
       if (symbol) row.state.cells.set(allocateBinding(ctx, symbol), row.value)
       return completion(row.state)
@@ -178,19 +175,19 @@ const executeStatement = (ctx: Context, state: State, stmt: ts.Statement): Compl
   return [completion(state)]
 }
 
-const executeFunction = (caller: Context, start: State, row: Step, closure: Closure, ctx: Context): Step[] => {
+const executeFunction = async (caller: Context, start: State, row: Step, closure: Closure, ctx: Context): Promise<Step[]> => {
   const { ts: api } = caller.execution.program
   if (row.thrown) return [row]
   const body = closure.declaration.body
   if (!body) return [{ state: row.state, value: opaque("unavailable helper body") }]
   const async = !!(api.getCombinedModifierFlags(closure.declaration) & api.ModifierFlags.Async)
   const result = api.isBlock(body)
-    ? executeList(ctx, row.state, body.statements).map((item) => ({
+    ? (await executeList(ctx, row.state, body.statements)).map((item) => ({
         state: item.state,
         value: item.kind === "next" ? undefined : item.value,
         ...(item.kind === "throw" ? { thrown: true as const } : {}),
       }))
-    : evaluate(ctx, row.state, body)
+    : await evaluate(ctx, row.state, body)
   if (!async) return result
   return result.map((item): Step => {
     const before = ctx.asyncFrame === undefined ? undefined : item.state.firstAwaits.get(ctx.asyncFrame)
@@ -217,7 +214,7 @@ const executeFunction = (caller: Context, start: State, row: Step, closure: Clos
   })
 }
 
-const invoke = (caller: Context, state: State, callSite: ts.Node, closure: Closure, args: readonly Value[] | undefined, receiver?: Value): Step[] => {
+const invoke = async (caller: Context, state: State, callSite: ts.Node, closure: Closure, args: readonly Value[] | undefined, receiver?: Value): Promise<Step[]> => {
   const { ts: api, checker } = caller.execution.program
   const decl = closure.declaration
   if (caller.depth >= MAX_CALL_DEPTH) {
@@ -241,10 +238,10 @@ const invoke = (caller: Context, state: State, callSite: ts.Node, closure: Closu
     ...(caller.catchUnknown ? { catchUnknown: true } : {}),
   }
   if (api.isFunctionExpression(decl) && decl.name) {
-    const symbol = resolveIdentifier(ctx, decl.name)
+    const symbol = await resolveIdentifier(ctx, decl.name)
     if (symbol) state.cells.set(allocateBinding(ctx, symbol), closure)
   }
-  if (decl.body) hoistVars(ctx, state, decl.body)
+  if (decl.body) await hoistVars(ctx, state, decl.body)
   state.path = [...state.path, `${at(ctx, decl)} enter`]
   let rows: Step[] = [{ state, value: undefined }]
   for (const [index, parameter] of decl.parameters.entries()) {
@@ -252,7 +249,7 @@ const invoke = (caller: Context, state: State, callSite: ts.Node, closure: Closu
     rows = cap(
       ctx,
       parameter,
-      rows.flatMap((row): Step[] => {
+      await flatMapAsync(rows, async (row): Promise<Step[]> => {
         if (row.thrown) return [row]
         let values: Step[]
         if (args) {
@@ -260,27 +257,23 @@ const invoke = (caller: Context, state: State, callSite: ts.Node, closure: Closu
         } else if (legacyParameter(ctx, parameter)) {
           values = [{ state: row.state, value: legacyParameter(ctx, parameter) }]
         } else {
-          const type = checker.getTypeAtLocation(parameter.name)
+          const type = await checker.getTypeAtLocation(parameter.name)
           const name = api.isIdentifier(parameter.name) ? parameter.name.text : `parameter${index + 1}`
-          values = typedInput(ctx, row.state, parameter, name, type)
+          values = await typedInput(ctx, row.state, parameter, name, type)
           if (parameter.initializer && values.every((item) => item.value !== undefined)) values.unshift({ state: fork(row.state), value: undefined })
         }
-        return values.flatMap((item) => {
-          const initialized = item.value === undefined && parameter.initializer ? evaluate(ctx, item.state, parameter.initializer) : [item]
-          return initialized.flatMap((input) => (input.thrown ? [input] : bindPattern(ctx, input.state, parameter.name, input.value)))
+        return await flatMapAsync(values, async (item) => {
+          const initialized = item.value === undefined && parameter.initializer ? await evaluate(ctx, item.state, parameter.initializer) : [item]
+          return await flatMapAsync(initialized, async (input) => (input.thrown ? [input] : await bindPattern(ctx, input.state, parameter.name, input.value)))
         })
       })
     )
   }
-  return cap(
-    ctx,
-    callSite,
-    rows.flatMap((row) => executeFunction(caller, externalInitial, row, closure, ctx))
-  )
+  return cap(ctx, callSite, await flatMapAsync(rows, async (row) => await executeFunction(caller, externalInitial, row, closure, ctx)))
 }
 
-export const invokeClosure = (ctx: Context, state: State, callSite: ts.Node, closure: Closure, args: readonly Value[], receiver?: Value): Step[] =>
-  invoke(ctx, state, callSite, closure, args, receiver)
+export const invokeClosure = async (ctx: Context, state: State, callSite: ts.Node, closure: Closure, args: readonly Value[], receiver?: Value): Promise<Step[]> =>
+  await invoke(ctx, state, callSite, closure, args, receiver)
 
-export const invokeExternalClosure = (ctx: Context, state: State, closure: Closure, receiver?: Value): Step[] =>
-  invoke(ctx, state, closure.declaration, closure, undefined, receiver)
+export const invokeExternalClosure = async (ctx: Context, state: State, closure: Closure, receiver?: Value): Promise<Step[]> =>
+  await invoke(ctx, state, closure.declaration, closure, undefined, receiver)

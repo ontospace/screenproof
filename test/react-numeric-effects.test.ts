@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { verifyReactComponent } from "../src/verify/react"
 
-const schedule = (dependency: string) =>
+const schedule = async (dependency: string) =>
   verifyReactComponent(`
   import {useEffect, useState} from 'react'
   export function Meter() {
@@ -23,7 +23,7 @@ test("capping an output cannot stop a cascade driven by a separate counter", asy
   expect(cold.findings.filter((x) => x.severity === "error")).toEqual([])
 })
 test("round, min and max retain negative zero, and NaN stops a SameValue update", async () => {
-  const run = (next: string) =>
+  const run = async (next: string) =>
     verifyReactComponent(`import {useState, useEffect} from "react"
   export function C(){ const [x,setX]=useState(0)
     useEffect(()=>{setX(${next})},[x])

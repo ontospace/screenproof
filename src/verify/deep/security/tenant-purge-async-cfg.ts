@@ -1,5 +1,5 @@
 // Real async-callback CFG-to-SMT2 lowering and Z3 model witness extraction for tenant-purge.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { lineOf } from "../../ast-utils"
 import { emitBoundaryVarConstraint } from "./tenant-purge-boundary-smt"
 import { isLoopNode, isLoopStatement, lower, unwrapExpr, type BoundaryVarFacts, type TenantKeySite } from "./tenant-purge-paths"

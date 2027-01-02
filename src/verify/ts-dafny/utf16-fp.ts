@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { cannotEncode, term, type Term } from "./number-order"
 import type { IrBinOp, IrExpr } from "./types"
 import { utf16OperatedPositions } from "./utf16-operands"
@@ -12,17 +13,17 @@ const TAGGED_COMPARISONS: Readonly<Partial<Record<string, IrBinOp>>> = {
  * Compare its integer part with the tagged payload, retaining the sign
  * of the discarded fraction and the distinction between NaN and a value.
  */
-export const numericUtf16Comparison = (
+export const numericUtf16Comparison = async (
   name: string,
   args: readonly IrExpr[],
-  value: (e: IrExpr) => Term,
+  value: (e: IrExpr) => Term | Promise<Term>,
   fp: boolean,
   compare: (op: IrBinOp, x: Term, y: Term) => Term
-): Term | undefined => {
+): Promise<Term | undefined> => {
   const op = TAGGED_COMPARISONS[name]
   if (op === undefined || args.length !== 2) return undefined
   const wrapped = args.map((arg) => (arg.kind === "call" && arg.name === "SpUtf16NumberFromInt" ? arg.args[0] : undefined))
-  const values = wrapped.map((arg) => (arg === undefined ? undefined : value(arg)))
+  const values = await mapAsync(wrapped, async (arg) => (arg === undefined ? undefined : await value(arg)))
   const [left, right] = values
   const leftIsFloat = left?.form === "rank"
   const rightIsFloat = right?.form === "rank"
@@ -31,7 +32,7 @@ export const numericUtf16Comparison = (
   const float = leftIsFloat ? left : right!
   const other = leftIsFloat ? right : left
   if (other && other.form !== "integer") return cannotEncode()
-  const tagged: IrExpr = other === undefined ? value(args[leftIsFloat ? 1 : 0]!).expr : { kind: "call", name: "SpUtf16NumberFromInt", args: [other.expr] }
+  const tagged: IrExpr = other === undefined ? (await value(args[leftIsFloat ? 1 : 0]!)).expr : { kind: "call", name: "SpUtf16NumberFromInt", args: [other.expr] }
   // The tagged side is always an integral value or NaN. Preserve all
   // fractions and infinities in the other operand, on either side of <.
   if (!fp) {

@@ -1,6 +1,18 @@
 import { lstatSync, readdirSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path"
-import type { TsModule } from "../ast-utils"
+import { createModuleHost, ModuleKind, ModuleResolutionKind, type CompilerOptions } from "../../lang/ts"
+import { isScriptFile } from "../script-files"
+
+const PACKAGE_OPTIONS: CompilerOptions = { module: ModuleKind.ESNext, moduleResolution: ModuleResolutionKind.Bundler, resolvePackageJsonExports: true }
+
+// A proof needs the implementation. Without declarations and their export
+// condition, resolution can only reach a source file.
+const DECLARATION = /\.d\.[cm]?ts$/
+const withoutTypes = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(withoutTypes)
+  if (!value || typeof value !== "object") return value
+  return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => (/^(?:types(?:@.*)?|typings|typesVersions)$/.test(key) ? [] : [[key, withoutTypes(item)]])))
+}
 
 type Read = (path: string) => string | undefined
 const child = (parent: string, path: string) => {
@@ -21,7 +33,7 @@ const manifest = (dir: string, read: Read) => {
 
 // A workspace import must refer to a declared package of the enclosing
 // project. Never substitute a homonymous local module for an installed copy.
-export const workspaceResolver = (ts: TsModule, read: Read, virtual?: ReadonlyMap<string, string>, disk = true) => {
+export const workspaceResolver = (read: Read, virtual?: ReadonlyMap<string, string>, disk = true) => {
   const projects = new Map<string, Map<string, string | null> | undefined>()
   const members = (root: string) => {
     if (projects.has(root)) return projects.get(root)
@@ -69,7 +81,7 @@ export const workspaceResolver = (ts: TsModule, read: Read, virtual?: ReadonlyMa
     projects.set(root, found)
     return found
   }
-  return (from: string, spec: string) => {
+  return async (from: string, spec: string) => {
     if (!/^(?:@[\w.-]+\/)?[\w-][\w.-]*(?:\/[^\\]+)?$/.test(spec) || spec.split("/").some((step) => step === ".." || step === ".")) return
     const name = spec
       .split("/")
@@ -103,7 +115,7 @@ export const workspaceResolver = (ts: TsModule, read: Read, virtual?: ReadonlyMa
     const map = (path: string) => (child(location, resolve(path)) ? resolve(pkg, relative(location, resolve(path))) : undefined)
     const content = (path: string) => {
       const file = map(path)
-      if (!file) return
+      if (!file || DECLARATION.test(file)) return
       if (disk) {
         try {
           if (!child(realpathSync(pkg), realpathSync(file))) return
@@ -111,15 +123,13 @@ export const workspaceResolver = (ts: TsModule, read: Read, virtual?: ReadonlyMa
           return
         }
       }
-      return read(file)
+      if (file !== resolve(pkg, "package.json")) return read(file)
+      const entry = manifest(pkg, read)
+      return entry && JSON.stringify(withoutTypes(entry))
     }
-    const resolved = ts.resolveModuleName(
-      spec,
-      from,
-      { moduleResolution: ts.ModuleResolutionKind.Bundler, noDtsResolution: true, resolvePackageJsonExports: true },
-      { readFile: content, fileExists: (path) => content(path) !== undefined }
-    ).resolvedModule
-    if (!resolved || !/\.[cm]?tsx?$/.test(resolved.resolvedFileName) || /\.d\.[cm]?ts$/.test(resolved.resolvedFileName)) return
+    const host = createModuleHost(content)
+    const resolved = await host.resolve(spec, dirname(from), PACKAGE_OPTIONS).finally(host.dispose)
+    if (!resolved || !isScriptFile(resolved.resolvedFileName)) return
     return map(resolved.resolvedFileName)
   }
 }

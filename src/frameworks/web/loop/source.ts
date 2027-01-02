@@ -1,4 +1,6 @@
-import type { Node, SourceFile } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import type { Node, SourceFile } from "../../../lang/ts"
+import { readStyles, styleGapFindings } from "../../../kernel/sources"
 import type { SourceBatch, SourceInput } from "../../../standard/define"
 import { readCssDocument, type CssDocument } from "../../../extract/css/document"
 import type { CssSource } from "../../../extract/css/syntax"
@@ -55,23 +57,23 @@ const triggers = new Map<string, readonly LoopRule[]>([
   ["Date", [DRIFT]],
 ])
 
-const candidates = (df: DataflowProgram, input: SourceFile): LoopCandidate[] => {
+const candidates = async (df: DataflowProgram, input: SourceFile): Promise<LoopCandidate[]> => {
   const { ts } = df
   const result: LoopCandidate[] = []
-  const walk = (node: Node): void => {
+  const walk = async (node: Node): Promise<void> => {
     if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
       const ids = triggers.get(node.text)
       const parent = node.parent
       if (ids !== undefined) {
         const member = (ts.isPropertyAccessExpression(parent) && parent.name === node) || (ts.isElementAccessExpression(parent) && parent.argumentExpression === node)
-        if (member || (ts.isIdentifier(node) && ambient(df, node))) result.push({ node: member ? parent : node, rules: ids, hostName: node.text })
+        if (member || (ts.isIdentifier(node) && (await ambient(df, node)))) result.push({ node: member ? parent : node, rules: ids, hostName: node.text })
       }
     }
     if (ts.isAwaitExpression(node)) result.push({ node, rules: [REJECT, CAUSE] })
     if (ts.getJSDocTags(node).some((tag) => tag.tagName.text === "screenproof-no-effects")) result.push({ node, rules: [CAUSE] })
-    ts.forEachChild(node, walk)
+    await forEachChildAsync(node, walk)
   }
-  walk(input)
+  await walk(input)
   return result
 }
 
@@ -80,13 +82,7 @@ interface Page {
   readonly document?: CssDocument
 }
 
-const parsePage = (
-  path: string,
-  html: string,
-  asset: Project["asset"],
-  inline: SourceInput[],
-  stylesheet: ReadonlyMap<string, { readonly filePath: string; readonly source: string }>
-): Page => {
+const parsePage = (path: string, html: string, asset: Project["asset"], inline: SourceInput[], stylesheet: ReadonlyMap<string, CssSource>): Page => {
   const parsed = readCssDocument({ filePath: path, source: html }, stylesheet, { allowInlineStyle: true, collectText: true })
   if (parsed === undefined) return { plan: { path, scripts: [], incomplete: "The HTML document cannot be lowered into a closed local tree." } }
   const scripts: Script[] = []
@@ -122,7 +118,7 @@ const parsePage = (
   return { document: parsed, plan: { path, scripts: [...scripts, ...deferred], ...(incomplete === undefined ? {} : { incomplete }) } }
 }
 
-export const lowerProject = (ctx: SourceBatch): LoopProject => {
+export const lowerProject = async (ctx: SourceBatch): Promise<LoopProject> => {
   const files = new Set(ctx.codeFiles.map(({ path }) => path))
   const dependency: Project["dependency"] = (owner, reference) => resolveLocalTsImport(owner, reference, files)
   const asset: Project["asset"] = (owner, reference) => {
@@ -133,7 +129,8 @@ export const lowerProject = (ctx: SourceBatch): LoopProject => {
   const inline: SourceInput[] = []
   const pages: Page[] = []
   const digestInput = [...ctx.codeFiles]
-  const stylesheet = new Map(ctx.cssFiles.map(({ path, content }) => [path, { filePath: path, source: content }]))
+  const styles = await readStyles(ctx.opts)
+  const stylesheet = new Map(styles.files.map((file) => [file.filePath, file]))
   for (const path of ctx.opts.project.files) {
     if (!path.endsWith(".html") && !path.endsWith(".htm")) continue
     const html = ctx.opts.project.readFile(path)
@@ -142,7 +139,7 @@ export const lowerProject = (ctx: SourceBatch): LoopProject => {
       pages.push(parsePage(path, html, asset, inline, stylesheet))
     }
   }
-  digestInput.push(...ctx.cssFiles.map(({ path, content }) => ({ path, code: content })))
+  digestInput.push(...styles.files.map(({ filePath, source }) => ({ path: filePath, code: source })))
   const scriptUrls = new Map<string, string>()
   const moduleScripts = new Set<string>()
   const documents = new Map<string, DocumentPlan>()
@@ -155,21 +152,21 @@ export const lowerProject = (ctx: SourceBatch): LoopProject => {
   }
   for (const item of inline) files.add(item.path)
   const inputs = [...ctx.codeFiles, ...inline].map((file) => (moduleScripts.has(file.path) ? { ...file, code: file.code + "\nexport {};\n" } : file))
-  const df = getOrCreateDataflowProgram(ctx.ts, inputs)
+  const df = await getOrCreateDataflowProgram(ctx.ts, inputs)
   const scanned = new Map<string, LoopCandidate[]>()
   const links = new Map<string, string[]>()
   const dependencies = new Set<string>()
   for (const file of files) {
     const source = df.getSourceFile(file)
     if (source === undefined) continue
-    scanned.set(file, candidates(df, source))
+    scanned.set(file, await candidates(df, source))
     const resolved = imports(df, source).flatMap((reference) => dependency(file, reference) ?? [])
     links.set(file, resolved)
     for (const dep of resolved) dependencies.add(dep)
   }
   const visited = new Set<string>()
   const loopScenes: LoopScene[] = []
-  const append = ({ plan, document }: Page, entry?: string): void => {
+  const append = async ({ plan, document }: Page, entry?: string): Promise<void> => {
     const paths = new Set<string>([plan.path])
     const walk = (path: string): void => {
       if (visited.has(path) && paths.has(path)) return
@@ -181,15 +178,21 @@ export const lowerProject = (ctx: SourceBatch): LoopProject => {
     const selected = [...paths].flatMap((path) => scanned.get(path) ?? [])
     if (selected.length === 0) return
     const wallClock = selected.some(({ hostName }) => hostName === "Date")
-    const quotient = closedNumberSlots(df, paths, scriptUrls)
+    const quotient = await closedNumberSlots(df, paths, scriptUrls)
     loopScenes.push({ plan, paths, wallClock, quotient, candidates: selected, ...(document === undefined ? {} : { document }), ...(entry === undefined ? {} : { entry }) })
   }
-  for (const page of pages) append(page)
+  for (const page of pages) await append(page)
   const ordered = [...files].sort((a, b) => Number(dependencies.has(a)) - Number(dependencies.has(b)))
   for (const file of ordered) {
     if (visited.has(file)) continue
     const source = df.getSourceFile(file)
-    if (source !== undefined) append({ plan: { path: file, scripts: [{ path: file, module: df.ts.isExternalModule(source) }] } }, file)
+    if (source !== undefined) await append({ plan: { path: file, scripts: [{ path: file, module: df.ts.isExternalModule(source) }] } }, file)
+  }
+  // Only a page with stylesheets reads styles, so only its rules depend on an unread file.
+  const readers = loopScenes.flatMap(({ document, candidates: sites }) => (document === undefined || document.sheets.length === 0 ? [] : sites.flatMap(({ rules }) => rules)))
+  if (readers.length > 0) {
+    ctx.findings.push(...styleGapFindings(ctx.opts, styles.gaps, readers))
+    ctx.trustBoundary.push(...styles.trustBoundary)
   }
   return { df, files, scriptUrls, documents, dependency, asset, digestInput, loopScenes, stylesheets: [...stylesheet.values()], scenes: [] }
 }

@@ -4,7 +4,7 @@ import { decideKernel } from "../src/verify/kernel-decision"
 
 const code = "concurrent-use-promise-livelock"
 const ruleId = "deep/react/" + code
-const run = (line: string) =>
+const run = async (line: string) =>
   verifyReactTreeDeep(
     [
       {

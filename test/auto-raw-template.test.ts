@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { replayBranchInputs } from "../src/verify/auto-proof/float-replay"
 
 const file = "src/pattern.ts"
-const trace = (code: string, inputs: string[]) =>
+const trace = async (code: string, inputs: string[]) =>
   replayBranchInputs(
     [{ path: file, code }],
     inputs.map((arg) => ({ file, exportName: "probe", args: [arg] }))

@@ -11,7 +11,7 @@ import type { Fiber, TreePath } from "./runtime"
 
 const FLIGHT = "react-flight-non-serializable-prop"
 
-const directive = (rt: Fiber["rt"], statements: readonly import("typescript").Statement[], name: string): boolean => {
+const directive = (rt: Fiber["rt"], statements: readonly import("../../../lang/ts").Statement[], name: string): boolean => {
   const { ts } = rt.program
   for (const first of statements) {
     if (!ts.isExpressionStatement(first) || !ts.isStringLiteral(first.expression)) return false
@@ -22,7 +22,7 @@ const directive = (rt: Fiber["rt"], statements: readonly import("typescript").St
 
 const serverAction = (rt: Fiber["rt"], fn: Extract<Value, { kind: "function" }>["node"]) => {
   const { ts } = rt.program
-  const has = (kind: import("typescript").SyntaxKind) => ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === kind)
+  const has = (kind: import("../../../lang/ts").SyntaxKind) => ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === kind)
   if (!has(ts.SyntaxKind.AsyncKeyword)) return false
   if (fn.body !== undefined && ts.isBlock(fn.body) && directive(rt, fn.body.statements, "use server")) return true
   if (!directive(rt, fn.getSourceFile().statements, "use server")) return false

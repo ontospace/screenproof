@@ -1,5 +1,5 @@
 import { TextDecoder, TextEncoder } from "node:util"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { emit, emitter } from "./emitter"
 import { FILE, RuntimeThrow, callable, constructor, isRef, isText, seq, textOf, type TextPart, type Value } from "./model"
 import { objectOption, type Vm } from "./vm"
@@ -155,7 +155,7 @@ export const invokeProcess = (vm: Vm, method: string, args: readonly Value[], no
   const child = emitter(r, "EventEmitter")
   const callback = args.find(callable)
   if (callback !== undefined || method === "spawn") {
-    const completion = r.internal("internal child completion", [child, callback], function* () {
+    const completion = r.internal("internal child completion", [child, callback], async function* () {
       const failed = r.choose("child exit", 2) === 1
       const error = failed ? r.error("Child exited with code 1", "1") : null
       yield* emit(vm, child, "exit", [failed ? 1 : 0, null], node)

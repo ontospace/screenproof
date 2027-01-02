@@ -26,8 +26,7 @@ export class TextInputs {
     const next = new Set<string>()
     let progress = false
     const last = input.at(-1)
-    let start = input.length
-    while (start && input[start - 1] === last) start--
+    const start = last === undefined ? 0 : input.split("").findLastIndex((ch) => ch !== last) + 1
     const append = (text: string) => {
       if (text.length <= STEP_LIMIT && !this.cases.has(text)) next.add(text)
     }

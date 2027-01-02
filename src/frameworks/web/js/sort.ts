@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { fork, isKind, noProperties, num, SORT, step, unknown, widen, type Engine, type Frame, type State, type Steps, type Value } from "./model"
 import { all, and, choose, compare, constant, implies, inputTerm, negate, printNumber, sign, type Num, type Witness } from "./numeric"
 import { jsnum, sequence } from "./obligations"
@@ -10,9 +10,9 @@ interface PairResult {
   readonly sign: Num
 }
 const capturedMutation = "Comparator changes captured state."
-const projectPair = (engine: Engine, s: State, f: Frame, n: Node, comparator: Value, a: Num, b: Num): PairResult | string => {
+const projectPair = async (engine: Engine, s: State, f: Frame, n: Node, comparator: Value, a: Num, b: Num): Promise<PairResult | string> => {
   const start = fork(s, constant<boolean>(true))
-  const paths = engine.invoke(comparator, [num(a), num(b)], undefined, start, { ...f, pure: true }, n)
+  const paths = await engine.invoke(comparator, [num(a), num(b)], undefined, start, { ...f, pure: true }, n)
   if (paths.length === 0 || paths.length > 32) return "Comparator lowering exceeded 32 feasible branch alternatives."
   let raw: Num | undefined
   for (const { state, value } of paths.toReversed()) {
@@ -49,7 +49,7 @@ const lawFailure = (a: number, b: number, c: number, aa: number, ab: number, ba:
   return undefined
 }
 
-export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Value, comparator: Value, copy: boolean): Steps => {
+export const sortCall = async (e: Engine, s: State, f: Frame, site: Node, receiver: Value, comparator: Value, copy: boolean): Promise<Steps> => {
   const { model } = e
   const array = isKind(receiver, "ref") ? s.heap.get(receiver.id) : undefined
   const elements = array?.elements
@@ -88,10 +88,10 @@ export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Va
     for (const left of values) {
       const row = new Map<Num, PairResult>()
       for (const right of values) {
-        const compared = projectPair(e, s, f, site, comparator, left, right)
+        const compared = await projectPair(e, s, f, site, comparator, left, right)
         if (typeof compared === "string") {
           if (compared === capturedMutation && isKind(receiver, "ref") && isKind(comparator, "function") && values.every((value) => value.literal !== undefined)) {
-            sortEffects(e, s, f, site, receiver, values, comparator)
+            await sortEffects(e, s, f, site, receiver, values, comparator)
             return step(widen(s, "The effectful comparator leaves implementation-dependent captured state after sorting."), unknown("Effectful sort result is unresolved."))
           }
           model.issue(SORT, site, compared)
@@ -112,7 +112,7 @@ export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Va
           )
         )
       )
-      const replay = (): Record<string, unknown> | undefined => {
+      const replay = async (): Promise<Record<string, unknown> | undefined> => {
         for (const a of values)
           for (const b of values)
             for (const c of values) {
@@ -130,7 +130,7 @@ export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Va
         evidence: { model: "explicit binary64 sort domain", domain: values.map((v) => printNumber(v.literal!)), comparisonTable: matrix },
         replay,
       })
-      if (replay() !== undefined) return step(widen(s, "An inconsistent comparator leaves implementation-dependent sort order."), unknown("Inconsistent sort result."))
+      if ((await replay()) !== undefined) return step(widen(s, "An inconsistent comparator leaves implementation-dependent sort order."), unknown("Inconsistent sort result."))
       const sorted = elements.toSorted((a, b) => (isKind(a, "number") && isKind(b, "number") ? pair(a.term, b.term).sign.literal! : 0))
       if (!copy && isKind(receiver, "ref") && array !== undefined) s.heap.set(receiver.id, { ...array, elements: sorted })
       return step(s, copy ? model.alloc(s, { kind: "array", properties: noProperties, elements: sorted }) : receiver)
@@ -144,7 +144,7 @@ export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Va
       kind: "symbolic",
       condition,
       evidence: { model: "symbolic binary64 sort values", size: values.length },
-      replay: (w) => {
+      replay: async (w) => {
         for (const a of values)
           for (const b of values)
             for (const c of values) {
@@ -159,11 +159,11 @@ export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Va
   if (isKind(receiver, "number-array")) {
     const variables = ["a", "b", "c"].map((name) => inputTerm<number>({ id: `f${model.id()}`, name, sort: "number" }))
     const [a, b, c] = variables as [Num, Num, Num]
-    const aa = projectPair(e, s, f, site, comparator, a, a),
-      ab = projectPair(e, s, f, site, comparator, a, b),
-      ba = projectPair(e, s, f, site, comparator, b, a)
-    const bc = projectPair(e, s, f, site, comparator, b, c),
-      ac = projectPair(e, s, f, site, comparator, a, c)
+    const aa = await projectPair(e, s, f, site, comparator, a, a),
+      ab = await projectPair(e, s, f, site, comparator, a, b),
+      ba = await projectPair(e, s, f, site, comparator, b, a)
+    const bc = await projectPair(e, s, f, site, comparator, b, c),
+      ac = await projectPair(e, s, f, site, comparator, a, c)
     if (typeof aa === "string" || typeof ab === "string" || typeof ba === "string" || typeof bc === "string" || typeof ac === "string") {
       const failure = [aa, ab, ba, bc, ac].find((v) => typeof v === "string") ?? "Unresolved comparator."
       model.issue(SORT, site, failure)
@@ -175,7 +175,7 @@ export const sortCall = (e: Engine, s: State, f: Frame, site: Node, receiver: Va
       kind: "symbolic",
       condition,
       evidence: { model: "binary64 sort laws on numeric array inputs", inputArray: receiver.name },
-      replay: (w) => {
+      replay: async (w) => {
         const raw = [aa, ab, ba, bc, ac].map((p) => p.raw.eval(w))
         const signs = raw.map((n) => (n < 0 ? -1 : n > 0 ? 1 : 0))
         const failure = lawFailure(a.eval(w), b.eval(w), c.eval(w), signs[0]!, signs[1]!, signs[2]!, signs[3]!, signs[4]!)

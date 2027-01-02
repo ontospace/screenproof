@@ -1,6 +1,7 @@
 // Verifies real symbolic CFG, 2-thread interleaving, and set<string> verification across nextjs, http, db, and prisma.
-import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import { parseSource } from "../src/lang/ts/client"
+import { beforeAll, describe, expect, test } from "bun:test"
+import * as ts from "../src/lang/ts"
 import { buildDbBatchModule, verifyDbObligationsWithBayleaf } from "../src/frameworks/db/compose"
 import { extractDbObligationsFromCodeFile } from "../src/frameworks/db/extract"
 import { buildHttpBatchModule, verifyHttpObligationsWithBayleaf } from "../src/frameworks/http/compose"
@@ -13,8 +14,9 @@ import { parsePrismaSchemaText } from "../src/frameworks/prisma/schema"
 import { classifyAuthFnBody, classifyExternalAuthCall } from "../src/verify/auth-guard-analysis"
 import { formatBranchCounterexample, lowerBodyToCfg } from "../src/verify/symbolic-cfg"
 import { checkDafnyVacuity } from "../src/verify/vacuity-dafny"
+import { loadSqlParser } from "../src/lang/sql/parser"
 
-const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const parse = async (file: string, code: string): Promise<ts.SourceFile> => await parseSource(file, code)
 
 const FORBIDDEN_GROUND_PATTERNS = [
   /IsTxClientCallSafe\s*\(\s*(?:true|false)\s*\)/,
@@ -38,6 +40,8 @@ const expectCleanEnglishCe = (text: string | undefined): void => {
   expect(text).toBeDefined()
   expect(text!).not.toMatch(RAW_DAFNY_NOISE_RE)
 }
+
+beforeAll(loadSqlParser)
 
 describe("symbolic CFG, 2-thread interleaving, and set<string> verification", () => {
   test("Next.js server-action-auth emits real branch CFG and earns smt-proved on safe and buggy multi-branch actions", async () => {
@@ -66,7 +70,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  }",
       "}",
     ].join("\n")
-    const obs = extractNextjsObligations(ts, undefined, "app/actions.ts", code).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const obs = (await extractNextjsObligations(ts, undefined, "app/actions.ts", code)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(obs.length).toBe(2)
     const dfy = buildNextjsBatchModule("TestNextAuth", obs)
     expectNoGroundLemmas(dfy)
@@ -105,7 +109,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "export const badCache = (tenantId: string) => unstable_cache(async () => db.inv.findMany({ where: { tenantId } }), ['inv'])",
       "export const goodCache = unstable_cache(async (tenantId: string) => db.inv.findMany({ where: { tenantId } }), ['inv'])",
     ].join("\n")
-    const obs = extractNextjsObligations(ts, undefined, "app/flow.ts", code)
+    const obs = await extractNextjsObligations(ts, undefined, "app/flow.ts", code)
     const dfy = buildNextjsBatchModule("TestNextMisc", obs)
     expectNoGroundLemmas(dfy)
     expect(dfy).toContain("SourceCacheKey")
@@ -161,7 +165,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  res.end()",
       "})",
     ].join("\n")
-    const obs = extractHttpAstObligations(ts, parse("routes.ts", code), "routes.ts")
+    const obs = await extractHttpAstObligations(ts, await parse("routes.ts", code), "routes.ts")
     const dfy = buildHttpBatchModule("TestHttpCfg", obs)
     expectNoGroundLemmas(dfy)
     expect(dfy).toContain("StepResp(state, SendAndEnd)")
@@ -207,7 +211,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  }",
       "}",
     ].join("\n")
-    const obs = extractDbObligationsFromCodeFile(ts, undefined, "tx.ts", code)
+    const obs = await extractDbObligationsFromCodeFile(ts, undefined, "tx.ts", code)
     const dfy = buildDbBatchModule("TestDbCfg", obs)
     expectNoGroundLemmas(dfy)
     expect(dfy).toContain("ensures !bad")
@@ -224,11 +228,11 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
   }, 30_000)
 
   test("Prisma emits symbolic tx-escape CFG, 2-thread find-then-create race, and tenant predicates and sensitive field sets", async () => {
-    const schema = parsePrismaSchemaText(
+    const schema = await parsePrismaSchemaText(
       [
-        'datasource db { provider = "postgresql" }',
-        "model User { id String @id @default(cuid())\n email String @unique\n passwordHash String?\n refreshToken String? }",
-        "model Invoice { id String @id\n organizationId String\n amountCents Int }",
+        'datasource db {\n provider = "postgresql"\n}',
+        "model User {\n id String @id @default(cuid())\n email String @unique\n passwordHash String?\n refreshToken String?\n}",
+        "model Invoice {\n id String @id\n organizationId String\n amountCents Int\n}",
       ].join("\n")
     )
     const code = [
@@ -257,7 +261,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  await prisma.invoice.delete({ where: { id } })",
       "}",
     ].join("\n")
-    const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "svc.ts", code, schema)
+    const obs = await extractPrismaObligationsFromCodeFile(ts, undefined, "svc.ts", code, schema)
     const dfy = buildPrismaBatchModule("TestPrismaSym", obs)
     expectNoGroundLemmas(dfy)
     expect(dfy).toContain("if branch0 {")
@@ -299,7 +303,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     const bools = Array.from({ length: 12 }, (_, i) => `c${i}: boolean`).join(", ")
     const ifs = Array.from({ length: 12 }, (_, i) => `  if (c${i}) { await db.item.update({ id: "${i}" }) }`).join("\n")
     const code = `"use server"\n/** @screenproof-auth */ declare function requireAuth(): Promise<void>\n/** @screenproof-persistence */ declare const db: { item: { update(data: unknown): Promise<void> } }\nexport async function manyBranches(${bools}) {\n  await requireAuth()\n${ifs}\n}\nexport async function short() { await requireAuth(); await db.item.update({ id: "short" }) }`
-    const obs = extractNextjsObligations(ts, undefined, "app/big.ts", code).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const obs = (await extractNextjsObligations(ts, undefined, "app/big.ts", code)).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(obs.length).toBe(2)
     expect(obs[0]!.authFlow?.status).toBe("inconclusive")
     expect(obs[0]!.incompleteReason).toContain("budget")
@@ -309,9 +313,9 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     expect(batch.findings[0]?.severity).toBe("inconclusive")
   }, 30_000)
 
-  test("formatBranchCounterexample translates Bayleaf v_i__0 bindings into English source-line paths", () => {
+  test("formatBranchCounterexample translates Bayleaf v_i__0 bindings into English source-line paths", async () => {
     const code = "function f(a: boolean, b: boolean) { if (a) { if (b) { return 1 } } return 2 }"
-    const sf = parse("f.ts", code)
+    const sf = await parse("f.ts", code)
     const fn = sf.statements[0] as ts.FunctionDeclaration
     const cfg = lowerBodyToCfg(ts, sf, fn.body!, { classifyNode: () => [] })
     const raw = "Counterexample:\n  poly!0 = true\n  v_0__0 = false\n  v_1__0 = true"
@@ -321,79 +325,79 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     expect(formatted).toContain("line 17 db.billing.update runs unauthenticated")
   })
 
-  test("R4 P0-2: rejects non-auth throw, if-next fallthrough, and .protect auto-trust", () => {
+  test("R4 P0-2: rejects non-auth throw, if-next fallthrough, and .protect auto-trust", async () => {
     const debugThrowCode = `function debugThrowMw(req: any, res: any, next: any) { if (req.query.debug) throw new Error("debug disabled"); next(); }`
-    const debugThrowSf = parse("dt.ts", debugThrowCode)
+    const debugThrowSf = await parse("dt.ts", debugThrowCode)
     const debugThrowFn = debugThrowSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, debugThrowSf, debugThrowFn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, debugThrowSf, debugThrowFn.body!, new Map())).toBe("noop-stub")
 
     const spoofThrowCode = `function spoofMw(req: any, res: any, next: any) { if (req.query.debug) throw new Error("401"); next(); }`
-    const spoofThrowSf = parse("sp.ts", spoofThrowCode)
+    const spoofThrowSf = await parse("sp.ts", spoofThrowCode)
     const spoofThrowFn = spoofThrowSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, spoofThrowSf, spoofThrowFn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, spoofThrowSf, spoofThrowFn.body!, new Map())).toBe("noop-stub")
 
     const realThrowCode = `function verifyMw(req: any, res: any, next: any) { if (!req.headers.authorization) throw new Error("401"); next(); }`
-    const realThrowSf = parse("rt.ts", realThrowCode)
+    const realThrowSf = await parse("rt.ts", realThrowCode)
     const realThrowFn = realThrowSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, realThrowSf, realThrowFn.body!, new Map())).toBe("verified-guard")
+    expect(await classifyAuthFnBody(ts, realThrowSf, realThrowFn.body!, new Map())).toBe("verified-guard")
 
     const ifNextCode = `function passAllMw(req: any, res: any, next: any) { if (req.path) return next(); return res.status(401).end(); }`
-    const ifNextSf = parse("in.ts", ifNextCode)
+    const ifNextSf = await parse("in.ts", ifNextCode)
     const ifNextFn = ifNextSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, ifNextSf, ifNextFn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, ifNextSf, ifNextFn.body!, new Map())).toBe("noop-stub")
 
     expect(classifyExternalAuthCall("logger.protect", { isGuardedReturn: false })).toBe("unchecked-call")
     expect(classifyExternalAuthCall("logger.protect", { isGuardedReturn: false, authFunctions: new Set(["logger.protect"]) })).toBe("verified-guard")
 
     const flagsCode = `async function flagsMw(req: any, res: any, next: any) { const flags = await fetchFeatureFlags(); if (!flags) throw new Error("unauthorized"); next(); }`
-    const flagsSf = parse("fl.ts", flagsCode)
+    const flagsSf = await parse("fl.ts", flagsCode)
     const flagsFn = flagsSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, flagsSf, flagsFn.body!, new Map())).toBe("unknown")
+    expect(await classifyAuthFnBody(ts, flagsSf, flagsFn.body!, new Map())).toBe("unknown")
 
     const principalCode = `async function principalMw(req: any, res: any, next: any) { const who = await loadPrincipal(req); if (!who) return res.status(403).end(); next(); }`
-    const principalSf = parse("pr.ts", principalCode)
+    const principalSf = await parse("pr.ts", principalCode)
     const principalFn = principalSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, principalSf, principalFn.body!, new Map())).toBe("unknown")
-    expect(classifyAuthFnBody(ts, principalSf, principalFn.body!, new Map(), { authFunctions: new Set(["loadPrincipal"]) })).toBe("verified-guard")
+    expect(await classifyAuthFnBody(ts, principalSf, principalFn.body!, new Map())).toBe("unknown")
+    expect(await classifyAuthFnBody(ts, principalSf, principalFn.body!, new Map(), { authFunctions: new Set(["loadPrincipal"]) })).toBe("verified-guard")
 
     const takeTokenCode = `async function tokMw(req: any, res: any, next: any) { const t = takeToken(); if (!t) throw new Error("unauthorized"); next(); }`
-    const takeTokenSf = parse("tt.ts", takeTokenCode)
+    const takeTokenSf = await parse("tt.ts", takeTokenCode)
     const takeTokenFn = takeTokenSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, takeTokenSf, takeTokenFn.body!, new Map())).toBe("unknown")
+    expect(await classifyAuthFnBody(ts, takeTokenSf, takeTokenFn.body!, new Map())).toBe("unknown")
 
     const warnOnlyCode = `function warnMw(req: any, res: any, next: any) { console.warn("check"); next(); }`
-    const warnOnlySf = parse("wo.ts", warnOnlyCode)
+    const warnOnlySf = await parse("wo.ts", warnOnlyCode)
     const warnOnlyFn = warnOnlySf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, warnOnlySf, warnOnlyFn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, warnOnlySf, warnOnlyFn.body!, new Map())).toBe("noop-stub")
 
     const bareUserCode = `function userMw(user: any, res: any, next: any) { if (!user) return res.status(401).end(); next(); }`
-    const bareUserSf = parse("bu.ts", bareUserCode)
+    const bareUserSf = await parse("bu.ts", bareUserCode)
     const bareUserFn = bareUserSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, bareUserSf, bareUserFn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, bareUserSf, bareUserFn.body!, new Map())).toBe("noop-stub")
 
     const flag401Code = `function flag401Mw(req: any, res: any, next: any) { if (someFlag) return res.status(401).end(); next(); }`
-    const flag401Sf = parse("f401.ts", flag401Code)
+    const flag401Sf = await parse("f401.ts", flag401Code)
     const flag401Fn = flag401Sf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, flag401Sf, flag401Fn.body!, new Map())).toBe("noop-stub")
+    expect(await classifyAuthFnBody(ts, flag401Sf, flag401Fn.body!, new Map())).toBe("noop-stub")
 
     const session401Code = `async function sessionMw(req: any, res: any, next: any) { const session = await getSession(req); if (!session) return res.status(401).end(); next(); }`
-    const session401Sf = parse("s401.ts", session401Code)
+    const session401Sf = await parse("s401.ts", session401Code)
     const session401Fn = session401Sf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, session401Sf, session401Fn.body!, new Map())).toBe("verified-guard")
+    expect(await classifyAuthFnBody(ts, session401Sf, session401Fn.body!, new Map())).toBe("verified-guard")
 
     const header401Code = `function headerMw(req: any, res: any, next: any) { if (!req.header("authorization")) return res.status(401).end(); next(); }`
-    const header401Sf = parse("h401.ts", header401Code)
+    const header401Sf = await parse("h401.ts", header401Code)
     const header401Fn = header401Sf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, header401Sf, header401Fn.body!, new Map())).toBe("verified-guard")
+    expect(await classifyAuthFnBody(ts, header401Sf, header401Fn.body!, new Map())).toBe("verified-guard")
 
     const customAuthCode = `async function customMw(req: any, res: any, next: any) { const ok = await verifyTenant(req); if (!ok) throw new Error("unauthorized"); next(); }`
-    const customAuthSf = parse("ca.ts", customAuthCode)
+    const customAuthSf = await parse("ca.ts", customAuthCode)
     const customAuthFn = customAuthSf.statements[0] as ts.FunctionDeclaration
-    expect(classifyAuthFnBody(ts, customAuthSf, customAuthFn.body!, new Map())).toBe("unknown")
-    expect(classifyAuthFnBody(ts, customAuthSf, customAuthFn.body!, new Map(), { authFunctions: new Set(["verifyTenant"]) })).toBe("verified-guard")
+    expect(await classifyAuthFnBody(ts, customAuthSf, customAuthFn.body!, new Map())).toBe("unknown")
+    expect(await classifyAuthFnBody(ts, customAuthSf, customAuthFn.body!, new Map(), { authFunctions: new Set(["verifyTenant"]) })).toBe("verified-guard")
   })
 
-  test("R4 P1-3: lowers loops, ternaries, and logical short-circuit expressions into CFG branches", () => {
+  test("R4 P1-3: lowers loops, ternaries, and logical short-circuit expressions into CFG branches", async () => {
     const code = [
       "function withLoop(db: any, req: any) {",
       "  for (let i = 0; i < 1; i++) {",
@@ -408,7 +412,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  db.write();",
       "}",
     ].join("\n")
-    const sf = parse("loop.ts", code)
+    const sf = await parse("loop.ts", code)
     const fn = sf.statements[0] as ts.FunctionDeclaration
     const cfg = lowerBodyToCfg(ts, sf, fn.body!, {
       classifyNode: (t, s, n) => {

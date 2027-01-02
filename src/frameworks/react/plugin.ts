@@ -9,15 +9,15 @@ import { inScope } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput, InternalFrameworkVerifyContext } from "../types"
 
 const selected = (ctx: FrameworkVerifyContext, id: string) => !ctx.enabledRuleIds || isSelected(id, ctx.enabledRuleIds)
-const hasSources = (ctx: FrameworkVerifyContext) => (ctx.codeFiles.length > 0 || ctx.tsxFiles.length > 0) && reactTreeRules.some((r) => selected(ctx, r.id))
+const hasSources = async (ctx: FrameworkVerifyContext) => (ctx.codeFiles.length > 0 || ctx.tsxFiles.length > 0) && reactTreeRules.some((r) => selected(ctx, r.id))
 
-const readCachedAst = (astCache: import("../../verify/ast-utils").SharedAstCache | undefined, path: string): import("typescript").SourceFile | undefined =>
+const readCachedAst = (astCache: import("../../verify/ast-utils").SharedAstCache | undefined, path: string): import("../../lang/ts").SourceFile | undefined =>
   astCache instanceof Map ? astCache.get(path) : undefined
 
 const attachCachedSourceFile = (
   f: FrameworkSourceFile,
   astCache: import("../../verify/ast-utils").SharedAstCache | undefined
-): { readonly path: string; readonly code: string; readonly sourceFile?: import("typescript").SourceFile } => {
+): { readonly path: string; readonly code: string; readonly sourceFile?: import("../../lang/ts").SourceFile } => {
   const cached = f.sourceFile ?? readCachedAst(astCache, f.path)
   return cached !== undefined ? { path: f.path, code: f.code, sourceFile: cached } : { path: f.path, code: f.code }
 }
@@ -38,7 +38,7 @@ const verifyReact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
   const modules = new Map([...ctx.codeFiles, ...ctx.tsxFiles].map((f) => [f.path, f]))
   const parsed = [...modules.values()].map((f) => attachCachedSourceFile(f, ctx.astCache))
   const ts = await loadTypeScript()
-  const files = ctx.project && ts ? projectPaths(ts, parsed, ctx.project.readFile, ctx.astCache) : parsed
+  const files = ctx.project && ts ? await projectPaths(ts, parsed, ctx.project.readFile, ctx.astCache) : parsed
   const rep = await verifyReactTreeDeep(files, makeReactDeepOpts(ctx))
   const findings: ReceiptFinding[] = rep.findings
     .filter((f) => selected(ctx, "deep/react/" + f.code) && inScope(f.file, ctx.onlyFiles))

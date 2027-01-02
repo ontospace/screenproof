@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { numberOrderCode } from "../src/verify/ts-dafny/number-order"
 
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "order.ts", resolveImports: false, timeoutMs: 15_000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "order.ts", resolveImports: false, timeoutMs: 15_000 })
 const locate = String.raw`
 export function locate(values: readonly number[], need: number): number {
   //@ requires forall(i, forall(j, 0 <= i && i <= j && j < values.length ==> values[i] <= values[j]))

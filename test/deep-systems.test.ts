@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import { join } from "node:path"
+import { readProjectStyles } from "../src/extract/css/project-styles"
 import { verifyFinancialBmc, verifyResourceTypestate, verifySchemaRefinement, verifySymbolicCss, verifySystemsDeep } from "../src/verify/deep/systems/index"
+
+/** The compiled Tailwind rules for the classes of one component. */
+const tailwind = async (source: string): Promise<string> => {
+  const files: Readonly<Record<string, string>> = { "app.css": '@import "tailwindcss";', "app.tsx": source }
+  const styles = await readProjectStyles({ rootDir: join(import.meta.dir, ".."), readFile: (path) => files[path] }, Object.keys(files))
+  return styles.files.map((sheet) => sheet.source).join("\n")
+}
 
 describe("deep systems: symbolic CSS", () => {
   test("catches high-z dropdown occluded due to ancestor will-change-transform stacking context", async () => {
@@ -44,7 +53,8 @@ describe("deep systems: symbolic CSS", () => {
         </main>
       )
     `
-    const rep = await verifySymbolicCss({ source: clean, fileName: "app.tsx" })
+    const rep = await verifySymbolicCss({ source: clean, css: (await tailwind(clean)) + ".dropdown{color:black}", fileName: "app.tsx" })
+    expect(rep.incomplete).toEqual([])
     expect(rep.findings.filter((x) => x.code === "css-stacking-context-occlusion")).toHaveLength(0)
   })
 
@@ -77,7 +87,7 @@ describe("deep systems: symbolic CSS", () => {
         </div>
       )
     `
-    const calcRep = await verifySymbolicCss({ source: calcBuggy, fileName: "bar.tsx" })
+    const calcRep = await verifySymbolicCss({ source: calcBuggy, css: await tailwind(calcBuggy), fileName: "bar.tsx" })
     const clip = calcRep.findings.find((x) => x.code === "css-overflow-clip")
     expect(clip).toBeDefined()
     expect(clip?.cegarWitness?.kind).toBe("css-overflow-clip")
@@ -89,7 +99,7 @@ describe("deep systems: symbolic CSS", () => {
         </div>
       )
     `
-    const cleanRep = await verifySymbolicCss({ source: clean, fileName: "bar.tsx" })
+    const cleanRep = await verifySymbolicCss({ source: clean, css: await tailwind(clean), fileName: "bar.tsx" })
     expect(cleanRep.findings.filter((x) => x.code === "css-overflow-clip")).toHaveLength(0)
   })
 
@@ -101,7 +111,7 @@ describe("deep systems: symbolic CSS", () => {
         </div>
       )
     `
-    const rep = await verifySymbolicCss({ source: buggy, fileName: "page.tsx" })
+    const rep = await verifySymbolicCss({ source: buggy, css: await tailwind(buggy), fileName: "page.tsx" })
     const f = rep.findings.find((x) => x.code === "css-fixed-trapped-in-transform")
     expect(f).toBeDefined()
     expect(f?.level).toBe("static-ir-proved")
@@ -114,7 +124,7 @@ describe("deep systems: symbolic CSS", () => {
         </div>
       )
     `
-    const cleanRep = await verifySymbolicCss({ source: clean, fileName: "page.tsx" })
+    const cleanRep = await verifySymbolicCss({ source: clean, css: await tailwind(clean), fileName: "page.tsx" })
     expect(cleanRep.findings.filter((x) => x.code === "css-fixed-trapped-in-transform")).toHaveLength(0)
   })
 })

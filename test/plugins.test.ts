@@ -8,6 +8,8 @@ import {
   agenticPlugin,
   compliancePlugin,
   corePlugin,
+  cssPlugin,
+  cssMarkupPlugin,
   listAllRules,
   performancePlugin,
   reactPlugin,
@@ -26,8 +28,18 @@ const makeProject = (files: Readonly<Record<string, string>>, flags: Partial<Pro
 })
 
 describe("first-party declarative plugin packs", () => {
-  test("exports all 7 packs with unique rule IDs and expected presets", () => {
-    expect(ALL_BUILTIN_PLUGINS).toEqual([corePlugin, reactPlugin, a11yStrictPlugin, securityStrictPlugin, compliancePlugin, agenticPlugin, performancePlugin])
+  test("exports all 9 packs with unique rule IDs and expected presets", () => {
+    expect(ALL_BUILTIN_PLUGINS).toEqual([
+      corePlugin,
+      reactPlugin,
+      a11yStrictPlugin,
+      securityStrictPlugin,
+      compliancePlugin,
+      agenticPlugin,
+      performancePlugin,
+      cssPlugin,
+      cssMarkupPlugin,
+    ])
     const rules = listAllRules()
     expect(rules.length).toBeGreaterThanOrEqual(45)
     const ids = rules.map((r) => r.id)
@@ -196,7 +208,7 @@ describe("verify tear, diff, bundle, and differential modules", () => {
     expect(run.seed).toBe(42n)
   })
 
-  test("diffBehavioralSnapshots compares statecharts, routes, and exports", () => {
+  test("diffBehavioralSnapshots compares statecharts, routes, and exports", async () => {
     const baseChart = {
       id: "auth",
       initial: "signedOut",
@@ -233,7 +245,16 @@ describe("verify tear, diff, bundle, and differential modules", () => {
     expect(report.routes.authChanged).toEqual([{ id: "admin", before: true, after: false }])
     expect(report.exports).toEqual({ added: ["baz"], removed: ["bar"] })
 
-    expect(() => diffGitBehavior({ cwd: ".", baseRef: "--exec=evil", headRef: "HEAD" })).toThrow()
+    await expect(diffGitBehavior({ cwd: ".", baseRef: "--exec=evil", headRef: "HEAD" })).rejects.toThrow()
+  })
+
+  test("auditBuiltBundle reads scripts and policies from the browser tree", () => {
+    const policy = "script-src 'self'; object-src 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+    const codes = (content: string) => auditBuiltBundle([{ path: "index.html", content }]).issues.map(({ code, line }) => [code, line])
+    const meta = `<meta content="${policy.replaceAll("'", "&#39;")}" http-equiv=content-security-policy>`
+    expect(codes(`${meta}<!-- <script>1</script> --><script data-a=">" src="/a.js"></script><textarea><script></textarea>`)).toEqual([])
+    expect(codes(`${meta}\n<script data-note=" src=x">1</script>`)).toEqual([["inline-script", 2]])
+    expect(codes(`<p>text</p>${meta}`)).toEqual([["missing-csp", undefined]])
   })
 
   test("auditBuiltBundle catches XSS, secrets, weak CSP, use-client leaks, and Bun.* leaks", () => {

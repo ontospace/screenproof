@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary, type Site } from "./model"
 import { ElementValue } from "./elements"
 import { Events, EventValue } from "./events"
@@ -64,19 +64,19 @@ export class FormHost {
     return value === ""
   }
 
-  valid(form: ElementValue, node: Node): boolean {
+  async valid(form: ElementValue, node: Node): Promise<boolean> {
     const invalid = this.associated(form).filter((part) => this.invalid(part, node))
-    for (const part of invalid) this.events.dispatch(part, new EventValue("invalid", false, true), node)
+    for (const part of invalid) await this.events.dispatch(part, new EventValue("invalid", false, true), node)
     return invalid.length === 0
   }
 
-  request(form: ElementValue, input: Value, node: Node): void {
+  async request(form: ElementValue, input: Value, node: Node): Promise<void> {
     if (input !== undefined && (!(input instanceof ElementValue) || !this.submitter(input))) throw new JavaScriptThrow(undefined, "TypeError")
     if (input instanceof ElementValue && this.owner(input) !== form) throw new JavaScriptThrow(undefined, "NotFoundError")
-    this.submit(form, input instanceof ElementValue ? input : undefined, false, node)
+    await this.submit(form, input instanceof ElementValue ? input : undefined, false, node)
   }
 
-  submit(form: ElementValue, submitter: ElementValue | undefined, direct: boolean, node: Node, activationSite?: Site): void {
+  async submit(form: ElementValue, submitter: ElementValue | undefined, direct: boolean, node: Node, activationSite?: Site): Promise<void> {
     const site = activationSite ?? this.site(node)
     const connected = form.connected
     const noValidate = form.attrs.has("novalidate") || (submitter?.attrs.has("formnovalidate") ?? false)
@@ -86,16 +86,16 @@ export class FormHost {
       return
     }
     if (form.submitDispatch) return
-    this.queue.within({ ...this.queue.context, form: form.id, attempt }, () => {
+    await this.queue.within({ ...this.queue.context, form: form.id, attempt }, async () => {
       form.submitDispatch = true
       let valid: boolean
       let cancelled = false
       try {
-        valid = noValidate || this.valid(form, node)
+        valid = noValidate || (await this.valid(form, node))
         if (valid) {
           const event = new EventValue("submit", true, true)
           event.fields.set("submitter", submitter ?? null)
-          cancelled = !this.events.dispatch(form, event, node)
+          cancelled = !(await this.events.dispatch(form, event, node))
         }
       } finally {
         form.submitDispatch = false

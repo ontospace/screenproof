@@ -49,7 +49,7 @@ export interface SystemsDeepInput {
   readonly source: string
   readonly css?: string
   readonly fileName?: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../../lang/ts").SourceFile
   readonly astCache?: SharedAstCache
   readonly isWorker?: boolean
   readonly resolveWorkerSource?: ResourceTypestateInput["resolveWorkerSource"]
@@ -110,7 +110,9 @@ export const verifySystemsDeep = async (input: SystemsDeepInput): Promise<System
   const src = input.source
   const cues = matchSystemsCues(src, fileName, input.css !== undefined)
   const sf =
-    cues.css || cues.resource || cues.financial || cues.schema ? (input.sourceFile ?? (ts !== undefined ? getCachedAst(ts, input.astCache, fileName, src) : undefined)) : undefined
+    cues.css || cues.resource || cues.financial || cues.schema
+      ? (input.sourceFile ?? (ts !== undefined ? await getCachedAst(ts, input.astCache, fileName, src) : undefined))
+      : undefined
   const shared = {
     source: src,
     fileName,

@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../../lang/ts/async"
 import { loadTypeScript } from "../ast-utils"
 import { createDataflowProgram, type DataflowProgram } from "../ts-dataflow"
 import type { DecisionOptions, ReactSmtRunner } from "./fp"
@@ -10,7 +11,7 @@ import { checkBatches, checkEffectsLifecycle } from "./effect-checks"
 import { mergeChecks, ReactEvidence, weakestLevel, findPathWitness } from "./evidence"
 import { applyBatch, commit, initialize, renderUntilCommit as render, RERENDER_LIMIT, withTask, type CommittedOutcome, type Rendered } from "./lifecycle"
 import { hasOpaque } from "./values"
-import { finding, fork, type Component, type Outcome, type RunState, type Runtime, type Value } from "./model"
+import { finding, fork, type Component, type Outcome, type RunState, type Runtime, type Value, ReactExplorationLimit } from "./model"
 import { checkHooks, checkRefs, checkSnapshots, compareReturnedLists, hasMaterializedList, eventRuns, visitListOutput } from "./render-checks"
 import { searchEffectWitness, describeScenario } from "./effect-search"
 import { checkTermination } from "./termination"
@@ -33,7 +34,7 @@ export type {
 
 type Options = ReactVerifyOptions & DecisionOptions
 export type ReactComponentAnalysisOptions = Omit<Options, "runSmt"> & {
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../lang/ts").SourceFile
   readonly program?: DataflowProgram
 }
 export type ReactTreeAnalysisOptions = ReactTreeOptions &
@@ -87,7 +88,6 @@ const runtime = (program: DataflowProgram, component: Component, options: ReactV
   scopeIds: new WeakMap(),
 })
 
-import { ReactExplorationLimit } from "./model"
 const componentReport = async (base: Runtime, opts: Options): Promise<ReactVerificationReport> => {
   // Honour an explicit caller budget across the ordinary traversal and
   // any subsequent searches for a concrete environment.
@@ -159,19 +159,19 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
   }
   const rendered: { readonly state: RunState; readonly render: Rendered }[] = []
   const starts: CommittedOutcome[] = []
-  for (const initialized of initialize(rt)) {
+  for (const initialized of await initialize(rt)) {
     if (initialized.kind !== "done") {
       evidence.incomplete("react/hook-order", "module initialization did not complete")
       continue
     }
-    for (const entry of render(rt, initialized.state)) {
+    for (const entry of await render(rt, initialized.state)) {
       evidence.gaps([entry.state], ["react/hook-order", "react/ref-purity", "react/unstable-list-key", "react/sync-external-store-stability"])
       if (entry.kind !== "done") {
         evidence.incomplete("react/hook-order", "render did not complete")
         continue
       }
       rendered.push({ state: entry.state, render: entry.value })
-      for (const installed of commit(rt, fork(entry.state), entry.value)) {
+      for (const installed of await commit(rt, fork(entry.state), entry.value)) {
         if (installed.kind === "done") starts.push({ state: installed.state, commit: installed.value })
         else {
           evidence.incomplete("react/effect-termination", "effect setup did not complete")
@@ -192,24 +192,30 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
   if (rendered.length === 0) return emptyReport(rt.component.name, true, "No complete React render path was available.")
   const renders = rendered.map((p) => ({ state: p.state, ...p.render }))
   for (const path of renders) {
-    checkRefs(rt, evidence, path)
-    checkSnapshots(rt, evidence, path)
+    await checkRefs(rt, evidence, path)
+    await checkSnapshots(rt, evidence, path)
     visitListOutput(rt, evidence, path.output, path.state)
   }
-  const events = renders.flatMap((p) => eventRuns(rt, p))
+  const events = await flatMapAsync(renders, async (p) => await eventRuns(rt, p))
   const eventRenders: { state: RunState; output: Rendered["output"]; args: Rendered["args"] }[] = []
   const reactiveStarts: CommittedOutcome[] = []
   for (const origin of starts)
-    for (const event of eventRuns(rt, { state: origin.state, output: origin.commit.output }, true)) {
-      const paths = [event, ...event.state.deferred.filter((t) => t.causal).flatMap((t) => withTask(event.state, t, "callback"))]
+    for (const event of await eventRuns(rt, { state: origin.state, output: origin.commit.output }, true)) {
+      const paths = [
+        event,
+        ...(await flatMapAsync(
+          event.state.deferred.filter((t) => t.causal),
+          async (t) => await withTask(event.state, t, "callback")
+        )),
+      ]
       for (const path of paths) {
         if (path.kind !== "done" || path.state.updates.length === 0 || eventRenders.length >= 60) continue
-        for (const next of applyBatch(rt, fork(path.state), false)) {
+        for (const next of await applyBatch(rt, fork(path.state), false)) {
           if (next.kind !== "done" || next.value.changed.length === 0) continue
-          for (const row of render(rt, next.state, origin.commit.args)) {
+          for (const row of await render(rt, next.state, origin.commit.args)) {
             if (row.kind !== "done") continue
             eventRenders.push({ state: fork(row.state), ...row.value })
-            for (const installed of commit(rt, row.state, row.value, origin.commit.installed)) {
+            for (const installed of await commit(rt, row.state, row.value, origin.commit.installed)) {
               if (installed.kind === "done") reactiveStarts.push({ state: installed.state, commit: installed.value })
             }
           }
@@ -226,12 +232,12 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
   const rerenders = termination.renders.filter((p): p is Extract<Outcome<Rendered>, { kind: "done" }> => p.kind === "done").map((p) => ({ state: p.state, ...p.value }))
   const knownRenders = [...renders, ...eventRenders, ...rerenders]
   const commits = [...starts, ...reactiveStarts, ...termination.commits]
-  checkResponseOrder(rt, evidence, starts, commits)
-  checkEffectsLifecycle(rt, evidence, commits)
+  await checkResponseOrder(rt, evidence, starts, commits)
+  await checkEffectsLifecycle(rt, evidence, commits)
   const batchReceipts = await checkBatches(rt, opts, evidence, [...commits.map((x) => x.state), ...events.map((e) => e.state)])
   for (const path of [...eventRenders, ...rerenders]) {
-    checkRefs(rt, evidence, path)
-    checkSnapshots(rt, evidence, path)
+    await checkRefs(rt, evidence, path)
+    await checkSnapshots(rt, evidence, path)
     visitListOutput(rt, evidence, path.output, path.state)
   }
   const parentUpdates: { state: RunState; output: Value }[] = []
@@ -239,7 +245,7 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
     if (!state.hooks.length && !renders.some((p) => p.state.hooks.length) && !hasMaterializedList(state.view)) continue
     const update = fork(state)
     update.updates = []
-    for (const next of render(rt, update)) {
+    for (const next of await render(rt, update)) {
       if (next.kind !== "done") {
         evidence.incomplete("react/hook-order", "a parent update could not finish rendering")
         continue
@@ -251,7 +257,7 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
   const updatePaths = [...knownRenders, ...parentUpdates]
   checkHooks(rt, evidence, updatePaths)
   const depsReceipts = await checkDependencies(rt, evidence, updatePaths, opts)
-  compareReturnedLists(rt, evidence, updatePaths)
+  await compareReturnedLists(rt, evidence, updatePaths)
   const checked = evidence.report
   const findings = evidence.findings
   const effectResult = checked.find((c) => c.ruleId === "react/effect-termination")
@@ -275,11 +281,11 @@ export const verifyReactComponent = async (source: string, opts: ReactComponentA
   const ts = await loadTypeScript()
   const name = opts.fileName ?? opts.sourceFile?.fileName ?? "component.tsx"
   if (ts === undefined || opts.signal?.aborted === true) return emptyReport(name, true, ts === undefined ? "TypeScript is unavailable." : "React verification was cancelled.")
-  const program = opts.program?.getSourceFile(name)?.text === source ? opts.program : createDataflowProgram(ts, [{ path: name, code: source }])
+  const program = opts.program?.getSourceFile(name)?.text === source ? opts.program : await createDataflowProgram(ts, [{ path: name, code: source }])
   const sf = program.getSourceFile(name)
   if (sf === undefined) return emptyReport(name, true, "The component module could not be parsed.")
   if (isNonReact(program, sf)) return emptyReport(name, false)
-  const components = findComponents(program, sf)
+  const components = await findComponents(program, sf)
   if (components.length === 0) return opts.program ? emptyReport(name, false) : emptyReport(name, true, "No React component was found in the input module.")
   const reports: ReactVerificationReport[] = []
   const analysis = { ...opts, ...(runSmt !== undefined ? { runSmt } : {}) }
@@ -313,15 +319,15 @@ export const verifyReactTree = async (opts: ReactTreeAnalysisOptions, runSmt?: R
   if (ts !== undefined) {
     const files = opts.components.map((c) => ({ path: c.fileName ?? `${c.name}.tsx`, code: c.source }))
     const program =
-      opts.program !== undefined && files.every((file) => opts.program?.getSourceFile(file.path)?.text === file.code) ? opts.program : createDataflowProgram(ts, files)
-    const components = files.flatMap((file) => {
+      opts.program !== undefined && files.every((file) => opts.program?.getSourceFile(file.path)?.text === file.code) ? opts.program : await createDataflowProgram(ts, files)
+    const components = await flatMapAsync(files, async (file) => {
       const sf = program.getSourceFile(file.path)
-      return sf === undefined ? [] : findComponents(program, sf)
+      return sf === undefined ? [] : await findComponents(program, sf)
     })
     const roots = components.filter((c) => c.name === opts.rootComponent)
     if (roots.length === 1) {
       try {
-        checkTree(runtime(program, roots[0]!, opts), components, evidence)
+        await checkTree(runtime(program, roots[0]!, opts), components, evidence)
       } catch (err) {
         if (err instanceof ReactExplorationLimit) evidence.incomplete("react/provider-key-composition", err.message)
         else throw err

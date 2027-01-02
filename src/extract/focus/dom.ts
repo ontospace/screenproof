@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { parse as parseCss, type CssNode, type Selector, type SelectorList } from "css-tree"
+import type { Node } from "../../lang/ts"
 import { FOCUS_BODY, FOCUS_BROWSER } from "../../check/focus/lifecycle"
 import {
   checked,
@@ -162,83 +163,73 @@ const htmlAttribute = (rt: Runtime, node: HostNode, name: string, at: Node): str
 
 type SelectorTest = (rt: Runtime, node: HostNode) => boolean
 
-const simpleSelector = (source: string, at: Node): SelectorTest => {
-  let pending = source.trim()
-  if (!pending) throw new FocusUnsupported(at, "An empty selector branch cannot match focus controls.")
+const compileSelector = (selector: Selector, source: string, at: Node, allowNot = true): SelectorTest => {
+  const children = selector.children.toArray()
+  if (children.length === 0) throw new FocusUnsupported(at, "An empty selector branch cannot match focus controls.")
   const tests: SelectorTest[] = []
-  const tag = /^(?:[a-z][a-z\d-]*|\*)/i.exec(pending)?.[0]
-  if (tag) {
-    if (tag !== "*") tests.push((_, node) => node.tag === tag.toLowerCase())
-    pending = pending.slice(tag.length)
-  }
-  while (pending.length > 0) {
-    const idOrClass = /^([.#])([\w-]+)/.exec(pending)
-    if (idOrClass) {
-      const id = idOrClass[1] === "#"
-      const value = idOrClass[2]!
-      tests.push((rt, node) => (id ? htmlAttribute(rt, node, "id", at) === value : (htmlAttribute(rt, node, "class", at) ?? "").split(/\s+/).includes(value)))
-      pending = pending.slice(idOrClass[0].length)
-      continue
+  for (const child of children) tests.push(compileSelectorNode(child, source, at, allowNot))
+  return (rt, node) => tests.every((test) => test(rt, node))
+}
+
+const compileSelectorNode = (child: CssNode, source: string, at: Node, allowNot: boolean): SelectorTest => {
+  switch (child.type) {
+    case "TypeSelector": {
+      const tag = child.name.toLowerCase()
+      return tag === "*" ? () => true : (_, node) => node.tag === tag
     }
-    const attr = /^\[([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+)))?\]/.exec(pending)
-    if (attr) {
-      const name = attr[1]!
-      const expected = attr[2] ?? attr[3] ?? attr[4]
-      tests.push((rt, node) => {
+    case "IdSelector": {
+      const id = child.name
+      return (rt, node) => htmlAttribute(rt, node, "id", at) === id
+    }
+    case "ClassSelector": {
+      const cls = child.name
+      return (rt, node) => (htmlAttribute(rt, node, "class", at) ?? "").split(/\s+/).includes(cls)
+    }
+    case "AttributeSelector": {
+      if (child.flags !== null || (child.matcher !== null && child.matcher !== "=")) {
+        throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
+      }
+      const name = child.name.name
+      const expected = child.value === null ? undefined : child.value.type === "String" ? child.value.value : child.value.name
+      return (rt, node) => {
         const value = htmlAttribute(rt, node, name, at)
         return value !== null && (expected === undefined || value === expected)
-      })
-      pending = pending.slice(attr[0].length)
-      continue
+      }
     }
-    const not = /^:not\(([^()]+)\)/.exec(pending)
-    if (not) {
-      const excluded = simpleSelector(not[1]!, at)
-      tests.push((rt, node) => !excluded(rt, node))
-      pending = pending.slice(not[0].length)
-      continue
+    case "PseudoClassSelector": {
+      if (child.name === "disabled" && child.children === null) return (_, node) => node.disabled
+      if (child.name === "focus" && child.children === null) return (rt, node) => rt.state.focus === node.id
+      if (child.name === "not" && allowNot && child.children !== null) {
+        const args = child.children.toArray()
+        const list = args.length === 1 && args[0]?.type === "SelectorList" ? (args[0] as SelectorList).children.toArray() : undefined
+        if (list === undefined || list.length !== 1 || list[0]?.type !== "Selector") {
+          throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
+        }
+        const excluded = compileSelector(list[0], source, at, false)
+        return (rt, node) => !excluded(rt, node)
+      }
+      throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
     }
-    if (pending.startsWith(":disabled")) {
-      tests.push((_, node) => node.disabled)
-      pending = pending.slice(":disabled".length)
-      continue
-    }
-    if (pending.startsWith(":focus")) {
-      tests.push((rt, node) => rt.state.focus === node.id)
-      pending = pending.slice(":focus".length)
-      continue
-    }
-    throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
+    default:
+      throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
   }
-  return (rt, node) => tests.every((test) => test(rt, node))
 }
 
 const selectors = (value: Value, at: Node): SelectorTest[] => {
   const source = scalar(value, at)
   if (typeof source !== "string" || !source.trim()) throw new FocusUnsupported(at, "Cannot determine the DOM focus selector.")
-  const parts: string[] = []
-  let quote: string | undefined
-  let nesting = 0
-  let start = 0
-  for (let i = 0; i < source.length; i++) {
-    const char = source[i]
-    if (char === "\\") throw new FocusUnsupported(at, "Escaped selector tokens are outside the focus model.")
-    if (quote !== undefined) {
-      if (quote === char) quote = undefined
-      continue
-    }
-    if (char === "'" || char === '"') quote = char
-    else if (char === "[" || char === "(") nesting++
-    else if (char === "]" || char === ")") nesting--
-    else if (char === "," && nesting === 0) {
-      parts.push(source.slice(start, i))
-      start = i + 1
-    }
-    if (nesting < 0) throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
+  if (source.includes("\\")) throw new FocusUnsupported(at, "Escaped selector tokens are outside the focus model.")
+  let ast: CssNode
+  try {
+    ast = parseCss(source, { context: "selectorList", parseAtrulePrelude: false, parseValue: false })
+  } catch {
+    throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
   }
-  if (nesting !== 0 || quote !== undefined) throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
-  parts.push(source.slice(start))
-  return parts.map((part) => simpleSelector(part, at))
+  if (ast.type !== "SelectorList") throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
+  return ast.children.toArray().map((branch) => {
+    if (branch.type !== "Selector") throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
+    return compileSelector(branch, source, at)
+  })
 }
 
 const domQuery = (rt: Runtime, root: string, query: Value, callAt: Node): HostNode[] => {
@@ -258,13 +249,13 @@ const domQuery = (rt: Runtime, root: string, query: Value, callAt: Node): HostNo
 }
 
 const listeners = (id: string, add: boolean): Value =>
-  native(([event, callback, options], at, rt) => {
+  native(async ([event, callback, options], at, rt) => {
     const type = scalar(event, at)
     if (typeof type !== "string" || (!is(callback, "closure") && !is(callback, "call"))) throw new FocusUnsupported(at, "The DOM listener cannot be identified or invoked.")
     const capture = is(options, "record") ? truth(options.fields.get("capture"), at) : truth(options, at)
     if (is(options, "record") && [...options.fields.keys()].some((key) => key !== "capture"))
       throw new FocusUnsupported(at, "Listener once, passive, or signal behavior is outside the focus model.")
-    rt.listen({ target: id, event: type, callback, capture }, add, at)
+    await rt.listen({ target: id, event: type, callback, capture }, add, at)
     return undefined
   })
 
@@ -272,26 +263,26 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
   const item = rt.view.hosts.get(id)
   switch (key) {
     case "focus":
-      return native((_, callAt, caller) => {
+      return native(async (_, callAt, caller) => {
         if (item?.family === "native") throw new FocusUnsupported(callAt, "Native .focus() depends on the host platform.")
-        caller.focus(id)
+        await caller.focus(id)
         return undefined
       })
     case "blur":
-      return native((_, callAt, caller) => {
-        caller.blur(id, callAt)
+      return native(async (_, callAt, caller) => {
+        await caller.blur(id, callAt)
         return undefined
       })
     case "showModal":
     case "show":
-      return native((_, callAt, caller) => {
-        caller.open(id, key === "showModal" ? "modal" : "nonmodal", callAt)
+      return native(async (_, callAt, caller) => {
+        await caller.open(id, key === "showModal" ? "modal" : "nonmodal", callAt)
         return undefined
       })
     case "close":
     case "requestClose":
-      return native((_, callAt, caller) => {
-        caller.close(id, key === "requestClose", callAt)
+      return native(async (_, callAt, caller) => {
+        await caller.close(id, key === "requestClose", callAt)
         return undefined
       })
     case "open":
@@ -304,7 +295,7 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
     case "document":
       return id === WINDOW ? host(DOCUMENT) : undefined
     case "getElementById":
-      return native(([requested], callAt, caller) => {
+      return native(async ([requested], callAt, caller) => {
         if (id !== DOCUMENT || caller.phase === "render") throw new FocusUnsupported(callAt, "Cannot resolve getElementById on this path.")
         const domId = String(scalar(requested, callAt))
         const found = [...caller.view.hosts.values()].find((node) => node.family === "dom" && htmlAttribute(caller, node, "id", callAt) === domId)
@@ -312,7 +303,7 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
       })
     case "querySelector":
     case "querySelectorAll":
-      return native(([query], callAt, caller) => {
+      return native(async ([query], callAt, caller) => {
         const found = domQuery(caller, id, query, callAt)
         return key === "querySelector" ? (found[0] ? host(found[0].id) : null) : found.map((node) => host(node.id))
       })
@@ -323,12 +314,12 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
       return child ? host(child.id) : null
     }
     case "contains":
-      return native(([value], callAt, caller) => {
+      return native(async ([value], callAt, caller) => {
         checked(value, callAt)
         return is(value, "host") && (id === FOCUS_BODY || id === DOCUMENT || ancestry(caller.view, value.id).some((node) => node.id === id))
       })
     case "matches":
-      return native(([query], callAt, caller) => !!item && selectors(query, callAt).some((matches) => matches(caller, item)))
+      return native(async ([query], callAt, caller) => !!item && selectors(query, callAt).some((matches) => matches(caller, item)))
     case "addEventListener":
       return listeners(id, true)
     case "removeEventListener":
@@ -358,9 +349,9 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
         )
       )
     case "getAttribute":
-      return native(([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) : null))
+      return native(async ([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) : null))
     case "hasAttribute":
-      return native(([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) !== null : false))
+      return native(async ([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) !== null : false))
     default:
       return unknown(`${at.getSourceFile().fileName} uses unsupported DOM property '${key}' in a focus path.`)
   }

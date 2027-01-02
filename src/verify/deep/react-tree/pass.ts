@@ -51,7 +51,7 @@ export const runTreePass = async (
   check: ReactTreeDeepFinding["check"],
   rules: readonly string[],
   verify: (source: SourceTree, evidence: DeepEvidence) => Promise<void>,
-  project?: (source: SourceTree) => SourceTree
+  project?: (source: SourceTree) => SourceTree | Promise<SourceTree>
 ) => {
   const evidence = new DeepEvidence(check)
   if (!rules.some((code) => checksRule(opts, code))) return evidence.report()
@@ -59,12 +59,12 @@ export const runTreePass = async (
   if (!shared) return evidence.report()
   try {
     const view = consumerView(shared, opts)
-    const source = project ? project(view) : view
+    const source = project ? await project(view) : view
     // Hydration lowers the root itself in the two host environments. Once the
     // root is resolved, it does not depend on any default client-only paths.
     for (const gap of source.incomplete) {
       const affected = gap.phase === "tree" ? rules.filter((id) => id !== "react-hydration-nondeterministic-render") : rules
-      const scope = gap.entry && entryScope(source.program, gap.entry)
+      const scope = gap.entry && (await entryScope(source.program, gap.entry))
       evidence.limit(affected, gap.reason, scope)
     }
     await verify(source, evidence)

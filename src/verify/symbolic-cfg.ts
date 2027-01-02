@@ -1,4 +1,5 @@
 // Shared symbolic CFG lowering, Dafny method emitter, and branch counterexample formatter.
+import { readCounterexampleBindings } from "./counterexample-bindings"
 import { lineOf, type TsExpression, type TsModule, type TsNode, type TsSourceFile, type TsStatement } from "./ast-utils"
 
 export type CfgEventKind =
@@ -120,11 +121,6 @@ const isOverBranchBudget = (idx: number, maxBranches: number): boolean => {
 const canSearchBranches = (overBudget: boolean, branchCount: number, maxBranches: number): boolean => {
   //@ ensures \result == (!overBudget && branchCount <= maxBranches)
   return !overBudget && branchCount <= maxBranches
-}
-
-const isValidBranchIndex = (idx: number, branchCount: number): boolean => {
-  //@ ensures \result == (idx >= 0 && idx < branchCount)
-  return idx >= 0 && idx < branchCount
 }
 
 const switchClauseKeyword = (caseIndex: number): string => {
@@ -406,18 +402,13 @@ export const emitCfgMethod = (opts: EmitCfgMethodOptions): string => {
   return [`  method ${opts.name}(${params})${returnsClause}`, ...reqLines, ...ensLines, "  {", ...initLines, body, "  }"].filter((l) => l.length > 0).join("\n")
 }
 
-/** Parse branch boolean assignments from Bayleaf output (named `b0 = true` or `v_0__0 = true`). */
+/** Read branch boolean assignments from Bayleaf output (named `b0 = true` or `v_0__0 = true`). */
 export const parseBranchBindings = (raw: string | undefined, branches: readonly CfgBranchVar[]): ReadonlyMap<string, boolean> => {
+  const values = readCounterexampleBindings(raw)
   const out = new Map<string, boolean>()
-  if (raw === undefined || branches.length === 0) return out
-  for (const m of raw.matchAll(/\b(b\d+)\s*=\s*(true|false)\b/g)) {
-    if (m[1] !== undefined) out.set(m[1], m[2] === "true")
-  }
-  for (const m of raw.matchAll(/\bv_(\d+)__0\s*=\s*(true|false)\b/g)) {
-    const idx = Number(m[1])
-    if (!isValidBranchIndex(idx, branches.length)) continue
-    const branch = branches[idx]
-    if (branch !== undefined && !out.has(branch.varName)) out.set(branch.varName, m[2] === "true")
+  for (const [index, { varName }] of branches.entries()) {
+    const value = values.get(varName) ?? values.get(`v_${index}__0`)
+    if (value === "true" || value === "false") out.set(varName, value === "true")
   }
   return out
 }

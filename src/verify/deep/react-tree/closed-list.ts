@@ -120,7 +120,7 @@ export const checkClosedMoves = async (origin: RootEnvironment, tree: TreePath, 
   const empty = (path: TreePath) => (groupsOf(path).length ? new Map<string, Value>() : new Map([["no list", literal(true)]]))
   const graph = await visitUpdates(origin, tree, opts, {
     code: INDEX,
-    close: (mounted, events) => proveEventInduction(origin, mounted, opts, INDEX, events, empty),
+    close: async (mounted, events) => proveEventInduction(origin, mounted, opts, INDEX, events, empty),
     onVisit(path) {
       for (const { fiber, lists } of groupsOf(path))
         for (const group of lists.values())

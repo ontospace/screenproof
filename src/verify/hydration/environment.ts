@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 import type { Execution } from "./execute"
 import { allocate, attachIssue, branch, opaque, scalar, sourceSite, valueConstant, type Branch, type RenderState, type Value } from "./render-ir"
 import { jsString, objectFields } from "./render-values"

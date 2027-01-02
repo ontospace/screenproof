@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { findBayleafBinary } from "../src/verify/bayleaf"
@@ -47,9 +48,9 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
         return helper(w)
       }
     `
-    const sf = ts.createSourceFile("transitive.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-    const mod = lowerTsModule(ts, sf)
-    const emitted = emitTsModuleDafny(mod, { treeShake: true })
+    const sf = await parseSource("transitive.ts", code)
+    const mod = await lowerTsModule(ts, sf)
+    const emitted = await emitTsModuleDafny(mod, { treeShake: true })
     expect(emitted.dfySource).toContain("datatype Leaf")
     expect(emitted.dfySource).toContain("datatype Wrapper")
     expect(emitted.dfySource).toContain("function helper")
@@ -135,10 +136,10 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
       export interface Info { count: number }
       export const inc = (x: number): number => x + 1
     `
-    const sf = ts.createSourceFile("nocontract.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-    const mod = lowerTsModule(ts, sf)
-    const emittedDefault = emitTsModuleDafny(mod)
-    const emittedShaken = emitTsModuleDafny(mod, { treeShake: true })
+    const sf = await parseSource("nocontract.ts", code)
+    const mod = await lowerTsModule(ts, sf)
+    const emittedDefault = await emitTsModuleDafny(mod)
+    const emittedShaken = await emitTsModuleDafny(mod, { treeShake: true })
     expect(emittedDefault.dfySource).toContain("datatype Info")
     expect(emittedDefault.dfySource).toContain("inc")
     expect(emittedShaken.dfySource).toContain("datatype Info")

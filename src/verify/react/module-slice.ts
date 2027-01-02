@@ -2,6 +2,8 @@
 // ES imports still initialize in source order. Include module statements that
 // can mutate a reachable binding, including calls through aliases. A circular
 // import can introduce a new dependency, so the work list runs to a fixed point.
+import { forEachChildAsync } from "../../lang/ts/async"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
 import type { TsNode, TsSourceFile, TsStatement } from "../ast-utils"
 import type { DataflowProgram } from "../ts-dataflow"
 import { sourceModule } from "./imports"
@@ -34,13 +36,13 @@ const enclosing = (p: DataflowProgram, i: Index, n: TsNode): TsStatement | undef
   i.owner.set(n, stmt ?? null)
   return stmt
 }
-const references = (p: DataflowProgram, i: Index, n: TsNode, leaf = false) => {
+const references = async (p: DataflowProgram, i: Index, n: TsNode, leaf = false) => {
   const bucket = leaf ? i.leaf : i.reads
   const prior = bucket.get(n)
   if (prior) return prior
   const refs = new Set<TsStatement>()
   const { ts, checker } = p
-  const visit = (node: TsNode): void => {
+  const visit = async (node: TsNode): Promise<void> => {
     if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return
     // The dynamic module still executes on demand. Its reads have to be
     // live now if a statically loaded module is shared with that import.
@@ -57,7 +59,7 @@ const references = (p: DataflowProgram, i: Index, n: TsNode, leaf = false) => {
       // JSX attribute names and type members do not introduce lexical reads.
       if (ts.isJsxAttribute(parent) && parent.name === node) return
       if (leaf && (ts.isJsxClosingElement(parent) || ts.isJsxSelfClosingElement(parent) || ts.isJsxOpeningElement(parent)) && parent.tagName === node) return
-      const sym = ts.isShorthandPropertyAssignment(parent) && parent.name === node ? checker.getShorthandAssignmentValueSymbol(parent) : p.symbolOf(node)
+      const sym = ts.isShorthandPropertyAssignment(parent) && parent.name === node ? await checker.getShorthandAssignmentValueSymbol(parent) : await p.symbolOf(node)
       const d = sym?.valueDeclaration ?? sym?.declarations?.[0]
       if (
         d &&
@@ -67,13 +69,13 @@ const references = (p: DataflowProgram, i: Index, n: TsNode, leaf = false) => {
         if (target && !ts.isImportDeclaration(target) && !ts.isInterfaceDeclaration(target) && !ts.isTypeAliasDeclaration(target)) refs.add(target)
       }
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(n)
+  await visit(n)
   bucket.set(n, refs)
   return refs
 }
-const affected = (p: DataflowProgram, i: Index, file: TsSourceFile) => {
+const affected = async (p: DataflowProgram, i: Index, file: TsSourceFile) => {
   const prior = i.consumers.get(file)
   if (prior) return prior
   const { ts } = p
@@ -92,62 +94,63 @@ const affected = (p: DataflowProgram, i: Index, file: TsSourceFile) => {
       continue
     const seen = new Set<TsNode>()
     const followed = new Set<TsNode>()
-    const target = (node: TsNode): void => {
+    const target = async (node: TsNode): Promise<void> => {
       if (followed.has(node)) return
       followed.add(node)
       if (ts.isTypeNode(node) || ts.isFunctionLike(node)) return
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-        target(node.expression)
+        await target(node.expression)
         return
       }
       if (ts.isIdentifier(node)) {
-        const sym = ts.isShorthandPropertyAssignment(node.parent) ? p.checker.getShorthandAssignmentValueSymbol(node.parent) : p.symbolOf(node)
+        const sym = ts.isShorthandPropertyAssignment(node.parent) ? await p.checker.getShorthandAssignmentValueSymbol(node.parent) : await p.symbolOf(node)
         const decl = sym?.valueDeclaration
         const def = decl ? enclosing(p, i, decl) : undefined
         if (def && ts.isVariableStatement(def)) connect(def, stmt)
-        if (decl && ts.isVariableDeclaration(decl) && decl.initializer) target(decl.initializer)
+        if (decl && ts.isVariableDeclaration(decl) && decl.initializer) await target(decl.initializer)
         if (decl && ts.isBindingElement(decl)) {
           let binding: TsNode = decl
           while (ts.isBindingElement(binding) || ts.isArrayBindingPattern(binding) || ts.isObjectBindingPattern(binding)) binding = binding.parent
-          if (ts.isVariableDeclaration(binding) && binding.initializer) target(binding.initializer)
+          if (ts.isVariableDeclaration(binding) && binding.initializer) await target(binding.initializer)
         }
         return
       }
-      ts.forEachChild(node, target)
+      await forEachChildAsync(node, target)
     }
-    const visit = (node: TsNode): void => {
+    const visit = async (node: TsNode): Promise<void> => {
       if (seen.has(node) || ts.isTypeNode(node) || ts.isFunctionLike(node)) return
       seen.add(node)
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const dest = node.expression
-        if (ts.isPropertyAccessExpression(dest) || ts.isElementAccessExpression(dest)) target(dest.expression)
-        for (const x of node.arguments ?? []) target(x)
-        const fn = ts.isCallExpression(node) ? p.resolveCalleeDecl(node) : undefined
-        if (fn?.body) visit(fn.body)
+        if (ts.isPropertyAccessExpression(dest) || ts.isElementAccessExpression(dest)) await target(dest.expression)
+        for (const x of node.arguments ?? []) await target(x)
+        const fn = ts.isCallExpression(node) ? await p.resolveCalleeDecl(node) : undefined
+        if (fn?.body) await visit(fn.body)
       }
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) target(node.left)
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+        await target(node.left)
       if (
         ts.isPostfixUnaryExpression(node) ||
         (ts.isPrefixUnaryExpression(node) && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))
       )
-        target(node.operand)
-      if (ts.isDeleteExpression(node)) target(node.expression)
-      ts.forEachChild(node, visit)
+        await target(node.operand)
+      if (ts.isDeleteExpression(node)) await target(node.expression)
+      await forEachChildAsync(node, visit)
     }
-    visit(stmt)
+    await visit(stmt)
   }
   i.consumers.set(file, map)
   return map
 }
-const dependencies = (p: DataflowProgram, i: Index, file: TsSourceFile) => {
+const dependencies = async (p: DataflowProgram, i: Index, file: TsSourceFile) => {
   const prior = i.edges.get(file)
   if (prior) return prior
   const { ts } = p
   const into = new Set<TsSourceFile>()
   for (const stmt of file.statements) {
     if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue
-    if (!stmt.moduleSpecifier || (ts.isImportDeclaration(stmt) ? stmt.importClause?.isTypeOnly : stmt.isTypeOnly)) continue
-    const mod = p.symbolOf(stmt.moduleSpecifier)
+    if (!stmt.moduleSpecifier || (ts.isImportDeclaration(stmt) ? isTypeOnlyImport(stmt.importClause) : stmt.isTypeOnly)) continue
+    const mod = await p.symbolOf(stmt.moduleSpecifier)
     const f = (mod?.valueDeclaration ?? mod?.declarations?.[0])?.getSourceFile()
     if (f && !f.isDeclarationFile) into.add(f)
   }
@@ -156,7 +159,7 @@ const dependencies = (p: DataflowProgram, i: Index, file: TsSourceFile) => {
   return result
 }
 
-export const sliceModule = (rt: Runtime, file: TsSourceFile, roots: readonly Component[], host = false): ModuleSlice => {
+export const sliceModule = async (rt: Runtime, file: TsSourceFile, roots: readonly Component[], host = false): Promise<ModuleSlice> => {
   const p = rt.program
   const i = forProgram(p)
   const { ts } = p
@@ -177,13 +180,13 @@ export const sliceModule = (rt: Runtime, file: TsSourceFile, roots: readonly Com
   // level of a sibling module may write a live binding through an alias.
   const reverse = new Map<TsStatement, Set<TsStatement>>()
   const indexed = new Set<TsSourceFile>()
-  const indexWrites = (root: TsSourceFile) => {
+  const indexWrites = async (root: TsSourceFile) => {
     const todo = [root]
     while (todo.length) {
       const f = todo.pop()!
       if (indexed.has(f)) continue
       indexed.add(f)
-      for (const [binding, writes] of affected(p, i, f)) {
+      for (const [binding, writes] of await affected(p, i, f)) {
         if (binding.getSourceFile() === f) continue
         let group = reverse.get(binding)
         if (!group) {
@@ -192,23 +195,23 @@ export const sliceModule = (rt: Runtime, file: TsSourceFile, roots: readonly Com
         }
         for (const stmt of writes) group.add(stmt)
       }
-      todo.push(...dependencies(p, i, f))
+      todo.push(...(await dependencies(p, i, f)))
     }
   }
-  indexWrites(file)
+  await indexWrites(file)
   const sources = new Set<TsSourceFile>()
-  const enlist = (sf: TsSourceFile) => {
+  const enlist = async (sf: TsSourceFile) => {
     if (sources.has(sf)) return
     sources.add(sf)
     // Exported actions may update an external store after React subscribes.
     // Preserve the defining statement even when no local caller refers to it.
     if (host) {
-      const mod = p.checker.getSymbolAtLocation(sf)
-      for (const raw of mod ? p.checker.getExportsOfModule(mod) : []) {
-        const sym = (raw.flags & ts.SymbolFlags.Alias) !== 0 ? p.checker.getAliasedSymbol(raw) : raw
+      const mod = await p.checker.getSymbolAtLocation(sf)
+      for (const raw of mod ? await p.checker.getExportsOfModule(mod) : []) {
+        const sym = (raw.flags & ts.SymbolFlags.Alias) !== 0 ? await p.checker.getAliasedSymbol(raw) : raw
         const decl = sym.valueDeclaration
         if (!decl || decl.getSourceFile().isDeclarationFile) continue
-        if (ts.isFunctionDeclaration(decl) || (ts.isVariableDeclaration(decl) && p.checker.getTypeOfSymbolAtLocation(sym, decl).getCallSignatures().length > 0)) {
+        if (ts.isFunctionDeclaration(decl) || (ts.isVariableDeclaration(decl) && (await (await p.checker.getTypeOfSymbolAtLocation(sym, decl)).getCallSignatures()).length > 0)) {
           const statement = enclosing(p, i, decl)
           if (statement) add(statement)
         }
@@ -217,18 +220,18 @@ export const sliceModule = (rt: Runtime, file: TsSourceFile, roots: readonly Com
     // Side-effect-only imports can publish registrations or mutate live state.
     for (const x of sf.statements) {
       if (!ts.isImportDeclaration(x) || x.importClause) continue
-      const target = p.symbolOf(x.moduleSpecifier)?.valueDeclaration?.getSourceFile()
+      const target = (await p.symbolOf(x.moduleSpecifier))?.valueDeclaration?.getSourceFile()
       if (target && !target.isDeclarationFile) {
-        enlist(target)
+        await enlist(target)
         for (const stmt of target.statements) add(stmt)
       }
     }
   }
-  enlist(file)
+  await enlist(file)
   for (const root of roots) {
     const stmt = enclosing(p, i, root.node)
     if (stmt && ts.isPropertyAssignment(root.node)) {
-      for (const dep of references(p, i, root.fn, !host)) if (dep !== stmt) add(dep)
+      for (const dep of await references(p, i, root.fn, !host)) if (dep !== stmt) add(dep)
     } else if (stmt) add(stmt)
   }
   if (host) {
@@ -240,9 +243,9 @@ export const sliceModule = (rt: Runtime, file: TsSourceFile, roots: readonly Com
   while (pending.length) {
     const next = pending.pop()!
     const f = next.getSourceFile()
-    enlist(f)
-    for (const dep of references(p, i, next, !host)) add(dep)
-    for (const statement of affected(p, i, f).get(next) ?? []) add(statement)
+    await enlist(f)
+    for (const dep of await references(p, i, next, !host)) add(dep)
+    for (const statement of (await affected(p, i, f)).get(next) ?? []) add(statement)
     for (const writer of reverse.get(next) ?? []) add(writer)
   }
   const edges = new Map<TsSourceFile, TsSourceFile[]>()
@@ -251,25 +254,25 @@ export const sliceModule = (rt: Runtime, file: TsSourceFile, roots: readonly Com
   // A re-exporting barrel can stand between an import and its definition.
   // Traverse the graph until the next live module. Do not execute unrelated
   // exports in the barrel merely because the package exposes them.
-  const reachable = (f: TsSourceFile) => {
+  const reachable = async (f: TsSourceFile) => {
     const seen = new Set([f])
     const children: TsSourceFile[] = []
-    const follow = (sf: TsSourceFile) => {
+    const follow = async (sf: TsSourceFile) => {
       if (seen.has(sf)) return
       seen.add(sf)
       if (all.has(sf)) {
         children.push(sf)
         return
       }
-      for (const dep of dependencies(p, i, sf)) follow(dep)
+      for (const dep of await dependencies(p, i, sf)) await follow(dep)
     }
-    for (const dep of dependencies(p, i, f)) follow(dep)
+    for (const dep of await dependencies(p, i, f)) await follow(dep)
     return children
   }
   for (const sf of all) {
     const list = active.get(sf)
     sorted.set(sf, list ? sf.statements.filter((n) => list.has(n)) : [])
-    edges.set(sf, all.size === 1 ? [] : reachable(sf))
+    edges.set(sf, all.size === 1 ? [] : await reachable(sf))
   }
   return { active: sorted, edges }
 }

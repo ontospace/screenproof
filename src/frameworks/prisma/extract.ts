@@ -1,4 +1,5 @@
 // TypeScript AST extractor for Prisma tx escape, tenant scope, find-then-create race, and sensitive field leaks.
+import { forEachChildAsync } from "../../lang/ts/async"
 import { getCachedAst, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { createDataflowProgram, type DataflowProgram } from "../../verify/ts-dataflow"
 import { catchIrHandlesP2002, checkCreateFirstCatchRecovery, emitUpsertSafe, extractEnclosingCatchIr } from "./extract-catch"
@@ -178,10 +179,10 @@ const emitTenantOb = (ctx: ExtractCtx, pCall: PrismaCall, model: PrismaModelSche
     pCall.node
   )
 }
-const checkTenantScope = (ctx: ExtractCtx, pCall: PrismaCall): void => {
+const checkTenantScope = async (ctx: ExtractCtx, pCall: PrismaCall): Promise<void> => {
   const model = lookupTenantModel(ctx, pCall)
   if (model === undefined || hasTenantBypass(ctx, pCall.node)) return
-  const lowered = lowerTenantModel(ctx, pCall, model)
+  const lowered = await lowerTenantModel(ctx, pCall, model)
   const mode = evaluateMutationWhere(ctx, pCall.node, model)
   if (typeof lowered === "string") {
     emitTenantInconclusive(ctx, pCall, model)
@@ -215,16 +216,16 @@ const exprChecksAbsent = (ts: TsModule, raw: TsExpression, varName: string): boo
     op === ts.SyntaxKind.ExclamationEqualsToken
   return eq && ((exprMentionsIdent(ts, e.left, varName) && isNullish(ts, e.right)) || (exprMentionsIdent(ts, e.right, varName) && isNullish(ts, e.left)))
 }
-const guardCheckKind = (ctx: ExtractCtx, fnBody: TsNode, binding: FindBinding, createPos: number): "absent" | "present" | "none" => {
+const guardCheckKind = async (ctx: ExtractCtx, fnBody: TsNode, binding: FindBinding, createPos: number): Promise<"absent" | "present" | "none"> => {
   let result: "absent" | "present" | "none" = "none"
-  walkLocal(ctx.ts, fnBody, (n) => {
+  await walkLocal(ctx.ts, fnBody, async (n) => {
     if (result === "absent" || !isGuardIf(ctx, n, binding, createPos) || !ctx.ts.isIfStatement(n)) return
     result = exprChecksAbsent(ctx.ts, n.expression, binding.varName) ? "absent" : "present"
   })
   return result
 }
-const buildRaceIr = (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall, guardChecksAbsent: boolean): PrismaRaceIr => {
-  const tx = enclosingTxInfo(ctx, createCall.node)
+const buildRaceIr = async (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall, guardChecksAbsent: boolean): Promise<PrismaRaceIr> => {
+  const tx = await enclosingTxInfo(ctx, createCall.node)
   return {
     model: createCall.model,
     findMethod: binding.call.method,
@@ -237,8 +238,8 @@ const buildRaceIr = (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCa
     findUsesTxClient: tx.cbParam !== undefined && binding.call.clientText === tx.cbParam,
     createUsesTxClient: tx.cbParam !== undefined && createCall.clientText === tx.cbParam,
     guardChecksAbsent,
-    catchInfo: extractEnclosingCatchIr(ctx, createCall.node),
-    plan: extractRacePlan(ctx, createCall),
+    catchInfo: await extractEnclosingCatchIr(ctx, createCall.node),
+    plan: await extractRacePlan(ctx, createCall),
   }
 }
 const classifyRaceSafetyFromIr = (ir: PrismaRaceIr): CreateConcurrencyMode => {
@@ -246,9 +247,9 @@ const classifyRaceSafetyFromIr = (ir: PrismaRaceIr): CreateConcurrencyMode => {
   if (ir.inTransaction && ir.txIsolation === "Serializable" && ir.findUsesTxClient && ir.createUsesTxClient) return "SerializableTransaction"
   return catchIrHandlesP2002(ir.catchInfo) ? "UniqueConstraintRetry" : "UnguardedFindThenCreate"
 }
-const emitRaceForPair = (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall, guardChecksAbsent: boolean): void => {
+const emitRaceForPair = async (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall, guardChecksAbsent: boolean): Promise<void> => {
   if (eitherIgnored(ctx, binding.call.node, createCall.node)) return
-  const raceIr = buildRaceIr(ctx, binding, createCall, guardChecksAbsent)
+  const raceIr = await buildRaceIr(ctx, binding, createCall, guardChecksAbsent)
   const mode = classifyRaceSafetyFromIr(raceIr),
     safe = mode !== "UnguardedFindThenCreate",
     subject = `${createCall.clientText}.${createCall.model}.create`
@@ -258,40 +259,40 @@ const emitRaceForPair = (ctx: ExtractCtx, binding: FindBinding, createCall: Pris
   const ce = `Two concurrent requests both execute "${createCall.model}.${binding.call.method}(...)" and see null, then both call "${createCall.model}.create(...)"; one duplicates or fails with P2002.`
   pushOb(ctx, { ruleId: "prisma/find-then-create-race", subject, safe, createMode: mode, raceIr, message: msg, ...optCe(safe, ce) }, createCall.node)
 }
-const collectFindCreateNode = (ctx: ExtractCtx, n: TsNode, finds: FindBinding[], creates: PrismaCall[]): void => {
-  const binding = findVarBinding(ctx, n, (p) => FIND_ONE_METHODS.has(p.method))
+const collectFindCreateNode = async (ctx: ExtractCtx, n: TsNode, finds: FindBinding[], creates: PrismaCall[]): Promise<void> => {
+  const binding = await findVarBinding(ctx, n, (p) => FIND_ONE_METHODS.has(p.method))
   if (binding !== undefined) finds.push(binding)
-  const pCall = parsePrismaCall(ctx, n)
+  const pCall = await parsePrismaCall(ctx, n)
   if (pCall !== undefined && pCall.method === "create") creates.push(pCall)
 }
-const matchCreateToFind = (ctx: ExtractCtx, body: TsNode, finds: readonly FindBinding[], createCall: PrismaCall, reported: Set<number>): void => {
+const matchCreateToFind = async (ctx: ExtractCtx, body: TsNode, finds: readonly FindBinding[], createCall: PrismaCall, reported: Set<number>): Promise<void> => {
   const createPos = createCall.node.getStart(ctx.sf)
   if (reported.has(createPos)) return
   for (const f of finds) {
     if (f.call.model !== createCall.model || f.pos >= createPos) continue
-    const gk = guardCheckKind(ctx, body, f, createPos)
+    const gk = await guardCheckKind(ctx, body, f, createPos)
     if (gk === "none") continue
     reported.add(createPos)
-    emitRaceForPair(ctx, f, createCall, gk === "absent")
+    await emitRaceForPair(ctx, f, createCall, gk === "absent")
     return
   }
 }
-const checkFindCreateInFn = (ctx: ExtractCtx, fn: FnNode): void => {
+const checkFindCreateInFn = async (ctx: ExtractCtx, fn: FnNode): Promise<void> => {
   if (fn.body === undefined) return
   const body = fn.body
   const finds: FindBinding[] = []
   const creates: PrismaCall[] = []
-  walkLocal(ctx.ts, body, (n) => collectFindCreateNode(ctx, n, finds, creates))
+  await walkLocal(ctx.ts, body, async (n) => await collectFindCreateNode(ctx, n, finds, creates))
   const reported = new Set<number>()
   for (const c of creates) {
-    matchCreateToFind(ctx, body, finds, c, reported)
-    if (!reported.has(c.node.getStart(ctx.sf))) checkCreateFirstCatchRecovery(ctx, c)
+    await matchCreateToFind(ctx, body, finds, c, reported)
+    if (!reported.has(c.node.getStart(ctx.sf))) await checkCreateFirstCatchRecovery(ctx, c)
   }
 }
 
-const checkSensitiveInFn = (ctx: ExtractCtx, fn: FnNode): void => {
+const checkSensitiveInFn = async (ctx: ExtractCtx, fn: FnNode): Promise<void> => {
   if (ctx.schema === undefined || fn.body === undefined) return
-  const flow = lowerProjectionFlow(ctx, fn)
+  const flow = await lowerProjectionFlow(ctx, fn)
   if (flow === undefined) return
   for (const [site, { call, model }] of flow.calls) {
     if (eitherIgnored(ctx, call.node, fn)) continue
@@ -327,23 +328,23 @@ const checkSensitiveInFn = (ctx: ExtractCtx, fn: FnNode): void => {
   }
 }
 
-const visitNode = (ctx: ExtractCtx, node: TsNode): void => {
+const visitNode = async (ctx: ExtractCtx, node: TsNode): Promise<void> => {
   if (ctx.ts.isCallExpression(node)) {
-    checkTxClientEscape(ctx, node)
-    const pCall = parsePrismaCall(ctx, node)
+    await checkTxClientEscape(ctx, node)
+    const pCall = await parsePrismaCall(ctx, node)
     if (pCall !== undefined) {
-      checkTenantScope(ctx, pCall)
-      emitUpsertSafe(ctx, pCall)
+      await checkTenantScope(ctx, pCall)
+      await emitUpsertSafe(ctx, pCall)
     }
   }
   if (isFn(ctx.ts, node)) {
-    checkFindCreateInFn(ctx, node)
-    checkSensitiveInFn(ctx, node)
+    await checkFindCreateInFn(ctx, node)
+    await checkSensitiveInFn(ctx, node)
   }
-  ctx.ts.forEachChild(node, (child) => visitNode(ctx, child))
+  await forEachChildAsync(node, async (child) => await visitNode(ctx, child))
 }
 /** Extract Prisma formal verification obligations from a single TypeScript/JavaScript source file. */
-export const extractPrismaObligationsFromCodeFile = (
+export const extractPrismaObligationsFromCodeFile = async (
   ts: TsModule,
   astCache: SharedAstCache | undefined,
   file: string,
@@ -351,12 +352,12 @@ export const extractPrismaObligationsFromCodeFile = (
   schema: PrismaSchemaInfo | undefined,
   existingSf?: TsSourceFile,
   prog?: DataflowProgram
-): readonly PrismaObligation[] => {
+): Promise<readonly PrismaObligation[]> => {
   if (!hasPrismaFileCue(code)) return []
-  const p = prog ?? createDataflowProgram(ts, [{ path: file, code }])
+  const p = prog ?? (await createDataflowProgram(ts, [{ path: file, code }]))
   const progSf = p.getSourceFile(file)
-  const sf = progSf ?? existingSf ?? getCachedAst(ts, astCache, file, code)
+  const sf = progSf ?? existingSf ?? (await getCachedAst(ts, astCache, file, code))
   const ctx: ExtractCtx = { ts, sf, lines: code.split(/\r?\n/), file, schema, obs: [], ...(progSf !== undefined ? { prog: p } : {}) }
-  visitNode(ctx, ctx.sf)
+  await visitNode(ctx, ctx.sf)
   return ctx.obs
 }

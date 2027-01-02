@@ -37,19 +37,19 @@ export const runEffectScenario = async (base: Runtime, scenario: ReactEffectScen
   const fail = (reason: string) => incomplete(scenario, reason)
   if (base.options.signal?.aborted) return fail("The scenario was cancelled.")
   try {
-    const outcomes = initialize(base)
+    const outcomes = await initialize(base)
     const init = outcomes[0]
     if (outcomes.length !== 1 || init?.kind !== "done") return fail("The module has no unique initial state.")
     const env = effectEnvironment(init.state, scenario)
     const rt = { ...base, adapter: env.adapter }
     const starts: CommittedOutcome[] = []
     let unresolved: string | undefined
-    for (const render of renderUntilCommit(rt, init.state, [env.props])) {
+    for (const render of await renderUntilCommit(rt, init.state, [env.props])) {
       if (render.kind !== "done") {
         unresolved = "The initial render did not return normally."
         continue
       }
-      for (const mount of commit(rt, fork(render.state), render.value)) {
+      for (const mount of await commit(rt, fork(render.state), render.value)) {
         if (mount.kind !== "done") {
           unresolved = "An effect setup could not be executed."
           continue
@@ -68,12 +68,12 @@ export const runEffectScenario = async (base: Runtime, scenario: ReactEffectScen
           continue
         }
         for (const handler of handlers)
-          for (const event of dispatchScenario(rt, mount.state, handler, env.args)) {
+          for (const event of await dispatchScenario(rt, mount.state, handler, env.args)) {
             if (event.kind !== "done") {
               unresolved = "Event dispatch did not complete."
               continue
             }
-            for (const updated of applyBatch(rt, event.state, false)) {
+            for (const updated of await applyBatch(rt, event.state, false)) {
               if (updated.kind !== "done") {
                 unresolved = "The event update did not complete."
                 continue
@@ -82,12 +82,12 @@ export const runEffectScenario = async (base: Runtime, scenario: ReactEffectScen
                 starts.push({ state: updated.state, commit: mount.value })
                 continue
               }
-              for (const rerender of renderUntilCommit(rt, updated.state, mount.value.args)) {
+              for (const rerender of await renderUntilCommit(rt, updated.state, mount.value.args)) {
                 if (rerender.kind !== "done") {
                   unresolved = "The event render did not complete."
                   continue
                 }
-                for (const next of commit(rt, rerender.state, rerender.value, mount.value.installed)) {
+                for (const next of await commit(rt, rerender.state, rerender.value, mount.value.installed)) {
                   if (next.kind !== "done") {
                     unresolved = "Commit after the event did not complete."
                     continue
@@ -126,9 +126,9 @@ export const verifyReactEffectScenario = async (
   const ts = await loadTypeScript()
   if (!ts) return incomplete(scenario, "TypeScript is unavailable.")
   const file = options.fileName ?? "component.tsx"
-  const program = options.program?.getSourceFile(file)?.text === source ? options.program : createDataflowProgram(ts, [{ path: file, code: source }])
+  const program = options.program?.getSourceFile(file)?.text === source ? options.program : await createDataflowProgram(ts, [{ path: file, code: source }])
   const sf = program.getSourceFile(file)
-  const candidates = sf ? findComponents(program, sf).filter((entry) => entry.name === scenario.component) : []
+  const candidates = sf ? (await findComponents(program, sf)).filter((entry) => entry.name === scenario.component) : []
   if (candidates.length !== 1) return incomplete(scenario, "Expected a single component with the specified name.")
   return runEffectScenario({ program, component: candidates[0]!, options, global: { id: 0 }, scopeIds: new WeakMap() }, scenario, options)
 }

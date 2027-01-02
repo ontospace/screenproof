@@ -1,4 +1,5 @@
 // Built-in Angular framework plugin wrapping Signals/OnPush/RxJS AST extraction and batched Bayleaf kernel verification.
+import { flatMapAsync } from "../../lang/ts/async"
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import { optCounterexample } from "../compose-helpers"
 import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
@@ -65,7 +66,7 @@ const findingSeverity = (ruleId: string): ReceiptFinding["severity"] => {
   const match = ANGULAR_RULES.find((r) => r.id === ruleId)
   return match?.severity === "warning" ? "warning" : "error"
 }
-const hasAngularCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => hasAngularImportCue(f.code))
+const hasAngularCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => ctx.codeFiles.some((f) => hasAngularImportCue(f.code))
 
 const pushVerified = (entry: AngularVerifiedObligation, findings: ReceiptFinding[], proved: ReceiptClaim[], covered: Set<string>): void => {
   const ob = entry.obligation
@@ -85,13 +86,13 @@ const pushVerified = (entry: AngularVerifiedObligation, findings: ReceiptFinding
   })
 }
 
-const extractFile = (
-  ts: typeof import("typescript"),
+const extractFile = async (
+  ts: typeof import("../../lang/ts"),
   f: FrameworkSourceFile,
   ctx: FrameworkVerifyContext,
   getCachedAst: typeof import("../../verify/ast-utils").getCachedAst,
   extractAngularObligationsFromAst: typeof import("./extract").extractAngularObligationsFromAst
-): readonly AngularObligation[] => extractAngularObligationsFromAst(ts, f.sourceFile ?? getCachedAst(ts, ctx.astCache, f.path, f.code), f.path).obligations
+): Promise<readonly AngularObligation[]> => (await extractAngularObligationsFromAst(ts, f.sourceFile ?? (await getCachedAst(ts, ctx.astCache, f.path, f.code)), f.path)).obligations
 
 const collectVerifiedOutput = (verified: readonly AngularVerifiedObligation[]): FrameworkVerifyOutput => {
   const findings: ReceiptFinding[] = []
@@ -110,7 +111,10 @@ const verifyAngular = async (ctx: FrameworkVerifyContext): Promise<FrameworkVeri
   ])
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyVerifyOutput()
-  const obligations = ctx.codeFiles.filter((f) => isAngularFileInScope(f, ctx.onlyFiles)).flatMap((f) => extractFile(ts, f, ctx, getCachedAst, extractAngularObligationsFromAst))
+  const obligations = await flatMapAsync(
+    ctx.codeFiles.filter((f) => isAngularFileInScope(f, ctx.onlyFiles)),
+    async (f) => await extractFile(ts, f, ctx, getCachedAst, extractAngularObligationsFromAst)
+  )
   if (obligations.length === 0) return emptyVerifyOutput()
   const batch = await verifyAngularBatchWithBayleaf(
     obligations.filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true),

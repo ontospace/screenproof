@@ -57,7 +57,7 @@ export interface ModuleMeta {
   readonly classSafeElemProps: Set<string>
   readonly classNumericProps: Set<string>
   readonly classPropTypes: Map<string, string>
-  readonly assignmentsByFn: Map<import("typescript").Node, { readonly pos: number; readonly name: string }[]>
+  readonly assignmentsByFn: Map<import("../../lang/ts").Node, { readonly pos: number; readonly name: string }[]>
 }
 
 const resolveRelImportPath = (fromPath: string, spec: string): string | undefined => {
@@ -72,14 +72,14 @@ const resolveRelImportPath = (fromPath: string, spec: string): string | undefine
   return baseParts.join("/")
 }
 
-const isSafePrefixConcatReturn = (ts: typeof import("typescript"), raw: import("typescript").Expression, paramName: string): boolean => {
+const isSafePrefixConcatReturn = (ts: typeof import("../../lang/ts"), raw: import("../../lang/ts").Expression, paramName: string): boolean => {
   const e = unwrapExpr(ts, raw)
   if (ts.isTemplateExpression(e)) {
     const hasSep = e.head.text.includes("_") || e.templateSpans.some((s) => s.literal.text.includes("_"))
     return hasSep && e.templateSpans.some((s) => ts.isIdentifier(s.expression) && s.expression.text === paramName)
   }
-  const terms: import("typescript").Expression[] = []
-  const flat = (x: import("typescript").Expression): void => {
+  const terms: import("../../lang/ts").Expression[] = []
+  const flat = (x: import("../../lang/ts").Expression): void => {
     const i = unwrapExpr(ts, x)
     if (ts.isBinaryExpression(i) && i.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       flat(i.left)
@@ -90,7 +90,7 @@ const isSafePrefixConcatReturn = (ts: typeof import("typescript"), raw: import("
   return terms.length >= 2 && terms.some((t) => ts.isStringLiteral(t) && t.text.includes("_")) && terms.some((t) => ts.isIdentifier(t) && t.text === paramName)
 }
 
-const isSafePrefixConcatFn = (ts: typeof import("typescript"), fn: import("typescript").FunctionLikeDeclarationBase): boolean => {
+const isSafePrefixConcatFn = (ts: typeof import("../../lang/ts"), fn: import("../../lang/ts").FunctionLikeDeclarationBase): boolean => {
   const p0 = fn.parameters[0]
   if (p0 === undefined || !ts.isIdentifier(p0.name) || fn.body === undefined) return false
   const pName = p0.name.text
@@ -99,7 +99,7 @@ const isSafePrefixConcatFn = (ts: typeof import("typescript"), fn: import("types
   return rets.length > 0 && rets.every((r) => r.expression !== undefined && isSafePrefixConcatReturn(ts, r.expression, pName))
 }
 
-const isSafeReturnUnionType = (ts: typeof import("typescript"), t: import("typescript").TypeNode | undefined): boolean => {
+const isSafeReturnUnionType = (ts: typeof import("../../lang/ts"), t: import("../../lang/ts").TypeNode | undefined): boolean => {
   if (t === undefined) return false
   const parts = ts.isUnionTypeNode(t) ? t.types : [t]
   const lits = parts.filter((p) => p.kind !== ts.SyntaxKind.UndefinedKeyword && p.kind !== ts.SyntaxKind.NullKeyword)
@@ -109,9 +109,9 @@ const isSafeReturnUnionType = (ts: typeof import("typescript"), t: import("types
 }
 
 const analyzeGuardHelperFn = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
-  fn: import("typescript").FunctionLikeDeclarationBase,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
+  fn: import("../../lang/ts").FunctionLikeDeclarationBase,
   constSets: ReadonlyMap<string, ReadonlySet<string>>
 ): GuardHelperInfo | undefined => {
   if (fn.body === undefined || !ts.isBlock(fn.body)) return undefined
@@ -170,7 +170,7 @@ const analyzeGuardHelperFn = (
 }
 
 /** Collect exported safe keys, const sets, tuple arrays, numeric arrays, and guard helpers from a source file. */
-export const collectExportedProtoMeta = (ts: typeof import("typescript"), sf: import("typescript").SourceFile): ExportedProtoMeta => {
+export const collectExportedProtoMeta = (ts: typeof import("../../lang/ts"), sf: import("../../lang/ts").SourceFile): ExportedProtoMeta => {
   const safeKeys = new Set<string>()
   const constSets = new Map<string, Set<string>>()
   const safeTupleArrays = new Map<string, ReadonlySet<number>>()
@@ -238,8 +238,8 @@ export const collectExportedProtoMeta = (ts: typeof import("typescript"), sf: im
 }
 
 const seedImports = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
   filePath: string,
   exportsByBase: ReadonlyMap<string, ExportedProtoMeta>,
   target: ModuleMeta
@@ -275,7 +275,7 @@ const seedImports = (
   }
 }
 
-export const collectNegatedGuardIds = (ts: typeof import("typescript"), expr: import("typescript").Expression, out: string[] = []): string[] => {
+export const collectNegatedGuardIds = (ts: typeof import("../../lang/ts"), expr: import("../../lang/ts").Expression, out: string[] = []): string[] => {
   const e = unwrapExpr(ts, expr)
   if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
     collectNegatedGuardIds(ts, e.left, out)
@@ -288,10 +288,10 @@ export const collectNegatedGuardIds = (ts: typeof import("typescript"), expr: im
 }
 
 export const extractGuardHelperKeys = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
   vname: string,
-  init: import("typescript").Expression,
+  init: import("../../lang/ts").Expression,
   helpers: ReadonlyMap<string, GuardHelperInfo>
 ): string[] | undefined => {
   const call = unwrapExpr(ts, init)
@@ -307,8 +307,8 @@ export const extractGuardHelperKeys = (
 }
 
 export const isMemberInTypeMap = (
-  ts: typeof import("typescript"),
-  expr: import("typescript").Expression,
+  ts: typeof import("../../lang/ts"),
+  expr: import("../../lang/ts").Expression,
   varTypes: ReadonlyMap<string, string>,
   typeProps: ReadonlyMap<string, Set<string>>
 ): boolean => {
@@ -319,8 +319,8 @@ export const isMemberInTypeMap = (
 }
 
 export const isSafeContainerExpr = (
-  ts: typeof import("typescript"),
-  expr: import("typescript").Expression,
+  ts: typeof import("../../lang/ts"),
+  expr: import("../../lang/ts").Expression,
   safeContainers: ReadonlySet<string>,
   varTypes: ReadonlyMap<string, string>,
   typeSafeProps: ReadonlyMap<string, Set<string>>,
@@ -341,9 +341,9 @@ export const isSafeContainerExpr = (
 
 /** Return true if `rawExpr` is a safe container initializer, member, call returning a safe container, or 2D safe-container element access. */
 export const isSafeContainerExprFull = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
-  rawExpr: import("typescript").Expression,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
+  rawExpr: import("../../lang/ts").Expression,
   env: WalkEnv,
   meta: ModuleMeta
 ): boolean => {
@@ -364,7 +364,7 @@ export const isSafeContainerExprFull = (
 }
 
 /** Infer a named type for `const b = this.active` or `const c = new ModelBatch(...)`. */
-export const inferAssignedTypeName = (ts: typeof import("typescript"), rawExpr: import("typescript").Expression, meta: ModuleMeta): string | undefined => {
+export const inferAssignedTypeName = (ts: typeof import("../../lang/ts"), rawExpr: import("../../lang/ts").Expression, meta: ModuleMeta): string | undefined => {
   const expr = unwrapExpr(ts, rawExpr)
   if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword) return meta.classPropTypes.get(expr.name.text)
   if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression)) return expr.expression.text
@@ -372,7 +372,7 @@ export const inferAssignedTypeName = (ts: typeof import("typescript"), rawExpr: 
 }
 
 /** Return true if `expr` reads a numeric member property (`this.row`, `b.col`). */
-export const isNumericMemberExpr = (ts: typeof import("typescript"), rawExpr: import("typescript").Expression, env: WalkEnv, meta: ModuleMeta): boolean => {
+export const isNumericMemberExpr = (ts: typeof import("../../lang/ts"), rawExpr: import("../../lang/ts").Expression, env: WalkEnv, meta: ModuleMeta): boolean => {
   const expr = unwrapExpr(ts, rawExpr)
   if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword && meta.classNumericProps.has(expr.name.text)) return true
   return isMemberInTypeMap(ts, expr, env.varTypes, meta.typeNumericProps)
@@ -380,8 +380,8 @@ export const isNumericMemberExpr = (ts: typeof import("typescript"), rawExpr: im
 
 /** Collect module-level type properties, safe containers, constant sets, enums, symbols, guard helpers, and per-function assignments. */
 export const collectModuleMeta = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
   filePath = "",
   exportsByBase: ReadonlyMap<string, ExportedProtoMeta> = new Map()
 ): ModuleMeta => {
@@ -410,7 +410,7 @@ export const collectModuleMeta = (
   }
   if (filePath.length > 0 && exportsByBase.size > 0) seedImports(ts, sf, filePath, exportsByBase, meta)
 
-  const visit = (node: import("typescript").Node, fnScope: import("typescript").Node): void => {
+  const visit = (node: import("../../lang/ts").Node, fnScope: import("../../lang/ts").Node): void => {
     const atTop = fnScope === sf
     if (ts.isClassDeclaration(node)) {
       for (const m of node.members) {

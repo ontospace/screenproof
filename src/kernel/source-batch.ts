@@ -18,7 +18,7 @@ export interface SourceBatch extends ReturnType<typeof indexFiles> {
   readonly opts: AnalysisInput
   readonly ts: TsModule
   readonly astCache: SharedAstCache
-  readonly getAst: (path: string, code: string) => TsSourceFile
+  readonly getAst: (path: string, code: string) => Promise<TsSourceFile>
   readonly findings: ReceiptFinding[]
   readonly proved: ReceiptClaim[]
   readonly trustBoundary: TrustBoundaryItem[]
@@ -40,7 +40,7 @@ export const runSourceBatch = async (opts: AnalysisInput, run: LowerSources): Pr
     return reports
   }
   const astCache = opts.astCache ?? new Map<string, TsSourceFile>()
-  const getAst = (rel: string, code: string) => getCachedAst(ts, astCache, rel, code)
+  const getAst = async (rel: string, code: string) => await getCachedAst(ts, astCache, rel, code)
   for (const path of files.missing) trustBoundary.push({ surface: path, reason: "Source unavailable during lowering.", mitigation: "Provide the source in the project snapshot." })
   await run({ opts, ...files, ...reports, ts, astCache, getAst })
   return reports

@@ -6,7 +6,7 @@ import { verifyEngineReceipt } from "../src/receipt"
 import { sourceBatch } from "../src/standard/define"
 
 const plugin = sourceBatch("web-navigation-test", navRules, "source", runNav)
-const run = (code: Rule, sources: Readonly<Record<string, string>>, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
+const run = async (code: Rule, sources: Readonly<Record<string, string>>, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
   plugin.rules
     .find((entry) => entry.id === code)!
     .analysis!.run({
@@ -17,7 +17,7 @@ const run = (code: Rule, sources: Readonly<Record<string, string>>, options: Par
       ...options,
     })
 
-const direct = (rule: Rule, source: string, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> => run(rule, { "page.ts": source }, options)
+const direct = async (rule: Rule, source: string, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> => run(rule, { "page.ts": source }, options)
 const policy = {
   options: new Map([[NAVIGATION, { baseUrl: "https://inside.invalid/app", allowedOrigins: ["https://inside.invalid"], allowedSchemes: ["https:"] }]]),
 }
